@@ -1,0 +1,16 @@
+/.claude/
+/runtime/
+/eval/data/
+/eval/results/
+/app/node_modules/
+/app/dist/
+/app/release/
+/app/src-tauri/target/
+/app/src-tauri/gen/
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.*
+!.env.example
+Thumbs.db

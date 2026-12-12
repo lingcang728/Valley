@@ -1,0 +1,59 @@
+{
+  "_说明": "常被识别写歪的写法，和 Typeless 迁出的词典合在一起生效。来源：2026-12-10 与 2026-12-11 真实口述与日志中反复出现的写歪写法。新加的写歪写法放这里，不要改 typeless-dictionary.json。",
+  "entries": [
+    {
+      "canonical": "Typeless",
+      "aliases": [
+        "Tabless",
+        "Typless",
+        "Typress",
+        "Typpress",
+        "Type less"
+      ]
+    },
+    {
+      "canonical": "ZeppBridge",
+      "aliases": [
+        "Zap Bridge",
+        "Zebra Bridge",
+        "Zep Bridge",
+        "Zapp Bridge",
+        "Zepp Bridge",
+        "Zapridge",
+        "Zapfied"
+      ]
+    },
+    {
+      "canonical": "VioRelay",
+      "aliases": [
+        "VioRealy",
+        "Viorely",
+        "Vio Relay",
+        "BioRelay"
+      ]
+    },
+    {
+      "canonical": "Liquid Glass",
+      "aliases": [
+        "Liquid Class",
+        "Liquid Grass"
+      ]
+    },
+    {
+      "canonical": "Markdown",
+      "aliases": [
+        "market down"
+      ]
+    },
+    {
+      "canonical": "Antigravity",
+      "aliases": [
+        "anti gravity"
+      ]
+    },
+    {
+      "canonical": "Open Design",
+      "aliases": []
+    }
+  ]
+}
