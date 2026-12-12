@@ -10,6 +10,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
@@ -500,6 +501,7 @@ pub fn run_tidy(
     text: &str,
     dict_hits: &[String],
     candidate_terms: &[String],
+    cancelled: &AtomicBool,
 ) -> PolishOutcome {
     let port = match polisher.wait_ready(Duration::from_secs(20)) {
         Ok(p) => p,
@@ -528,8 +530,11 @@ pub fn run_tidy(
     let mut first_err = String::new();
 
     for chunk in chunks {
+        // 用户取消、要求原文，或短句试算后继续说话，不再向同一模型排后续块。
+        if cancelled.load(Ordering::Acquire) { break; }
         match call_tidy_chunk(port, &chunk, &prompt_terms) {
             Ok(polished) => {
+                if cancelled.load(Ordering::Acquire) { break; }
                 let reasons = guard::check_with_terms(&chunk, &polished, dict_hits, &allowed);
                 if reasons.is_empty() {
                     out.push_str(&polished);

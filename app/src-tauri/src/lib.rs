@@ -29,6 +29,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
 
+use audio::{Cut, Early};
 use decode::{Decoder, Pending};
 use engine::Style;
 use polish::{LocalPolisher, PolishOutcome, PolishStatus};
@@ -47,9 +48,9 @@ struct Capsule {
 }
 
 enum Ev {
-    Key(Key),
+    Key(Key, Instant),
     CapsuleCancel,
-    CapsuleDone,
+    CapsuleDone(Instant),
 }
 
 struct Shared {
@@ -276,7 +277,7 @@ impl BgPolisher {
                     }
                     let candidates = dict::candidates_for(&job.aliased, 12);
                     if cancel_flag.load(Ordering::Relaxed) { break; }
-                    let out = polish::run_tidy(&polisher, &job.aliased, &job.dict_hits, &candidates);
+                    let out = polish::run_tidy(&polisher, &job.aliased, &job.dict_hits, &candidates, &cancel_flag);
                     if rtx.send(out).is_err() {
                         break;
                     }
@@ -324,6 +325,8 @@ struct Recording {
     /// 同一时间最多一段在识别。收到成功结果之前保留原音、禁止推进游标。
     pending: Option<Pending>,
     next_cut: Instant,
+    early: Early,
+    mic_open_ms: u128,
     /// 已分段识别并完成规则规范化+确定性词典替换的段落（用于 Esc 用原文或深度润色拼接）。
     committed_aliased: Vec<String>,
     /// 已分段命中的词典词。
@@ -343,7 +346,22 @@ struct Piece {
 }
 
 impl Recording {
+    // 只有还没提交任何正式分段时才允许试算。出现新声音时撤掉整份临时稿。
+    fn discard_trial(&mut self) {
+        debug_assert!(matches!(self.early, Early::Trial(_)));
+        self.pending.take();
+        self.bg_polish.take();
+        self.committed_aliased.clear();
+        self.max_gain_db = 0.;
+        self.seg_start = 0;
+        self.early = Early::Off;
+    }
+
     fn commit_segment(&mut self, result: decode::Outcome, consumed: usize) {
+        if matches!(self.early, Early::Trial(_)) && !matches!(&result, Ok(Some(_))) {
+            self.discard_trial();
+            return;
+        }
         match result {
             Ok(Some(piece)) => {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
@@ -354,6 +372,10 @@ impl Recording {
                             self.committed_hits.push(h.clone());
                         }
                     }
+                }
+                if aliased.trim().is_empty() && matches!(self.early, Early::Trial(_)) {
+                    self.discard_trial();
+                    return;
                 }
                 if !aliased.is_empty() {
                     if let Some(bg) = self.bg_polish.as_mut() {
@@ -371,24 +393,23 @@ impl Recording {
         self.seg_start += consumed;
     }
 
-    fn tick(&mut self, rec: &audio::Recorder, decoder: &Decoder) {
-        if let Some(pending) = &self.pending {
-            let result = match pending.rx.try_recv() {
-                Ok(out) => out,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err("识别线程已退出".into()),
-            };
-            let consumed = pending.consumed;
-            self.pending = None;
-            self.commit_segment(result, consumed);
-        }
+    fn tick(&mut self, rec: &audio::Recorder, decoder: &Decoder, polisher: &Arc<LocalPolisher>) {
+        if self.pending.is_some() && !matches!(self.early, Early::Trial(_)) { return; }
         let now = Instant::now();
         if self.defer_tail || now < self.next_cut || !decoder.ready() { return; }
-        self.next_cut = now + Duration::from_millis(200);
-        if let Some((raw, rate, _)) = rec.take_segment_if_ready(self.seg_start) {
-            self.pending = Some(decoder.submit(
-                raw, rate, asr_style_for(&self.cfg.mode), [self.id, self.seg_start as u64],
-            ));
+        self.next_cut = now + Duration::from_millis(if self.early == Early::Eligible { 120 } else { 200 });
+        match rec.take_segment_if_ready(self.seg_start, self.early) {
+            Cut::Wait => {}
+            Cut::Resume => self.discard_trial(),
+            Cut::Audio { samples, rate, trial } => {
+                self.early = if trial { Early::Trial(samples.len()) } else { Early::Off };
+                if self.cfg.mode == "tidy" && self.bg_polish.is_none() {
+                    self.bg_polish = Some(BgPolisher::spawn(polisher.clone()));
+                }
+                self.pending = Some(decoder.submit(
+                    samples, rate, asr_style_for(&self.cfg.mode), [self.id, self.seg_start as u64],
+                ));
+            }
         }
     }
 }
@@ -406,8 +427,8 @@ struct Cancelled;
 impl Finishing<'_> {
     fn handle(&mut self, event: Ev) -> Result<(), Cancelled> {
         match event {
-            Ev::Key(Key::Esc) if self.esc_raw => self.raw = true,
-            Ev::Key(Key::Esc) | Ev::CapsuleCancel => return Err(Cancelled),
+            Ev::Key(Key::Esc, _) if self.esc_raw => self.raw = true,
+            Ev::Key(Key::Esc, _) | Ev::CapsuleCancel => return Err(Cancelled),
             _ => {}
         }
         Ok(())
@@ -601,16 +622,18 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     let uia = win::Uia::new();
     let mut recording: Option<Recording> = None;
 
-    let init_cfg = config::get();
-    app.state::<Arc<Shared>>().polisher.sync_mode(&init_cfg.mode);
+    let polisher = app.state::<Arc<Shared>>().polisher.clone();
+    polisher.sync_mode(&config::get().mode);
 
-    let start_recording = |rec: &audio::Recorder, app: &AppHandle| -> Option<Recording> {
+    let start_recording = |rec: &audio::Recorder, app: &AppHandle, pressed: Instant| -> Option<Recording> {
         win::swallow_alt_menu_if_held();
         learn::finish_watch();
         let near = win::foreground();
         let cfg = config::get();
         match rec.start(&cfg) {
             Ok(mic_name) => {
+                let opened = Instant::now();
+                let early = if cfg.mode == "tidy" { Early::Eligible } else { Early::Off };
                 win::BUSY.store(true, Ordering::SeqCst);
                 show(
                     app,
@@ -620,23 +643,20 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                         ..Default::default()
                     },
                 );
-                let bg_polish = if cfg.mode == "tidy" {
-                    Some(BgPolisher::spawn(app.state::<Arc<Shared>>().polisher.clone()))
-                } else {
-                    None
-                };
                 Some(Recording {
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                     cfg,
                     defer_tail: false,
-                    t0: Instant::now(),
+                    t0: opened,
+                    mic_open_ms: opened.duration_since(pressed).as_millis(),
+                    early,
                     fresh: true,
                     seg_start: 0,
                     pending: None,
-                    next_cut: Instant::now() + Duration::from_secs(7),
+                    next_cut: opened + if early == Early::Eligible { Duration::from_millis(1500) } else { Duration::from_secs(7) },
                     committed_aliased: Vec::new(),
                     committed_hits: Vec::new(),
-                    bg_polish,
+                    bg_polish: None,
                     mic_name,
                     max_gain_db: 0.0,
                 })
@@ -670,14 +690,14 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     };
 
     let finish_recording = |mut st: Recording,
+                            released: Instant,
                             rec: &audio::Recorder,
                             rx: &mpsc::Receiver<Ev>,
                             app: &AppHandle,
                             uia: Option<&win::Uia>| {
         win::swallow_alt_menu_if_held();
         let cfg = st.cfg.clone();
-        let released = Instant::now();
-        let held = released - st.t0;
+        let held = released.saturating_duration_since(st.t0);
         let target = win::foreground();
 
         let no_segments = st.committed_aliased.is_empty();
@@ -720,6 +740,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         // 在等待分段结果之前关闭麦克风并固定尾音边界，不把推理耗时录进下一段。
         let (all_raw, rate) = rec.stop_raw();
         let capture_ms = released.elapsed().as_millis();
+        // 这里一定检查到最后一个样本，覆盖最后一次轮询到松键后 70ms 的盲区。
+        if st.early.invalid(&all_raw) {
+            st.discard_trial();
+        }
         let abort = || {
             win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
@@ -734,8 +758,11 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let segment_wait_ms = t_pending.elapsed().as_millis();
         let no_segments = st.committed_aliased.is_empty();
 
+        let reused = matches!(st.early, Early::Trial(_)) && !no_segments;
         let mut test_override = false;
-        let tail_16k = if test_wav {
+        let tail_16k = if reused {
+            Vec::new()
+        } else if test_wav {
             if let Ok(b) = std::fs::read(std::env::temp_dir().join("valley-test-input.wav")) {
                 test_override = true;
                 b.get(44..)
@@ -781,10 +808,14 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let mut tail_hits: Vec<String> = Vec::new();
 
         let request = [st.id, st.seg_start as u64];
-        let pending = decoder.submit(tail_16k, 16000, style, request);
-        let tail = match control.decode(&pending) {
-            Ok(result) => result,
-            Err(_) => return abort(),
+        let tail = if tail_16k.is_empty() {
+            Ok(None)
+        } else {
+            let pending = decoder.submit(tail_16k, 16000, style, request);
+            match control.decode(&pending) {
+                Ok(result) => result,
+                Err(_) => return abort(),
+            }
         };
         let mut failure = None;
         match tail {
@@ -960,6 +991,8 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 "segments": all_aliased_parts.len(),
                 "recovered_tail": st.defer_tail,
                 "audio_s": (total_audio_s * 100.0).round() / 100.0,
+                "mic_open_ms": st.mic_open_ms,
+                "early_reused": reused,
                 "capture_ms": capture_ms,
                 "segment_wait_ms": segment_wait_ms,
                 "stop_ms": stop_ms,
@@ -981,8 +1014,22 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     // 非录音态永久等待事件，录音时才驱动 40ms 波形和 200ms 分段检查。
     let mut next_level = Instant::now();
     loop {
-        let incoming = if recording.is_some() {
-            rx.recv_deadline(next_level)
+        let incoming = if let Some(st) = &mut recording {
+            if let Some(pending) = st.pending.as_ref() {
+                // 一拿到分段结果便开始整理，不等下一次电平刷新。
+                mpsc::select_biased! {
+                    recv(rx) -> event => event.map_err(|_| RecvTimeoutError::Disconnected),
+                    recv(pending.rx) -> out => {
+                        let consumed = pending.consumed;
+                        st.pending = None;
+                        st.commit_segment(out.unwrap_or_else(|_| Err("识别线程已退出".into())), consumed);
+                        continue;
+                    },
+                    default(next_level.saturating_duration_since(Instant::now())) => Err(RecvTimeoutError::Timeout),
+                }
+            } else {
+                rx.recv_deadline(next_level)
+            }
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
@@ -995,30 +1042,30 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                         hide(&app);
                     }
                 }
-                Ev::CapsuleDone => {
+                Ev::CapsuleDone(at) => {
                     if let Some(st) = recording.take() {
-                        finish_recording(st, &rec, &rx, &app, uia.as_ref());
+                        finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
                     }
                 }
-                Ev::Key(k) => {
+                Ev::Key(k, at) => {
                     trace!("按键 {k:?}");
                     let cfg = recording.as_ref().map(|st| st.cfg.clone()).unwrap_or_else(config::get);
                     match k {
                         Key::TalkDown => {
                             if cfg.trigger == "hold" {
                                 if recording.is_none() {
-                                    recording = start_recording(&rec, &app);
+                                    recording = start_recording(&rec, &app, at);
                                 }
                             } else if let Some(st) = recording.take() {
-                                finish_recording(st, &rec, &rx, &app, uia.as_ref());
+                                finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
                             } else {
-                                recording = start_recording(&rec, &app);
+                                recording = start_recording(&rec, &app, at);
                             }
                         }
                         Key::TalkUp => {
                             if cfg.trigger == "hold" {
                                 if let Some(st) = recording.take() {
-                                    finish_recording(st, &rec, &rx, &app, uia.as_ref());
+                                    finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
                                 }
                             } else if let Some(ref mut st) = recording {
                                 st.fresh = false;
@@ -1056,7 +1103,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 if let Some(st) = &mut recording {
                     next_level = Instant::now() + Duration::from_millis(40);
                     let _ = app.emit_to("capsule", "level", audio::level());
-                    st.tick(&rec, &decoder);
+                    st.tick(&rec, &decoder, &polisher);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1182,7 +1229,7 @@ fn capsule_cancel(app: AppHandle) {
 
 #[tauri::command]
 fn capsule_done(app: AppHandle) {
-    send_ev(&app, Ev::CapsuleDone);
+    send_ev(&app, Ev::CapsuleDone(Instant::now()));
 }
 
 fn open_settings(app: &AppHandle) {
@@ -1290,7 +1337,7 @@ pub fn run() {
 
             let key_tx = tx.clone();
             win::start_hotkey(move |k| {
-                let _ = key_tx.send(Ev::Key(k));
+                let _ = key_tx.send(Ev::Key(k, Instant::now()));
             });
             let control_handle = handle.clone();
             std::thread::Builder::new()
@@ -1321,14 +1368,14 @@ mod pipeline_tests {
         model.send("识别").unwrap();
         tx.send(Ev::CapsuleCancel).unwrap();
         assert!(control.wait(&reply, false).is_err());
-        tx.send(Ev::Key(Key::Esc)).unwrap();
+        tx.send(Ev::Key(Key::Esc, Instant::now())).unwrap();
         assert_eq!(control.wait(&reply, false).unwrap(), Some("识别"));
         model.send("润色").unwrap();
         assert_eq!(control.wait(&reply, true).unwrap(), None);
         assert_eq!(reply.try_recv().unwrap(), "润色");
         control.esc_raw = false;
         control.raw = false;
-        tx.send(Ev::Key(Key::Esc)).unwrap();
+        tx.send(Ev::Key(Key::Esc, Instant::now())).unwrap();
         assert!(control.capture_tail(Duration::from_millis(70)).is_err());
         tx.send(Ev::CapsuleCancel).unwrap();
         assert!(control.wait(&reply, true).is_err());
@@ -1336,14 +1383,43 @@ mod pipeline_tests {
         assert!(control.wait(&reply, false).unwrap().is_none());
     }
 
-    #[test]
-    fn live_segment_advances_only_after_success_or_clear_silence() {
-        let mut st = Recording {
+    fn empty_recording() -> Recording {
+        Recording {
             id: 1, cfg: config::Config::default(), t0: Instant::now(), fresh: false,
             seg_start: 0, next_cut: Instant::now(), pending: None, defer_tail: false,
+            early: Early::Off, mic_open_ms: 0,
             committed_aliased: vec![], committed_hits: vec![], bg_polish: None,
             mic_name: String::new(), max_gain_db: 0.,
-        };
+        }
+    }
+
+    #[test]
+    fn short_trial_keeps_full_audio_on_failure_and_resumed_speech() {
+        for outcome in [Err("识别失败".to_owned()), Ok(None)] {
+            let mut st = empty_recording();
+            st.early = Early::Trial(32000);
+            st.commit_segment(outcome, 32000);
+            assert_eq!(st.seg_start, 0);
+            assert!(!st.defer_tail);
+            assert_eq!(st.early, Early::Off);
+        }
+        let mut st = empty_recording();
+        st.early = Early::Trial(32000);
+        st.commit_segment(Ok(Some(Piece { text: "周四".into(), ms: 1, gain_db: 4. })), 32000);
+        assert_eq!(st.seg_start, 32000);
+        assert_eq!(st.committed_aliased, ["周四"]);
+        st.discard_trial();
+        assert_eq!(st.seg_start, 0);
+        assert!(st.committed_aliased.is_empty());
+        assert_eq!(st.max_gain_db, 0.);
+        st.commit_segment(Ok(Some(Piece { text: "周四不对周五".into(), ms: 1, gain_db: 1. })), 48000);
+        assert_eq!(st.committed_aliased, ["周四不对周五"]);
+        assert_eq!(st.seg_start, 48000);
+    }
+
+    #[test]
+    fn live_segment_advances_only_after_success_or_clear_silence() {
+        let mut st = empty_recording();
         st.commit_segment(Ok(Some(Piece { text: "第一句".into(), ms: 10, gain_db: 3. })), 1000);
         st.commit_segment(Ok(None), 300);
         assert_eq!(st.seg_start, 1300);

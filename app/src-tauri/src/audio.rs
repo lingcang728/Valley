@@ -46,6 +46,7 @@ struct CaptureState {
     /// 当前尚未凑满 20ms 的能量累加器。
     acc_sq: f64,
     acc_n: usize,
+    last_signal: usize,
 }
 
 impl CaptureState {
@@ -57,11 +58,15 @@ impl CaptureState {
             frame_len,
             acc_sq: 0.0,
             acc_n: 0,
+            last_signal: 0,
         }
     }
 
     fn push_mono(&mut self, mono: &[f32]) {
         self.samples.extend_from_slice(mono);
+        if let Some(i) = mono.iter().rposition(|s| !quiet_sample(*s)) {
+            self.last_signal = self.samples.len() - mono.len() + i + 1;
+        }
         for &s in mono {
             let v = s as f64;
             self.acc_sq += v * v;
@@ -76,6 +81,52 @@ impl CaptureState {
     }
 }
 
+// 预处理仅接受接近数字静音的尾巴。哪怕只有一个很轻的样本越界，也回到原音。
+fn quiet_sample(s: f32) -> bool { s.abs() <= 0.0001 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Early {
+    Eligible,
+    Trial(usize),
+    Off,
+}
+
+impl Early {
+    pub fn invalid(self, samples: &[f32]) -> bool {
+        matches!(self, Self::Trial(end) if end > samples.len() || !samples[end..].iter().copied().all(quiet_sample))
+    }
+}
+
+pub(crate) enum Cut {
+    Wait,
+    Resume,
+    Audio { samples: Vec<f32>, rate: u32, trial: bool },
+}
+
+impl CaptureState {
+    fn cut(&self, from: usize, rate: u32, early: Early) -> Cut {
+        if let Early::Trial(end) = early {
+            return if self.last_signal > end { Cut::Resume } else { Cut::Wait };
+        }
+        let start = from / self.frame_len;
+        let Some(dbs) = self.frame_dbs.get(start..) else { return Cut::Wait };
+        // 不碰长口述的切段边界。只在第一段、至少 1.5 秒且有足够语音时尝试一次。
+        if early == Early::Eligible && from == 0 && (75..350).contains(&dbs.len())
+            && self.samples.len() - self.last_signal >= self.frame_len * 25
+            && dbs.iter().filter(|&&db| db > -54.0).take(15).count() == 15
+        {
+            return Cut::Audio { samples: self.samples.clone(), rate, trial: true };
+        }
+        if let Some(frames) = should_cut_frames(dbs) {
+            let end = ((start + frames) * self.frame_len).min(self.samples.len());
+            if end > from {
+                return Cut::Audio { samples: self.samples[from..end].to_vec(), rate, trial: false };
+            }
+        }
+        Cut::Wait
+    }
+}
+
 enum Cmd {
     Start {
         mic: String,
@@ -85,7 +136,8 @@ enum Cmd {
     /// 零拷贝检查从 `from` 起是否满足长口述停顿切段；只有真正需要切段时才返回那一段样本。
     TakeSegment {
         from: usize,
-        reply: Sender<Option<(Vec<f32>, u32, usize)>>,
+        early: Early,
+        reply: Sender<Cut>,
     },
     Stop(Sender<(Vec<f32>, u32)>),
 }
@@ -116,43 +168,23 @@ impl Recorder {
                                 }
                             }
                         }
-                        Cmd::TakeSegment { from, reply } => {
-                            let out = match live.as_ref() {
-                                Some((_, state, rate)) => {
-                                    let guard = state.lock().unwrap();
-                                    let start_frame = from / guard.frame_len;
-                                    if start_frame < guard.frame_dbs.len() {
-                                        let slice_dbs = &guard.frame_dbs[start_frame..];
-                                        if let Some(cut_frames) = should_cut_frames(slice_dbs) {
-                                            let end = ((start_frame + cut_frames) * guard.frame_len).min(guard.samples.len());
-                                            let start = from.min(end);
-                                            if end > start {
-                                                Some((guard.samples[start..end].to_vec(), *rate, end - start))
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                }
-                                None => None,
-                            };
-                            let _ = reply.send(out);
+                        Cmd::TakeSegment { from, early, reply } => {
+                            let result = live.as_ref().map_or(Cut::Wait, |(_, state, rate)| {
+                                state.lock().unwrap().cut(from, *rate, early)
+                            });
+                            let _ = reply.send(result);
                         }
                         Cmd::Stop(reply) => {
-                            let out = match live.take() {
-                                Some((stream, state, rate)) => {
-                                    drop(stream);
-                                    let samples = std::mem::take(&mut state.lock().unwrap().samples);
-                                    (samples, rate)
-                                }
-                                None => (Vec::new(), 16000),
-                            };
+                            if let Some((stream, state, rate)) = live.take() {
+                                // 尾音已收齐。先交出锁内快照，让关闭驱动与后续处理重叠。
+                                // 录音线程仍按顺序关闭旧设备后才处理下一次 Start。
+                                let samples = std::mem::take(&mut state.lock().unwrap().samples);
+                                let _ = reply.send((samples, rate));
+                                drop(stream);
+                            } else {
+                                let _ = reply.send((Vec::new(), 16000));
+                            }
                             LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
-                            let _ = reply.send(out);
                         }
                     }
                 }
@@ -174,13 +206,12 @@ impl Recorder {
         rx.recv().map_err(|e| e.to_string())?
     }
 
-    /// 录音进行中零拷贝检查是否达到停顿切段条件；只有满足条件时才切出该段原始样本并返回 (段样本, 采样率, 消费样本数)。
-    pub fn take_segment_if_ready(&self, from: usize) -> Option<(Vec<f32>, u32, usize)> {
+    pub(crate) fn take_segment_if_ready(&self, from: usize, early: Early) -> Cut {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Cmd::TakeSegment { from, reply: tx }).is_err() {
-            return None;
+        if self.tx.send(Cmd::TakeSegment { from, early, reply: tx }).is_err() {
+            return Cut::Wait;
         }
-        rx.recv().unwrap_or(None)
+        rx.recv().unwrap_or(Cut::Wait)
     }
 
     /// 停止录音，返回原采样率单声道样本及采样率。
@@ -253,22 +284,21 @@ fn match_score(target: &str, name: &str, full: &str) -> u32 {
 
 fn pick_device(host: &cpal::Host, mic: &str, pin_relay: bool) -> Result<(cpal::Device, String), String> {
     let mut devices: Vec<(cpal::Device, String, String)> = Vec::new();
-    if let Ok(iter) = host.input_devices() {
-        for d in iter {
-            let (name, full) = device_label(&d);
-            devices.push((d, name, full));
+    // 系统默认且不锁 Relay 时，直接取默认设备，不逐个访问其他驱动。
+    if pin_relay || !mic.trim().is_empty() {
+        if let Ok(iter) = host.input_devices() {
+            for d in iter {
+                let (name, full) = device_label(&d);
+                if pin_relay && (name.to_lowercase().contains("relay") || full.to_lowercase().contains("relay")) {
+                    return Ok((d, if name.is_empty() { full } else { name }));
+                }
+                devices.push((d, name, full));
+            }
         }
     }
 
-    // 1. 固定到 Relay：优先找名称带 Relay 的输入设备；若没找到但存在 VioRelay 使用的 VB-Audio CABLE Output，也优先锁定它。
+    // 保留优先级：Relay > VB-Audio CABLE Output > 指定设备 > 默认设备。
     if pin_relay {
-        if let Some(idx) = devices
-            .iter()
-            .position(|(_, n, f)| n.to_lowercase().contains("relay") || f.to_lowercase().contains("relay"))
-        {
-            let (d, n, f) = devices.swap_remove(idx);
-            return Ok((d, if n.is_empty() { f } else { n }));
-        }
         if let Some(idx) = devices
             .iter()
             .position(|(_, n, f)| n.to_lowercase().contains("cable output") || f.to_lowercase().contains("cable output"))
@@ -762,6 +792,66 @@ pub fn possible_speech(raw: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{match_score, prepare_for_asr, resample, should_cut_segment};
+
+    #[test]
+    fn trial_requires_a_real_pause_and_invalidates_on_a_single_late_sample() {
+        use super::{CaptureState, Cut, Early};
+        for rate in [16000, 44100, 48000] {
+            let mut s = CaptureState::new(rate);
+            let count = rate as usize;
+            s.push_mono(&vec![0.0; count * 2]);
+            assert!(matches!(s.cut(0, rate, Early::Eligible), Cut::Wait));
+            s.push_mono(&vec![0.01; count]);
+            s.push_mono(&vec![0.; count / 2 - 1]);
+            assert!(matches!(s.cut(0, rate, Early::Eligible), Cut::Wait));
+            s.push_mono(&[0.]);
+            assert!(matches!(s.cut(0, rate, Early::Off), Cut::Wait));
+            let Cut::Audio { samples, trial: true, .. } = s.cut(0, rate, Early::Eligible) else { panic!("missing trial") };
+            let early = Early::Trial(samples.len());
+            s.push_mono(&[0.; 250]);
+            assert!(!early.invalid(&s.samples));
+            assert!(matches!(s.cut(0, rate, early), Cut::Wait));
+            s.push_mono(&[0.00011]);
+            assert!(early.invalid(&s.samples));
+            assert!(matches!(s.cut(0, rate, early), Cut::Resume));
+            assert!(matches!(s.cut(0, rate, Early::Off), Cut::Wait));
+        }
+    }
+
+    // 可选的 16kHz 单声道 f32le 离线片段，约定每条至少 1 秒。
+    #[test]
+    #[ignore = "VALLEY_PERF_FIXTURES 指向离线 f32le 样本目录"]
+    fn replay_pauses_without_a_microphone() {
+        use super::{CaptureState, Cut, Early};
+        let root = std::env::var_os("VALLEY_PERF_FIXTURES").expect("set VALLEY_PERF_FIXTURES");
+        let (mut total, mut trials) = (0, 0);
+        for file in std::fs::read_dir(root).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().and_then(|x| x.to_str()) != Some("f32") { continue; }
+            let bytes = std::fs::read(path).unwrap();
+            let pcm: Vec<f32> = bytes.chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            assert!(pcm.len() >= 16000);
+            let mut state = CaptureState::new(16000);
+            let n = pcm.len().min(80000);
+            for chunk in pcm[..n].chunks(173) { state.push_mono(chunk); }
+            state.push_mono(&[0.; 8000]);
+            total += 1;
+            if let Cut::Audio { samples, trial: true, .. } = state.cut(0, 16000, Early::Eligible) {
+                let early = Early::Trial(samples.len());
+                assert_eq!(samples[..n], pcm[..n]);
+                state.push_mono(&[0.; 1120]);
+                assert!(!early.invalid(&state.samples));
+                state.push_mono(&pcm[..n]);
+                assert!(early.invalid(&state.samples));
+                assert!(matches!(state.cut(0, 16000, early), Cut::Resume));
+                assert_eq!(state.samples[n + 9120..], pcm[..n]);
+                trials += 1;
+            }
+        }
+        println!("offline clips={total}, pause trials={trials}, resumed speech invalidations={trials}");
+        assert!(trials > 0);
+    }
 
     #[test]
     fn device_name_matching() {

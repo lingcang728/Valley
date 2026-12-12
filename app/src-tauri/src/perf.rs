@@ -4,6 +4,36 @@ use crate::{audio, dict, polish::guard};
 use std::hint::black_box;
 use std::time::Instant;
 
+#[test]
+#[ignore = "simulate a busy worker without running a model"]
+fn cancel_dispatch() {
+    use crate::{Ev, Finishing};
+    let (tx, events) = crossbeam_channel::unbounded();
+    let (start, ready) = crossbeam_channel::bounded(0);
+    let (stamp, sent) = crossbeam_channel::bounded(1);
+    let (_sender, waiting) = crossbeam_channel::bounded::<()>(1);
+    let mut delays = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while ready.recv().is_ok() {
+                let now = Instant::now();
+                tx.send(Ev::CapsuleCancel).unwrap();
+                stamp.send(now).unwrap();
+            }
+        });
+        let mut finish = Finishing { events: &events, esc_raw: false, raw: false };
+        for _ in 0..101 {
+            start.send(()).unwrap();
+            assert!(finish.wait(&waiting, false).is_err());
+            let end = Instant::now();
+            delays.push(end.duration_since(sent.recv().unwrap()).as_nanos());
+        }
+        drop(start);
+    });
+    delays.sort_unstable();
+    println!("cancel event to controller n=101 p50={}ns p95={}ns", delays[50], delays[95]);
+}
+
 fn measure<T>(label: &str, mut f: impl FnMut() -> T) {
     for _ in 0..3 {
         black_box(f());
