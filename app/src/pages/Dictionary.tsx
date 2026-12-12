@@ -286,7 +286,7 @@ function Decide({ onNo, onYes, no = '不要' }: { onNo: () => void; onYes: () =>
 
 const TermsCard = memo(function TermsCard({ items, setD }: { items: TriageItem[]; setD: (f: (x: DictionaryDecisions) => DictionaryDecisions) => void }) {
   const [pile, setPile] = useState<Pile>('proper')
-  const [flash, setFlash] = useState<string | null>(null)
+  const [selection, setSelection] = useState<{ id: string; pile: Pile } | null>(null)
   const groups = useMemo(() => {
     const groups: Record<Pile, TriageItem[]> = { proper: [], merge: [], version: [], review: [] }
     for (const it of items) groups[it.pile].push(it)
@@ -306,10 +306,17 @@ const TermsCard = memo(function TermsCard({ items, setD }: { items: TriageItem[]
   const jump = (id: string, p: string) => {
     if (p === 'review') return
     setPile(p as Pile)
-    setFlash(id)
-    requestAnimationFrame(() => requestAnimationFrame(() => document.getElementById(`term-${id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })))
-    setTimeout(() => setFlash(null), 1400)
+    setSelection({ id, pile: p as Pile })
   }
+  useEffect(() => {
+    if (!selection || selection.pile !== pile) return
+    const frame = requestAnimationFrame(() => document.getElementById(`term-${selection.id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' }))
+    const timer = window.setTimeout(() => setSelection(null), 1400)
+    return () => {
+      cancelAnimationFrame(frame)
+      clearTimeout(timer)
+    }
+  }, [selection, pile])
 
   const search = (
     <GlassSearch label="搜索词条" placeholder="搜索" className="w-56" optics={{ shadow: 0.25 }} layers={layers} empty="没有这个词" onAction={(item, layer) => jump(item.value, layer.value)} />
@@ -317,10 +324,10 @@ const TermsCard = memo(function TermsCard({ items, setD }: { items: TriageItem[]
 
   return (
     <Card title="词条" aside={search}>
-      <CardTabs aria-label="分堆" options={PILES.map((p) => ({ value: p, label: `${PILE_LABEL[p]} ${groups[p].length}` }))} value={pile} onValueChange={(v) => setPile(v as Pile)} />
+      <CardTabs aria-label="分堆" options={PILES.map((p) => ({ value: p, label: `${PILE_LABEL[p]} ${groups[p].length}` }))} value={pile} onValueChange={(v) => { setSelection(null); setPile(v as Pile) }} />
       <ul key={pile} className="list mt-3 divide-y divide-line">
         {shown.map((it) => (
-          <li key={it.id} id={`term-${it.id}`} className={`flex items-center gap-2 px-5 py-3 transition-colors duration-700 ${flash === it.id ? 'bg-brand-soft' : ''}`}>
+          <li key={it.id} id={`term-${it.id}`} className={`flex items-center gap-2 px-5 py-3 transition-colors duration-700 ${selection?.id === it.id ? 'bg-brand-soft' : ''}`}>
             <TermLine it={it} onCanonical={pile === 'merge' ? (c) => setD((x) => ({ ...x, canonical: { ...x.canonical, [it.id]: c } })) : undefined} />
           </li>
         ))}

@@ -30,12 +30,54 @@ type Change = 'page' | 'theme'
 const pending = new Map<Change, () => void>()
 let active: ViewTransition | undefined
 let sequence = 0
+let checkFrame = 0
+let waitTimer = 0
+
+function releaseGlassWait() {
+  if (checkFrame) cancelAnimationFrame(checkFrame)
+  if (waitTimer) clearTimeout(waitTimer)
+  checkFrame = 0
+  waitTimer = 0
+  delete document.documentElement.dataset.waitGlass
+}
+
+// 只在过渡开始时刷新一次清玻璃，沿用现有淡变延迟。检查未画出的可见控件，
+// 避免隐藏侧卡、滚动区外的按钮或不可用的 WebGL 令换页一直等待。
+function refreshGlass(theme: boolean, seq: number) {
+  if (seq !== sequence || !active) return
+  document.body.dispatchEvent(new Event('scroll'))
+  const scope = theme ? document.body : document.querySelector('.page-stage')
+  if (!scope) return
+  const deadline = performance.now() + 80
+  const check = () => {
+    if (seq !== sequence || !active) return
+    if (!document.hidden && performance.now() < deadline) {
+      for (const host of scope.querySelectorAll('[data-glass-host]:not([data-glass-ready])')) {
+        if (host.closest<HTMLElement>('.cover-card')?.style.visibility === 'hidden') continue
+        const box = host.getBoundingClientRect()
+        const clip = host.closest('[data-list-scroll], [data-cover-body]')?.getBoundingClientRect()
+        if (box.width && box.height && box.right > 0 && box.left < innerWidth &&
+          box.bottom > (clip?.top ?? 0) && box.top < (clip?.bottom ?? innerHeight)) {
+          if (!waitTimer) {
+            document.documentElement.dataset.waitGlass = ''
+            waitTimer = window.setTimeout(releaseGlassWait, Math.max(0, deadline - performance.now()))
+          }
+          checkFrame = requestAnimationFrame(check)
+          return
+        }
+      }
+    }
+    releaseGlassWait()
+  }
+  checkFrame = requestAnimationFrame(check)
+}
 
 function transition(kind: Change, apply: () => void) {
   closePopup()
   pending.set(kind, apply)
   const seq = ++sequence
   active?.skipTransition()
+  releaseGlassWait()
   active = undefined
   const root = document.documentElement
   delete root.dataset.pageTransition
@@ -54,6 +96,7 @@ function transition(kind: Change, apply: () => void) {
   root.dataset[theme ? 'themeTransition' : 'pageTransition'] = ''
   const cleanup = () => {
     if (seq !== sequence) return
+    releaseGlassWait()
     active = undefined
     delete root.dataset.pageTransition
     delete root.dataset.themeTransition
@@ -61,7 +104,7 @@ function transition(kind: Change, apply: () => void) {
   try {
     const vt = document.startViewTransition(commit)
     active = vt
-    void vt.ready.catch(() => {})
+    void vt.ready.then(() => refreshGlass(theme, seq)).catch(() => {})
     void vt.finished.then(cleanup, cleanup)
   } catch {
     cleanup()

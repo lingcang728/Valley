@@ -251,15 +251,19 @@ function Wave({ levelRef, level, running }: { levelRef?: RefObject<number>; leve
   useEffect(() => {
     const hist = new Float32Array(BARS)
     const shown = new Float32Array(BARS)
+    const drawn = new Int16Array(BARS)
+    const draw = (i: number, height: number) => {
+      const scale = Math.round(height * 1000)
+      const el = barEls.current[i]
+      if (!el || drawn[i] === scale) return
+      drawn[i] = scale
+      el.style.transform = `scaleY(${scale / 1000})`
+    }
     for (let i = 0; i < BARS; i++) {
       const seed = 0.16 + 0.52 * Math.abs(Math.sin((i + 1) / 3.1) * Math.sin((i + 1) / 6.7 + 0.8))
       hist[i] = levelRef || latestProp.current !== undefined ? 0.1 : seed
       shown[i] = hist[i]
-      const el = barEls.current[i]
-      if (el) {
-        const h = 0.16 + 0.84 * Math.min(1, shown[i]) * TAPERS[i]
-        el.style.transform = `scaleY(${h.toFixed(3)})`
-      }
+      draw(i, 0.16 + 0.84 * Math.min(1, shown[i]) * TAPERS[i])
     }
     if (!running) return
 
@@ -275,11 +279,9 @@ function Wave({ levelRef, level, running }: { levelRef?: RefObject<number>; leve
       if (now - lastSample >= SAMPLE_MS) {
         lastSample = now
         step += 1
-        const demo = 0.18 + 0.72 * Math.abs(Math.sin(step / 3.2) * Math.sin(step / 7.1 + 1.1))
-        const raw = levelRef ? levelRef.current : latestProp.current !== undefined ? latestProp.current : demo
+        const raw = levelRef?.current ?? latestProp.current ?? (0.18 + 0.72 * Math.abs(Math.sin(step / 3.2) * Math.sin(step / 7.1 + 1.1)))
         const v = Math.min(1, Math.max(0, raw))
-        for (let i = 0; i < BARS - 1; i++) hist[i] = hist[i + 1]
-        // 给最新一拍混入轻微自然声波纹理，轻声时也能看出呼吸感
+        hist.copyWithin(0, 1)
         hist[BARS - 1] = v
       }
 
@@ -287,10 +289,7 @@ function Wave({ levelRef, level, running }: { levelRef?: RefObject<number>; leve
       for (let i = 0; i < BARS; i++) {
         shown[i] += (hist[i] - shown[i]) * alpha
         const h = 0.15 + 0.85 * Math.min(1, shown[i]) * TAPERS[i]
-        const el = barEls.current[i]
-        if (el) {
-          el.style.transform = `scaleY(${h.toFixed(3)})`
-        }
+        draw(i, h)
       }
       raf = requestAnimationFrame(frame)
     }

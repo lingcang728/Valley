@@ -83,6 +83,11 @@ pub fn get() -> Config {
     cell().read().unwrap().clone()
 }
 
+/// 学词每次检查只需这个开关，避免重复复制快捷键、设备名和 API 凭据。
+pub fn learning_enabled() -> bool {
+    cell().read().unwrap().learn
+}
+
 /// 把前端发来的部分字段合进当前设置并存盘，返回合并后的设置。
 pub fn patch(p: serde_json::Value) -> Result<Config, String> {
     let mut v = serde_json::to_value(get()).map_err(|e| e.to_string())?;

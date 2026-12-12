@@ -333,6 +333,7 @@ struct Recording {
     committed_hits: Vec<String>,
     /// 自然整理模式下的边说边润色后台工人。
     bg_polish: Option<BgPolisher>,
+    _polish_session: Option<polish::Session>,
     /// 实际打开的麦克风设备名。
     mic_name: String,
     /// 本次录音触发过的最大轻声补偿增益（dB），写入日志便于追踪。
@@ -401,6 +402,7 @@ impl Recording {
         match rec.take_segment_if_ready(self.seg_start, self.early) {
             Cut::Wait => {}
             Cut::Resume => self.discard_trial(),
+            Cut::Seal => self.early = Early::Off,
             Cut::Audio { samples, rate, trial } => {
                 self.early = if trial { Early::Trial(samples.len()) } else { Early::Off };
                 if self.cfg.mode == "tidy" && self.bg_polish.is_none() {
@@ -573,7 +575,7 @@ fn deliver_final(
             }
 
             let restore = focus == Focus::Editable;
-            let field = if allow_learn && eff_target != 0 && config::get().learn {
+            let field = if allow_learn && eff_target != 0 && config::learning_enabled() {
                 uia.and_then(win::Uia::field_id)
             } else { None };
             match paste_text_fast(text, restore) {
@@ -645,6 +647,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 );
                 Some(Recording {
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+                    _polish_session: (cfg.mode == "tidy").then(|| polisher.begin()),
                     cfg,
                     defer_tail: false,
                     t0: opened,
@@ -738,7 +741,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
 
         // 在等待分段结果之前关闭麦克风并固定尾音边界，不把推理耗时录进下一段。
-        let (all_raw, rate) = rec.stop_raw();
+        let (all_raw, rate, base) = rec.stop_buffer();
         let capture_ms = released.elapsed().as_millis();
         // 这里一定检查到最后一个样本，覆盖最后一次轮询到松键后 70ms 的盲区。
         if st.early.invalid(&all_raw) {
@@ -759,6 +762,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let no_segments = st.committed_aliased.is_empty();
 
         let reused = matches!(st.early, Early::Trial(_)) && !no_segments;
+        let remaining = &all_raw[st.seg_start.saturating_sub(base).min(all_raw.len())..];
         let mut test_override = false;
         let tail_16k = if reused {
             Vec::new()
@@ -771,16 +775,16 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
                     .collect::<Vec<f32>>()
             } else {
-                audio::resample(&all_raw[st.seg_start.min(all_raw.len())..], rate)
+                audio::resample(remaining, rate)
             }
         } else {
-            audio::resample(&all_raw[st.seg_start.min(all_raw.len())..], rate)
+            audio::resample(remaining, rate)
         };
 
         let total_audio_s = if test_override {
             tail_16k.len() as f64 / 16000.0
         } else {
-            all_raw.len() as f64 / rate.max(1) as f64
+            (base + all_raw.len()) as f64 / rate.max(1) as f64
         };
         if cfg!(debug_assertions) {
             let full_16k = if test_override {
@@ -1049,10 +1053,11 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 }
                 Ev::Key(k, at) => {
                     trace!("按键 {k:?}");
-                    let cfg = recording.as_ref().map(|st| st.cfg.clone()).unwrap_or_else(config::get);
+                    let hold = recording.as_ref().map(|st| st.cfg.trigger == "hold")
+                        .unwrap_or_else(|| config::get().trigger == "hold");
                     match k {
                         Key::TalkDown => {
-                            if cfg.trigger == "hold" {
+                            if hold {
                                 if recording.is_none() {
                                     recording = start_recording(&rec, &app, at);
                                 }
@@ -1063,7 +1068,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                             }
                         }
                         Key::TalkUp => {
-                            if cfg.trigger == "hold" {
+                            if hold {
                                 if let Some(st) = recording.take() {
                                     finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
                                 }
@@ -1072,7 +1077,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                             }
                         }
                         Key::TalkAbort => {
-                            if cfg.trigger == "hold" {
+                            if hold {
                                 cancel_recording(&rec, &app, &mut recording);
                             } else if recording.as_ref().is_some_and(|st| st.fresh) {
                                 cancel_recording(&rec, &app, &mut recording);
@@ -1389,6 +1394,7 @@ mod pipeline_tests {
             seg_start: 0, next_cut: Instant::now(), pending: None, defer_tail: false,
             early: Early::Off, mic_open_ms: 0,
             committed_aliased: vec![], committed_hits: vec![], bg_polish: None,
+            _polish_session: None,
             mic_name: String::new(), max_gain_db: 0.,
         }
     }

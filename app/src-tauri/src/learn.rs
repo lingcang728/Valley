@@ -48,7 +48,7 @@ pub fn start_watch(
                 crate::win::foreground() == target_hwnd &&
                     uia.field_id().as_ref() == Some(&field)
             };
-            let permitted = || CANCEL_SEQ.load(Ordering::SeqCst) == cancel_seq && crate::config::get().learn;
+            let permitted = || CANCEL_SEQ.load(Ordering::SeqCst) == cancel_seq && crate::config::learning_enabled();
             if !permitted() || !same_field() || crate::win::field_id(&el).as_ref() != Some(&field) { return; }
             let app_name = crate::win::exe_name(target_hwnd);
             let enter = crate::win::ENTER_AT.load(Ordering::Relaxed);

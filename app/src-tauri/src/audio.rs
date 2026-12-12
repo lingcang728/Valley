@@ -40,6 +40,8 @@ fn level_of(db: f32) -> f32 {
 
 struct CaptureState {
     samples: Vec<f32>,
+    /// samples[0] 对应的绝对采样序号。只移除已提交的完整帧。
+    base: usize,
     /// 增量记录的每 20ms 帧 dBFS，用于 O(1) 切段判定，避免轮询期拷贝大数组。
     frame_dbs: Vec<f32>,
     frame_len: usize,
@@ -53,8 +55,9 @@ impl CaptureState {
     fn new(rate: u32) -> Self {
         let frame_len = (rate as usize / 50).max(1);
         Self {
-            samples: Vec::with_capacity(rate as usize * 30),
-            frame_dbs: Vec::with_capacity(1500),
+            samples: Vec::with_capacity(rate as usize * 8),
+            base: 0,
+            frame_dbs: Vec::with_capacity(400),
             frame_len,
             acc_sq: 0.0,
             acc_n: 0,
@@ -64,8 +67,10 @@ impl CaptureState {
 
     fn push_mono(&mut self, mono: &[f32]) {
         self.samples.extend_from_slice(mono);
-        if let Some(i) = mono.iter().rposition(|s| !quiet_sample(*s)) {
-            self.last_signal = self.samples.len() - mono.len() + i + 1;
+        if self.base == 0 {
+            if let Some(i) = mono.iter().rposition(|s| !quiet_sample(*s)) {
+                self.last_signal = self.samples.len() - mono.len() + i + 1;
+            }
         }
         for &s in mono {
             let v = s as f64;
@@ -100,14 +105,26 @@ impl Early {
 pub(crate) enum Cut {
     Wait,
     Resume,
+    Seal,
     Audio { samples: Vec<f32>, rate: u32, trial: bool },
 }
 
 impl CaptureState {
+    fn release_before(&mut self, from: usize) {
+        let n = from.saturating_sub(self.base);
+        if n == 0 || n > self.samples.len() || n % self.frame_len != 0 { return; }
+        self.samples.drain(..n);
+        self.frame_dbs.drain(..n / self.frame_len);
+        self.base = from;
+    }
+
     fn cut(&self, from: usize, rate: u32, early: Early) -> Cut {
         if let Early::Trial(end) = early {
-            return if self.last_signal > end { Cut::Resume } else { Cut::Wait };
+            if self.last_signal > end { return Cut::Resume; }
+            // 已经进入长口述区间且试算已成功。剩余静音归入下一段，避免无限保留首段。
+            return if from == end && self.frame_dbs.len() >= 350 { Cut::Seal } else { Cut::Wait };
         }
+        let Some(from) = from.checked_sub(self.base) else { return Cut::Wait };
         let start = from / self.frame_len;
         let Some(dbs) = self.frame_dbs.get(start..) else { return Cut::Wait };
         // 不碰长口述的切段边界。只在第一段、至少 1.5 秒且有足够语音时尝试一次。
@@ -115,7 +132,8 @@ impl CaptureState {
             && self.samples.len() - self.last_signal >= self.frame_len * 25
             && dbs.iter().filter(|&&db| db > -54.0).take(15).count() == 15
         {
-            return Cut::Audio { samples: self.samples.clone(), rate, trial: true };
+            let end = dbs.len() * self.frame_len;
+            return Cut::Audio { samples: self.samples[..end].to_vec(), rate, trial: true };
         }
         if let Some(frames) = should_cut_frames(dbs) {
             let end = ((start + frames) * self.frame_len).min(self.samples.len());
@@ -139,7 +157,7 @@ enum Cmd {
         early: Early,
         reply: Sender<Cut>,
     },
-    Stop(Sender<(Vec<f32>, u32)>),
+    Stop(Sender<(Vec<f32>, u32, usize)>),
 }
 
 pub struct Recorder {
@@ -170,7 +188,12 @@ impl Recorder {
                         }
                         Cmd::TakeSegment { from, early, reply } => {
                             let result = live.as_ref().map_or(Cut::Wait, |(_, state, rate)| {
-                                state.lock().unwrap().cut(from, *rate, early)
+                                let mut state = state.lock().unwrap();
+                                // 只有正式段成功后 from 才推进。调试版需要完整原音供 dump_wav 使用。
+                                if !cfg!(debug_assertions) && early == Early::Off {
+                                    state.release_before(from);
+                                }
+                                state.cut(from, *rate, early)
                             });
                             let _ = reply.send(result);
                         }
@@ -178,11 +201,14 @@ impl Recorder {
                             if let Some((stream, state, rate)) = live.take() {
                                 // 尾音已收齐。先交出锁内快照，让关闭驱动与后续处理重叠。
                                 // 录音线程仍按顺序关闭旧设备后才处理下一次 Start。
-                                let samples = std::mem::take(&mut state.lock().unwrap().samples);
-                                let _ = reply.send((samples, rate));
+                                let mut guard = state.lock().unwrap();
+                                let samples = std::mem::take(&mut guard.samples);
+                                let base = guard.base;
+                                drop(guard);
+                                let _ = reply.send((samples, rate, base));
                                 drop(stream);
                             } else {
-                                let _ = reply.send((Vec::new(), 16000));
+                                let _ = reply.send((Vec::new(), 16000, 0));
                             }
                             LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
                         }
@@ -216,11 +242,16 @@ impl Recorder {
 
     /// 停止录音，返回原采样率单声道样本及采样率。
     pub fn stop_raw(&self) -> (Vec<f32>, u32) {
+        let (samples, rate, _) = self.stop_buffer();
+        (samples, rate)
+    }
+
+    pub(crate) fn stop_buffer(&self) -> (Vec<f32>, u32, usize) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Stop(tx)).is_err() {
-            return (Vec::new(), 16000);
+            return (Vec::new(), 16000, 0);
         }
-        rx.recv().unwrap_or((Vec::new(), 16000))
+        rx.recv().unwrap_or((Vec::new(), 16000, 0))
     }
 
     /// 停止录音，返回 16 kHz 单声道样本。
@@ -792,6 +823,57 @@ pub fn possible_speech(raw: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{match_score, prepare_for_asr, resample, should_cut_segment};
+
+    #[test]
+    fn long_capture_retains_uncommitted_samples_and_partial_frames() {
+        use super::{CaptureState, Cut, Early};
+        let mut state = CaptureState::new(48000);
+        let chunk: Vec<f32> = (0..9600).map(|i| (i % 181) as f32 / 200.).collect();
+        let mut from = 0;
+        let mut peak = 0;
+        let mut segments = 0;
+        state.push_mono(&[0.01; 103]);
+        for tick in 1..=1500 {
+            state.push_mono(&chunk);
+            peak = peak.max(state.samples.len());
+            assert_eq!(state.base + state.samples.len(), tick * chunk.len() + 103);
+            assert_eq!(state.acc_n, 103);
+            if let Cut::Audio { samples, trial: false, .. } = state.cut(from, 48000, Early::Off) {
+                segments += 1;
+                let n = samples.len();
+                assert_eq!(&samples, &state.samples[..n]);
+                // 模拟失败：游标不动，重复请求仍能拿到完整待识别段。
+                state.release_before(from);
+                assert_eq!(state.samples[..n], samples);
+                let tail = state.samples[n..].to_vec();
+                from += n;
+                state.release_before(from);
+                assert_eq!(state.samples, tail);
+                assert_eq!(state.frame_dbs.len(), tail.len() / state.frame_len);
+            }
+        }
+        assert!(segments >= 13);
+        assert!(peak <= 23 * 48000);
+        assert_eq!(state.base + state.samples.len(), 300 * 48000 + 103);
+        println!("300s 48kHz segments={segments} peak_retained_samples={peak} capacity={}", state.samples.capacity());
+    }
+
+    #[test]
+    fn trial_seals_only_after_success_when_still_quiet() {
+        use super::{CaptureState, Cut, Early};
+        let mut s = CaptureState::new(16000);
+        s.push_mono(&vec![0.03; 16000]);
+        s.push_mono(&vec![0.; 8100]);
+        let Cut::Audio { samples, trial: true, .. } = s.cut(0, 16000, Early::Eligible) else { panic!() };
+        let end = samples.len();
+        assert_eq!(end % s.frame_len, 0);
+        s.push_mono(&vec![0.; 6 * 16000]);
+        assert!(matches!(s.cut(0, 16000, Early::Trial(end)), Cut::Wait));
+        assert!(matches!(s.cut(end, 16000, Early::Trial(end)), Cut::Seal));
+        s.release_before(end);
+        assert_eq!(s.base, end);
+        assert_eq!(s.samples.len(), 120100 - end);
+    }
 
     #[test]
     fn trial_requires_a_real_pause_and_invalidates_on_a_single_late_sample() {

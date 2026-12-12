@@ -308,6 +308,10 @@ html[data-theme-transition]::view-transition-old(root) {
   animation-duration: 160ms;
   animation-delay: 40ms;
 }
+html[data-wait-glass][data-theme-transition]::view-transition-old(root),
+html[data-wait-glass][data-page-transition]::view-transition-old(page) {
+  animation-play-state: paused;
+}
 .help-anchor {
   position: relative;
   isolation: isolate;

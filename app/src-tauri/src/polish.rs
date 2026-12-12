@@ -71,12 +71,32 @@ struct ServerInner {
     port: u16,
     status: PolishStatus,
     gen: u64,
+    enabled: bool,
+    sessions: usize,
+    idle_since: Instant,
     log_dir: PathBuf,
     on_status: Option<Box<dyn Fn(PolishStatus) + Send + Sync>>,
 }
 
 pub struct LocalPolisher {
     inner: Arc<(Mutex<ServerInner>, Condvar)>,
+}
+
+const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+/// 从麦克风打开到最终交付期间不允许空闲回收，包含停顿和等待模型的时间。
+pub(crate) struct Session(Arc<LocalPolisher>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.0.inner;
+        let mut st = lock.lock().unwrap();
+        st.sessions -= 1;
+        if st.sessions == 0 {
+            st.idle_since = Instant::now();
+            wake.notify_all();
+        }
+    }
 }
 
 impl LocalPolisher {
@@ -88,6 +108,9 @@ impl LocalPolisher {
                     port: 0,
                     status: PolishStatus::default(),
                     gen: 0,
+                    enabled: false,
+                    sessions: 0,
+                    idle_since: Instant::now(),
                     log_dir,
                     on_status: Some(Box::new(on_status)),
                 }),
@@ -113,15 +136,32 @@ impl LocalPolisher {
 
     pub fn sync_mode(&self, mode: &str) {
         if mode == "tidy" {
+            self.inner.0.lock().unwrap().enabled = true;
             self.ensure_started();
         } else {
             self.stop();
         }
     }
 
-    pub fn ensure_started(&self) {
+    pub(crate) fn begin(self: &Arc<Self>) -> Session {
+        let mut st = self.inner.0.lock().unwrap();
+        st.sessions += 1;
+        let cold = st.enabled && !matches!(st.status.state.as_str(), "ready" | "loading");
+        drop(st);
+        if cold {
+            let server = self.clone();
+            // 预热和用户说话重叠，进程启动失败时原有交付路径仍能重试。
+            let _ = std::thread::Builder::new().name("tidy-wake".into())
+                .spawn(move || server.ensure_started());
+        }
+        Session(self.clone())
+    }
+
+    fn ensure_started(&self) {
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap();
+        // 已切到忠实听写或深度润色时，过期的后台任务无权重新加载本地模型。
+        if !st.enabled { return; }
         if matches!(st.status.state.as_str(), "loading" | "ready") {
             let alive = st
                 .child
@@ -164,7 +204,8 @@ impl LocalPolisher {
 
         let _ = std::fs::create_dir_all(&st.log_dir);
         let log_path = st.log_dir.join("llama-server.log");
-        let log_file = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path);
+        // 空闲唤醒不覆盖上一次模型运行留下的诊断记录。
+        let log_file = OpenOptions::new().create(true).append(true).open(&log_path);
         let (stdout_cfg, stderr_cfg) = match log_file {
             Ok(f) => {
                 let f2 = f.try_clone().ok();
@@ -259,8 +300,11 @@ impl LocalPolisher {
                             let (lock, cvar) = &*shared;
                             let mut st = lock.lock().unwrap();
                             if st.gen == gen {
+                                st.idle_since = Instant::now();
                                 Self::set_status_locked(&mut st, "ready", "Qwen3.5-4B 已就绪");
                                 cvar.notify_all();
+                                drop(st);
+                                Self::retire_when_idle(&shared, gen, IDLE_LIMIT);
                             }
                             return;
                         }
@@ -285,9 +329,32 @@ impl LocalPolisher {
             .ok();
     }
 
+    // 复用预热线程，条件变量只在状态变化或空闲期限到达时唤醒。
+    fn retire_when_idle(shared: &(Mutex<ServerInner>, Condvar), gen: u64, limit: Duration) {
+        let (lock, cvar) = shared;
+        let mut st = lock.lock().unwrap();
+        while st.gen == gen && st.status.state == "ready" {
+            if st.sessions > 0 {
+                st = cvar.wait(st).unwrap();
+            } else if let Some(left) = limit.checked_sub(st.idle_since.elapsed()).filter(|d| !d.is_zero()) {
+                st = cvar.wait_timeout(st, left).unwrap().0;
+            } else {
+                Self::release(&mut st);
+                cvar.notify_all();
+                break;
+            }
+        }
+    }
+
     pub fn stop(&self) {
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap();
+        st.enabled = false;
+        Self::release(&mut st);
+        cvar.notify_all();
+    }
+
+    fn release(st: &mut ServerInner) {
         st.gen += 1;
         if let Some(mut child) = st.child.take() {
             let _ = child.kill();
@@ -295,17 +362,18 @@ impl LocalPolisher {
         }
         st.port = 0;
         if st.status.state != "off" {
-            Self::set_status_locked(&mut st, "off", "");
+            Self::set_status_locked(st, "off", "");
         }
-        cvar.notify_all();
     }
 
-    pub fn wait_ready(&self, max_wait: Duration) -> Result<u16, String> {
+    fn wait_ready(&self, max_wait: Duration, cancelled: &AtomicBool) -> Result<u16, String> {
+        if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
         self.ensure_started();
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap();
         let deadline = Instant::now() + max_wait;
         loop {
+            if cancelled.load(Ordering::Acquire) { return Err("已取消".into()); }
             match st.status.state.as_str() {
                 "ready" => {
                     let alive = st
@@ -325,11 +393,7 @@ impl LocalPolisher {
                     if now >= deadline {
                         return Err("润色模型还在装载，先用识别原文".into());
                     }
-                    let (new_st, res) = cvar.wait_timeout(st, deadline - now).unwrap();
-                    st = new_st;
-                    if res.timed_out() && st.status.state == "loading" {
-                        return Err("润色模型还在装载，先用识别原文".into());
-                    }
+                    st = cvar.wait_timeout(st, (deadline - now).min(Duration::from_millis(200))).unwrap().0;
                 }
             }
         }
@@ -503,7 +567,7 @@ pub fn run_tidy(
     candidate_terms: &[String],
     cancelled: &AtomicBool,
 ) -> PolishOutcome {
-    let port = match polisher.wait_ready(Duration::from_secs(20)) {
+    let port = match polisher.wait_ready(Duration::from_secs(20), cancelled) {
         Ok(p) => p,
         Err(e) => {
             return PolishOutcome {
@@ -1215,6 +1279,52 @@ pub mod guard {
 mod tests {
     use super::guard;
     use super::{extract_output, split_chunks};
+
+    #[test]
+    fn idle_release_respects_live_sessions_and_generation() {
+        use super::{Arc, Duration, LocalPolisher};
+        let p = Arc::new(LocalPolisher::new(std::env::temp_dir(), |_| {}));
+        // 不启动模型，用到期的时钟驱动与真实服务一致的等待、退场和切换逻辑。
+        {
+            let mut st = p.inner.0.lock().unwrap();
+            st.status.state = "ready".into();
+            st.enabled = true;
+            st.gen = 7;
+            st.port = 12000;
+        }
+        LocalPolisher::retire_when_idle(&p.inner, 6, Duration::ZERO);
+        assert_eq!(p.status().state, "ready");
+        let first = p.begin();
+        let second = p.begin();
+        drop(first);
+        assert_eq!(p.inner.0.lock().unwrap().sessions, 1);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| LocalPolisher::retire_when_idle(&p.inner, 7, Duration::ZERO));
+            assert_eq!(p.status().state, "ready");
+            drop(second);
+            worker.join().unwrap();
+        });
+        let st = p.inner.0.lock().unwrap();
+        assert_eq!((st.gen, st.sessions, st.port), (8, 0, 0));
+        assert!(st.enabled);
+        assert_eq!(st.status.state, "off");
+        drop(st);
+        p.sync_mode("faithful");
+        assert!(!p.inner.0.lock().unwrap().enabled);
+    }
+
+    #[test]
+    fn repeated_sessions_release_every_reference_without_starting_an_engine() {
+        use super::{Arc, LocalPolisher};
+        let p = Arc::new(LocalPolisher::new(std::env::temp_dir(), |_| {}));
+        p.inner.0.lock().unwrap().status.state = "ready".into();
+        for _ in 0..10000 {
+            let _session = p.begin();
+            assert_eq!(p.inner.0.lock().unwrap().sessions, 1);
+        }
+        assert_eq!(p.inner.0.lock().unwrap().sessions, 0);
+        assert_eq!(Arc::strong_count(&p), 1);
+    }
 
     #[test]
     fn equal_text_and_suffix_preserve_guard_decisions() {

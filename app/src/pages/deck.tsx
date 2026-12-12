@@ -77,6 +77,8 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
       const d = offsetOf(i, s.pos, n)
       const p = coverPose(d, s.w, n)
       const last = previous.current[i]
+      // 隐藏区不用逐帧改 transform。保留上次真正写入的姿态，露出时再一次更新。
+      if (!p.visible && last?.visible === false) continue
       if (!last || p.x !== last.x || p.z !== last.z || p.rotate !== last.rotate || p.scale !== last.scale) {
         el.style.transform = `translate3d(${p.x}px, 0, ${p.z}px) rotateY(${p.rotate}deg) scale(${p.scale})`
       }
@@ -105,12 +107,14 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
         } else busy = true
       }
       paint()
-      if (busy || s.dragging) {
+      if (busy) {
         s.raf = requestAnimationFrame(tick)
         return
       }
       s.raf = 0
       s.last = 0
+      // 拖住不动时停帧，下一次 pointermove 或松手再唤醒。
+      if (s.dragging) return
       const at = wrapIndex(Math.round(s.target), n)
       remembered.set(id, at)
       setCentered(at)
@@ -154,10 +158,10 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
     [id, n, paint, wake],
   )
   const turnTo = (i: number) => animateTo(m.current.pos + offsetOf(i, m.current.pos, n))
-  const step = (dir: -1 | 1) => {
+  const step = useCallback((dir: -1 | 1) => {
     const { pos, target } = m.current
     if ((target - pos) * dir < 0.55) animateTo(target + dir)
-  }
+  }, [animateTo])
 
   // 尺寸：所有卡采用同一宽高，在舞台内垂直居中，顶边与底边完全齐平。
   useLayoutEffect(() => {
@@ -263,6 +267,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
     g.lastX = e.clientX
     g.time = e.timeStamp
     s.pos = g.start - Math.max(-1, Math.min(1, (e.clientX - g.x) / pxPerCard(s.w)))
+    wake()
   }
 
   const onUp = (e: React.PointerEvent) => {
@@ -344,6 +349,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
   // 键盘 ← / → 在整页都能翻（焦点不在输入框、控件或弹层里时）。
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
       if (e.defaultPrevented || document.querySelector('[role=dialog], [data-glass-popup][data-open]')) return
       const t = e.target as Element
       if (t !== document.body && t !== stage.current) return
@@ -352,7 +358,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
     }
     addEventListener('keydown', on)
     return () => removeEventListener('keydown', on)
-  })
+  }, [step])
 
   const cap = cards[centered]
 
