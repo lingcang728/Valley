@@ -1,8 +1,35 @@
 # 运行库与模型
 
-第一次使用先按[从源码安装](../README.md#从源码安装)编译程序。山谷需要两类文件：**引擎**是运行推理的 EXE 和 DLL，**权重**是模型的 GGUF 文件。应用内的下载按钮只负责权重，不安装引擎、驱动或系统服务。
+山谷需要两类文件：**引擎**是运行推理的 EXE 和 DLL，**权重**是模型的 GGUF 文件。应用内的下载按钮只负责权重，不安装引擎、驱动或系统服务。
 
-## 两种准备方式
+## 使用 Windows 安装包
+
+在 [v0.1.0-preview.1 发布页](https://github.com/lingcang728/Valley/releases/tag/v0.1.0-preview.1)下载 `Valley_0.1.0-preview.1_x64-setup.exe` 和 `Valley-Engines.ps1`。前者安装山谷主程序，后者从上游下载并校验引擎。权重由你在应用里选择。需要 Windows 10/11 x64、支持 CUDA 12 的 NVIDIA 显卡和兼容驱动。
+
+预览版安装包和脚本均未签名。请在下载目录打开 PowerShell，核对两份文件的 SHA-256 与发布页公布的值一致后再使用：
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\Valley_0.1.0-preview.1_x64-setup.exe, .\Valley-Engines.ps1
+```
+
+安装主程序，先不要启动。如果山谷已在运行，请从托盘退出。在脚本所在目录打开 64 位 PowerShell 5.1 或更新版本，运行：
+
+```powershell
+.\Valley-Engines.ps1 -Download
+.\Valley-Engines.ps1 -Check
+```
+
+- **只听写**：上面的命令安装识别引擎和依赖，压缩包合计约 829 MB。
+- **自然整理或选区改写**：两条命令都加 `-Polish`，额外下载约 769 MB。以后再加也可以，脚本会跳过文件齐全的已有引擎。以上大小不含模型权重和解压空间。
+- **自定义路径**：默认安装在 `%LOCALAPPDATA%\Valley\runtime\`。更改了程序位置时，给命令加上 `-InstallDir 'D:\Valley'`，改为包含 `valley.exe` 的本机绝对路径。
+- **离线安装**：`-List -Polish` 显示所需压缩包的来源和校验值。保留上游文件名，下载到本机文件夹后，把 `-Download` 换成 `-ArchiveDir 'E:\Archives'`。脚本使用 Windows 自带的 `tar.exe` 解压，联网时还需 `curl.exe`。
+- **检查与手动安装**：`-Check` 仅检查必需文件是否存在，不核验已有 DLL 的内容。脚本不覆盖残缺的引擎目录。系统策略阻止运行脚本时，保留现有安全设置，按[目录结构与来源](#已经有文件应该放在哪里)手动放置。
+
+引擎准备好后打开山谷，按[首次使用说明](../README.md#安装与首次使用)选择模型。
+
+## 从源码准备运行库
+
+构建步骤见[从源码安装](../README.md#从源码安装)。
 
 在 Windows x64 上使用 Node.js 24 和系统自带的 `curl.exe`、`tar.exe`。下面的 PowerShell 命令都在仓库根目录运行。
 
@@ -46,7 +73,7 @@ node scripts/runtime.mjs --check --polish
 
 应用内下载的 GGUF 放在 `%LOCALAPPDATA%\local.valley.voice\models\`。两个模型分别查找，优先使用这个目录中通过校验的推荐版本，否则查找 `runtime/` 下的对应文件。**下载不会改写 `runtime/` 里的同名文件。** 如果用户目录存在未通过校验的同名文件，先核对路径，备份并移走冲突文件，再点「重新检查」。
 
-运行库根目录依次取 `VALLEY_ASSETS` 指定的目录、`valley.exe` 旁的 `runtime/`、编译时仓库根目录下的 `runtime/`。程序选定一个根目录后不会跨目录拼接 DLL。只有运行库跟着程序移动，用户目录下的下载不会一起移动。
+运行库根目录依次取 `VALLEY_ASSETS` 指定的目录、`valley.exe` 旁的 `runtime/`、标准源码构建目录（`app/src-tauri/target/debug/` 或 `app/src-tauri/target/release/`）对应的仓库根目录下的 `runtime/`。自定义 `CARGO_TARGET_DIR` 时，请指定 `VALLEY_ASSETS` 或将 `runtime/` 放到程序旁。程序选定一个根目录后不会跨目录拼接 DLL。只有运行库跟着程序移动，用户目录下的下载不会一起移动。
 
 ```text
 runtime/

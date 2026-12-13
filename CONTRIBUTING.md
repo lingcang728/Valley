@@ -42,17 +42,26 @@ cargo test --locked --release --lib
 
 识别进程启动时会做预热。空闲至少 120 秒后，在下一次开始录音时用合成波形再次预热。文件诊断中的 `last_asr_warm_ms` 是最近一次预热耗时（首次含模型启动），不能当作每次听写的耗时。
 
-## 更新 README 图片和视频
+## 更新 README 动图与 4K 演示
 
-[录制脚本](docs/scripts/capture.py)只读构建好的前端。需要 Windows、Microsoft Edge、Python（验证环境为 3.14，Playwright 1.64.1）和支持 H.264、GIF 的 FFmpeg。无需 Tauri、模型或真实麦克风。在仓库根目录运行：
+[录制脚本](docs/scripts/capture.py)只读取构建后的前端。需要 Python 3.12 或更新版、Playwright、支持 H.264 和 GIF 的 FFmpeg，以及可显示简体中文的字体。Windows 默认使用 Microsoft Edge。Linux 可用 Playwright 安装的 Chromium，也可通过 `--chromium` 指定本地可执行文件。
+
+在仓库根目录运行，下面两条录制命令可以单独使用。
 
 ```powershell
 Set-Location app
+pnpm install --frozen-lockfile
 pnpm build
 Set-Location ..
-python docs/scripts/capture.py
+python -m pip install playwright
+python docs/scripts/capture.py --only gifs
+python docs/scripts/capture.py --only movie
 ```
 
-输出在 `dist/docs-media/`。脚本启动隔离的无界面 Edge，只从 `app/dist/` 提供页面，不读取浏览器个人资料、系统剪贴板或桌面。麦克风使用合成测试信号，词典使用仓库示例，胶囊使用「设置」页自带预览。视频记录浏览器中的真实前端交互。`models.png` 和 `comparison.png` 使用只读的模拟桌面接口，分别展示准备好引擎但尚未下载权重的设置页，以及默认关闭的诊断卡片。不触发真实下载，也不填入虚构的听写结果。
+在 Ubuntu 上，先安装 `ffmpeg` 和 `fonts-noto-cjk`，再运行 `python -m playwright install --with-deps chromium` 准备浏览器。用 `--check` 可以先按 CSS 尺寸检查操作流程，不编码视频。输出目录默认为 `dist/docs-media/`。
 
-更新文档前请解码检查录屏，检查裁切、字体和页面状态，再把选用的文件复制到 `docs/media/`。录屏不验证 Windows 快捷键、识别、插件调用、下载或回填。不要提交临时音频、用户配置或其他本地录屏。
+- `mouse.gif` 和 `quiet-voice.gif` 以 20 fps 导出。前者使用应用的录音悬浮球和设置页预览底色，后者在合成信号上运行麦克风卡片自己的轻声测试。
+- `Valley-Demo-4K60.mp4` 使用 1280 × 720 的 CSS 视口和 3 倍设备像素比。每推进 1/60 秒，直接采集一张 3840 × 2160 图像，依次交给 FFmpeg 编码。`frames.sha256` 记录编码前每帧的摘要，可检查动画片段是否逐帧变化。页面静止时允许相邻帧相同。
+- [预览输入与时钟](docs/scripts/preview.js)只在隔离的录制进程加载。浏览器只响应 `app/dist/` 中的本地资源，使用虚拟指针、合成音频采样、示例词典和只读的模型状态。悬浮球由模拟的桌面事件触发。录制不接触个人浏览器资料、真实麦克风、系统剪贴板或桌面。
+
+发布前用 `ffprobe` 核对尺寸和帧率，并解码检查文字、裁切、切换动画和各操作状态。确认后把两个 GIF 复制到 `docs/media/`，视频作为 GitHub Release 附件发布。Windows 级鼠标检测、全局快捷键、真实语音识别和回填需另行在桌面程序中验证。

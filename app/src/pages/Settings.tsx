@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { version } from '../../src-tauri/tauri.conf.json'
 import { CapsuleView, type CapsuleState } from '@/capsule/CapsuleView'
 import { Card, CardButton, CardTabs, Row } from './ui'
 import { ModelsCard } from './ModelsCard'
@@ -76,7 +77,7 @@ function AboutCard({ onBack }: { onBack: () => void }) {
   return (
     <Card title="关于" aside={<CardButton onClick={onBack}>胶囊预览</CardButton>}>
       <Row label="版本">
-        <span className="text-body text-ink-2 tabular-nums">0.1.0</span>
+        <span className="text-body text-ink-2 tabular-nums">{version}</span>
       </Row>
       <Row label="识别模型" help="Cohere Transcribe 2 混合量化，常驻显卡约 1.7 GB。">
         <span className="text-body text-ink-2">Cohere Transcribe 2</span>
