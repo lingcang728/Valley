@@ -7,7 +7,7 @@
     {"canonical":"TypeScript","aliases":["type script"]},
     {"canonical":"Pi","aliases":["pi"]},
     {"canonical":"Cloud Atlas","aliases":["cloud atlas"]},
-    {"canonical":"Valley","aliases":["瓦力"]}
+    {"canonical":"Valley","aliases":["山谷瓦力"]}
   ],
   "cases": [
     {"id":"brand-casing","group":"target","raw":"请看github的PR","reference":"请看 GitHub 的 PR","terms":["GitHub"]},
@@ -15,7 +15,7 @@
     {"id":"brand-split","group":"target","raw":"请打开visualstudio","reference":"请打开 Visual Studio","terms":["Visual Studio"]},
     {"id":"repeated-brand","group":"target","raw":"先开git hub，再切到github","reference":"先开 GitHub，再切到 GitHub","terms":["GitHub"]},
     {"id":"brands","group":"target","raw":"用type script改一下sound relay","reference":"用 TypeScript 改一下 SoundRelay","terms":["TypeScript","SoundRelay"]},
-    {"id":"filler","group":"target","raw":"嗯，打开瓦力, 试一下","reference":"打开 Valley，试一下","terms":["Valley"]},
+    {"id":"filler","group":"target","raw":"嗯，打开山谷瓦力, 试一下","reference":"打开 Valley，试一下","terms":["Valley"]},
     {"id":"mixed-clause","group":"target","raw":"这个bug, let's check the trace first.","reference":"这个 bug，let's check the trace first."},
     {"id":"path","group":"target","raw":"查看src/main.rs的第10行","reference":"查看 src/main.rs 的第10行"},
     {"id":"windows","group":"target","raw":"先打开C:\\项目\\工具A\\notes.md文件","reference":"先打开 C:\\项目\\工具A\\notes.md 文件"},
