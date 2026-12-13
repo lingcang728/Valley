@@ -1,0 +1,608 @@
+@import 'tailwindcss';
+
+/* 深色：<html data-theme=dark> 下面都算深色，但标了 data-theme=light 的一块除外（设置页的胶囊预览：胶囊永远是浅色玻璃）。 */
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *:not([data-theme=light], [data-theme=light] *)));
+
+/* 设计 token 唯一来源。字体和字号（MiSans VF，正文 15px 起），
+   浅色保持雾里的浅绿和晨光，深色为中性石墨灰、山谷绿仅用于强调。新颜色一律进这个文件，页面里不写裸色值。 */
+@theme {
+  --font-sans: 'MiSans VF', 'MiSans', 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable Text', sans-serif;
+  --font-mono: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
+
+  /* 字号：最小 13px，正文 15px。只用这几级。 */
+  --text-meta: 0.8125rem;
+  --text-meta--line-height: 1.5;
+  --text-hint: 0.875rem;
+  --text-hint--line-height: 1.55;
+  --text-body: 0.9375rem;
+  --text-body--line-height: 1.6;
+  --text-label: 1rem;
+  --text-label--line-height: 1.45;
+  --text-section: 1.125rem;
+  --text-section--line-height: 1.35;
+  --text-page: 1.875rem;
+  --text-page--line-height: 1.2;
+
+  --color-ink: #16201b;
+  --color-ink-2: #3a4740;
+  --color-muted: #5f6b65;
+  --color-faint: #8b958f;
+  --color-line: rgb(22 44 34 / 0.08);
+  --color-line-strong: rgb(22 44 34 / 0.14);
+  --color-brand: #2f7a5d;
+  --color-brand-strong: #1f5f48;
+  --color-brand-soft: rgb(47 122 93 / 0.1);
+  --color-danger: #be123c;
+  --color-sun: #e8b850;
+  --color-canvas: #f3f5f2;
+  --color-card: #ffffff;
+  /* 列表、输入框、空状态块的底：浅色用白/淡灰，深色比卡片亮一档（#27292b）。 */
+  --color-surface: #ffffff;
+  --color-inset: #eff2ee;
+  /* 列表内中性液态玻璃按钮底色（浅色纯白，深色比列表底再亮一档）。 */
+  --color-btn-neutral: #ffffff;
+  /* 胶囊和波形用的浅山谷绿：比品牌绿亮，浮在任何桌面上都不刺眼。 */
+  --color-valley: #5f9c82;
+  --color-valley-soft: #dbeae2;
+  --color-sky: #6f9fc6;
+
+  /* 电平条：从浅山谷绿走到一点晨光，响的那头暖一点。 */
+  --color-meter-from: #8cc2a8;
+  --color-meter-to: #e3b65c;
+
+  /* 录音胶囊中段波形随底色变化的配色 token：左端纯霜白，中段清翠山谷绿，右端深山谷绿，无发光、无描边。 */
+  --color-capsule-wave-light: #ffffff;
+  --color-capsule-wave-mid: #1f7454;
+  --color-capsule-wave-deep: #154d38;
+
+  /* 侧卡静止态玻璃壳（与 liquid-glass 静息外观对齐，换回真玻璃时无闪跳）。 */
+  --color-glass-shell-bg: rgb(255 255 255 / 0.68);
+  --color-glass-shell-border: rgb(22 44 34 / 0.1);
+  --color-glass-shell-highlight: rgb(255 255 255 / 0.85);
+  --color-glass-shell-shadow: rgb(22 44 34 / 0.08);
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-enter: cubic-bezier(0.35, 0.65, 0.2, 1);
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    /* 控件玻璃在没画东西的地方折射的底色。 */
+    --glass-surface: #eef2ee;
+    --mat-card: linear-gradient(165deg, #ffffff 0%, #f9fbf9 100%);
+    --mat-shadow: 0 1px 2px rgb(22 44 34 / 0.05), 0 20px 44px -24px rgb(22 44 34 / 0.24);
+    --mat-inset: #eff2ee;
+    --cover-veil-right: linear-gradient(270deg, rgb(243 245 242 / 0.94) 0%, rgb(243 245 242 / 0.72) 48%, rgb(243 245 242 / 0.45) 100%);
+    --cover-veil-left: linear-gradient(90deg, rgb(243 245 242 / 0.94) 0%, rgb(243 245 242 / 0.72) 48%, rgb(243 245 242 / 0.45) 100%);
+    font-weight: 400;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    /* 一条细滚动条，没有上下箭头（Chromium 121+）。 */
+    scrollbar-width: thin;
+    scrollbar-color: rgb(22 44 34 / 0.22) transparent;
+  }
+
+  /* 深色模式：中性石墨灰三层（画布 #161718 → 卡片 #1f2022 → 行/输入框/well #27292b），不铺大面积绿。 */
+  [data-theme='dark'] {
+    color-scheme: dark;
+    --glass-surface: #1f2022;
+    /* liquid-glass 原生读取 --glass-tint：让深色清晰玻璃呈中性石墨灰质感，不塌成纯黑洞。 */
+    --glass-tint: #2d3035;
+    --mat-card: #1f2022;
+    --mat-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 52px -20px rgb(0 0 0 / 0.72);
+    --mat-inset: #27292b;
+    --cover-veil-right: linear-gradient(270deg, rgb(18 19 20 / 0.92) 0%, rgb(18 19 20 / 0.74) 52%, rgb(18 19 20 / 0.56) 100%);
+    --cover-veil-left: linear-gradient(90deg, rgb(18 19 20 / 0.92) 0%, rgb(18 19 20 / 0.74) 52%, rgb(18 19 20 / 0.56) 100%);
+    --color-ink: #ececec;
+    --color-ink-2: #d1d1d6;
+    --color-muted: #a1a1a6;
+    --color-faint: #6e6e73;
+    --color-line: rgb(255 255 255 / 0.08);
+    --color-line-strong: rgb(255 255 255 / 0.14);
+    --color-brand: #3f916e;
+    --color-brand-strong: #76c9a2;
+    --color-brand-soft: rgb(78 165 126 / 0.18);
+    --color-danger: #fb7185;
+    --color-canvas: #161718;
+    --color-card: #1f2022;
+    --color-surface: #27292b;
+    --color-inset: #27292b;
+    --color-btn-neutral: #34373c;
+    --color-valley: #63b590;
+    --color-valley-soft: #25342d;
+    --color-sky: #7aaed6;
+    --color-meter-from: #63b590;
+    --color-meter-to: #d9aa52;
+    --color-glass-shell-bg: rgb(45 48 53 / 0.78);
+    --color-glass-shell-border: rgb(255 255 255 / 0.12);
+    --color-glass-shell-highlight: rgb(255 255 255 / 0.14);
+    --color-glass-shell-shadow: rgb(0 0 0 / 0.42);
+    scrollbar-color: rgb(255 255 255 / 0.22) transparent;
+  }
+
+  /* 深色页面里强制浅色的一块（设置页胶囊预览）：把所有 token 还原回浅色。 */
+  [data-theme='dark'] [data-theme='light'] {
+    color-scheme: light;
+    --glass-surface: #eef2ee;
+    --glass-tint: initial;
+    --color-ink: #16201b;
+    --color-ink-2: #3a4740;
+    --color-muted: #5f6b65;
+    --color-faint: #8b958f;
+    --color-line: rgb(22 44 34 / 0.08);
+    --color-line-strong: rgb(22 44 34 / 0.14);
+    --color-danger: #be123c;
+    --color-valley: #5f9c82;
+    --color-valley-soft: #dbeae2;
+    --color-surface: #ffffff;
+    --color-glass-shell-bg: rgb(255 255 255 / 0.68);
+    --color-glass-shell-border: rgb(22 44 34 / 0.1);
+    --color-glass-shell-highlight: rgb(255 255 255 / 0.85);
+    --color-glass-shell-shadow: rgb(22 44 34 / 0.08);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(22 44 34 / 0.2) transparent;
+  }
+  [data-theme='dark'] * {
+    scrollbar-color: rgb(255 255 255 / 0.2) transparent;
+  }
+
+  html,
+  body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    /* 设置窗口默认禁选文字，避免拖卡时把字选中；只有输入框和「试一句」结果允许选中。 */
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  input,
+  textarea,
+  .select-text {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: 1.6;
+    color: var(--color-ink);
+    background-color: var(--color-canvas);
+    /* 浅色环境光：给透明玻璃一点能折射的颜色。固定在窗口上，滚动时不重画。 */
+    background-image:
+      radial-gradient(900px 520px at 8% -10%, rgb(87 160 128 / 0.16), transparent 70%),
+      radial-gradient(760px 520px at 100% 0%, rgb(120 170 210 / 0.16), transparent 70%),
+      radial-gradient(900px 600px at 70% 110%, rgb(232 184 80 / 0.1), transparent 70%);
+  }
+
+  [data-theme='dark'] body {
+    background-image: none;
+  }
+
+  h1, h2, h3 {
+    margin: 0;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  kbd {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    padding: 0 10px;
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--color-ink-2);
+    border-radius: 8px;
+    background: linear-gradient(180deg, #fff 0%, #f6f8f6 100%);
+    box-shadow: inset 0 0 0 1px rgb(22 44 34 / 0.1), 0 1px 0 rgb(22 44 34 / 0.08);
+  }
+  [data-theme='dark'] kbd {
+    background: linear-gradient(180deg, #2e3135 0%, #26282b 100%);
+    box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12), 0 1px 0 rgb(0 0 0 / 0.45);
+  }
+
+  ::selection {
+    background: rgb(63 145 110 / 0.28);
+  }
+}
+
+/* 面板、顶栏这些自己的样式不放进 @layer components：组件库的 <style precedence>（React 19 提到 <head> 最前面）
+   里也有 @layer components，它先出现，components 层就排到了 base 下面，preflight 会把顶栏的内边距清成 0
+   。这里的类都不和 Tailwind 工具类抢同一个属性。 */
+
+/* 整个窗口不滚：顶栏、卡叠、固定在窗口底部的翻卡胶囊，三段占满一屏。 */
+.shell {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+.topbar {
+  position: relative;
+  z-index: 30;
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  height: 68px;
+  padding: 10px 24px 0;
+}
+
+/* 换页舞台：带与画布对齐的不透明背景（fixed 渐变与顶栏无缝衔接），供 View Transition 直接淡出旧页，无白/黑幕布闪屏。 */
+.page-stage {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  background-color: var(--color-canvas);
+  background-image:
+    radial-gradient(900px 520px at 8% -10%, rgb(87 160 128 / 0.16), transparent 70%),
+    radial-gradient(760px 520px at 100% 0%, rgb(120 170 210 / 0.16), transparent 70%),
+    radial-gradient(900px 600px at 70% 110%, rgb(232 184 80 / 0.1), transparent 70%);
+  background-attachment: fixed;
+}
+[data-theme='dark'] .page-stage {
+  background-image: none;
+}
+
+.card {
+  border-radius: 22px;
+  background: var(--mat-card);
+  box-shadow: var(--mat-shadow);
+}
+.well {
+  border-radius: 14px;
+  background: var(--mat-inset);
+}
+[data-theme='dark'] .well {
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+/* 卡里的列表：一层底，一圈细线。深色下用 --color-surface（#27292b）比卡片亮一档。 */
+.list {
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--color-surface);
+  box-shadow: inset 0 0 0 1px var(--color-line);
+}
+
+/* 换主题采样期间停掉所有 CSS 过渡，确保 DOM 与 WebGL 玻璃在 View Transition 截新帧前一步到位。 */
+/* Cover the first paint while the new glass samples its surroundings. */
+@keyframes valley-fade-old {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+html[data-theme-transition] * {
+  transition: none !important;
+}
+html[data-page-transition] { view-transition-name: none; }
+html[data-page-transition] .page-stage { view-transition-name: page; }
+html:is([data-theme-transition], [data-page-transition])::view-transition {
+  pointer-events: none;
+}
+html[data-theme-transition]::view-transition-group(root),
+html[data-page-transition]::view-transition-group(page) {
+  animation: none;
+}
+html[data-theme-transition]::view-transition-new(root),
+html[data-page-transition]::view-transition-new(page) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+html[data-theme-transition]::view-transition-old(root),
+html[data-page-transition]::view-transition-old(page) {
+  z-index: 2;
+  mix-blend-mode: normal;
+  animation: valley-fade-old 112ms ease-out 38ms both;
+}
+html[data-theme-transition]::view-transition-old(root) {
+  animation-duration: 160ms;
+  animation-delay: 40ms;
+}
+html[data-wait-glass][data-theme-transition]::view-transition-old(root),
+html[data-wait-glass][data-page-transition]::view-transition-old(page) {
+  animation-play-state: paused;
+}
+.help-anchor {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  line-height: 1;
+}
+.help-scroll {
+  max-height: min(60vh, 24rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 问号里的排版：标题一行带一枚小图标，右上角一个关闭；每个小标题起一节，节与节之间一道细线。 */
+.help-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 6px;
+  color: var(--color-ink);
+  font-size: var(--text-section);
+  font-weight: 700;
+  line-height: 1.3;
+}
+.help-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--color-brand-soft);
+  color: var(--color-brand-strong);
+}
+.prose-help {
+  display: grid;
+  gap: 8px;
+  color: var(--color-ink-2);
+  font-size: var(--text-hint);
+  line-height: 1.65;
+}
+.prose-help p,
+.prose-help ul {
+  margin: 0;
+}
+.prose-help ul {
+  display: grid;
+  gap: 4px;
+  padding-left: 1.1em;
+}
+.prose-help li::marker {
+  color: var(--color-valley);
+}
+.prose-help strong {
+  color: var(--color-ink);
+  font-weight: 650;
+}
+.prose-help code {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--color-brand-soft);
+  color: var(--color-brand-strong);
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+.prose-help h4 {
+  margin: 4px 0 -4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-line);
+  color: var(--color-ink);
+  font-size: var(--text-hint);
+  font-weight: 650;
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+.rise-in {
+  animation: rise-in 220ms var(--ease-out) both;
+}
+
+/* ------------------------------------------------------------ 玻璃首帧回退 */
+/* 真玻璃控件在极短首帧（data-glass-ready 之前）用同色外观，避免未就绪时跳色。 */
+.glass-fallback:not([data-glass-ready]) {
+  background: var(--color-glass-shell-bg) !important;
+  border-color: var(--color-glass-shell-border) !important;
+  box-shadow:
+    inset 0 1px 0 var(--color-glass-shell-highlight),
+    0 2px 6px -1px var(--color-glass-shell-shadow) !important;
+}
+
+/* ------------------------------------------------------------ 设置页（两张卡并排等高居中） */
+.settings-stage {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 20px 28px 28px;
+}
+@media (min-width: 880px) {
+  .settings-stage {
+    align-items: center;
+  }
+}
+.settings-grid {
+  display: grid;
+  width: 100%;
+  max-width: 1040px;
+  gap: 20px;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+}
+@media (min-width: 880px) {
+  .settings-grid {
+    grid-template-columns: minmax(0, 1.28fr) minmax(0, 1fr);
+  }
+}
+.settings-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 464px;
+  border-radius: 26px;
+  background: var(--mat-card);
+  box-shadow: var(--mat-shadow);
+}
+
+/* ------------------------------------------------------------ 卡叠（pages/deck.tsx） */
+.deck {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.cover-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  outline: none;
+  cursor: grab;
+  touch-action: pan-y;
+  user-select: none;
+  perspective: 1500px;
+  perspective-origin: 50% 45%;
+  /* 两端渐隐进背景：卡叠没有边界。只管左右，上下不裁（卡里的搜索结果、菜单往下长出来不被切掉）。 */
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, rgb(0 0 0 / 0.35) 6%, #000 20%, #000 80%, rgb(0 0 0 / 0.35) 94%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, rgb(0 0 0 / 0.35) 6%, #000 20%, #000 80%, rgb(0 0 0 / 0.35) 94%, transparent 100%);
+  mask-repeat: repeat-y;
+  mask-clip: no-clip;
+}
+.cover-stage.is-dragging {
+  cursor: grabbing;
+}
+.cover-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  border-radius: 26px;
+  background: var(--mat-card);
+  box-shadow: var(--mat-shadow);
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+  cursor: grab;
+}
+.cover-stage.is-dragging .cover-card {
+  cursor: grabbing;
+}
+.cover-card.is-side {
+  cursor: pointer;
+}
+.cover-card.is-side .cover-head,
+.cover-card.is-side .cover-body {
+  pointer-events: none;
+}
+.cover-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  min-height: 68px;
+  padding: 18px 22px 8px;
+}
+.cover-body {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-radius: 0 0 26px 26px;
+  padding: 2px 22px 20px;
+}
+/* 侧卡暗化遮罩：卡片本体保持 100% 不透明，靠这层同色调遮罩做远近层次，绝不透出后卡字影。 */
+.cover-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border-radius: inherit;
+  opacity: 0;
+  pointer-events: none;
+  background: var(--cover-veil-right);
+}
+.cover-card.is-left .cover-veil {
+  background: var(--cover-veil-left);
+}
+  /* 翻卡胶囊固定在窗口底部同一位置，换卡、换页、卡长高都不移动。 */
+.cover-bar {
+  position: relative;
+  z-index: 200;
+  display: flex;
+  flex: none;
+  justify-content: center;
+  padding: 8px 0 18px;
+  pointer-events: none;
+}
+.cover-bar > * {
+  pointer-events: auto;
+}
+
+/* 录音胶囊中段液态过渡底：
+   纯中性石墨黑 → 通透雾银 → 珠光白的 OKLAB 感知均匀全宽丝滑过渡，
+   左右无缝衔接深色 × 与纯白 ✓ 液态玻璃，零偏色脏灰带，把色彩焦点完全留给山谷绿声波。 */
+.capsule-mid-bg {
+  background-color: transparent;
+  background-image: linear-gradient(
+    90deg in oklab,
+    rgb(22 23 26 / 0.89) 0%,
+    rgb(32 34 38 / 0.85) 14%,
+    rgb(62 65 70 / 0.79) 28%,
+    rgb(122 126 130 / 0.74) 44%,
+    rgb(188 192 195 / 0.82) 60%,
+    rgb(234 237 238 / 0.91) 78%,
+    rgb(255 255 255 / 0.97) 100%
+  );
+  transition: opacity 180ms var(--ease-out);
+}
+/* 处理中 / 没听到 / 报错状态：中段切换为柔和雾白玻璃底，让文字居中、高对比清晰可读，不再被迫偏右缩进。 */
+.capsule-mid-bg-soft {
+  background-color: transparent;
+  background-image: linear-gradient(
+    90deg in oklab,
+    rgb(236 241 238 / 0.93) 0%,
+    rgb(248 250 249 / 0.96) 45%,
+    rgb(255 255 255 / 0.98) 100%
+  );
+}
+
+/* 录音胶囊波形条与加载点：纯 GPU 合成变换，零布局回流。 */
+.capsule-wave-bar {
+  transform: scaleY(0.12);
+  transition: transform 64ms linear;
+  width: 3px;
+  height: 100%;
+  border-radius: 9999px;
+  transform-origin: center;
+  will-change: transform;
+}
+@keyframes capsule-dot-pulse {
+  0%, 100% {
+    opacity: 0.32;
+    transform: scale(0.84);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+.capsule-dot {
+  animation: capsule-dot-pulse 1.05s var(--ease-out) infinite;
+}
+
+/* 分段控件（GlassTabs）不要键盘焦点的蓝圈：选中的那一格已经有玻璃透镜标着。
+   不改组件库：在层外压掉它的 ring 变量。 */
+[role='radiogroup'] [role='radio']:focus-visible {
+  --tw-ring-shadow: 0 0 #0000;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rise-in {
+    animation: none;
+  }
+}
+
+.meter-bar {
+  background: var(--color-line-strong);
+  transform: scaleY(.14);
+  transition: transform 100ms ease-out;
+}
+.meter-bar.lit {
+  transform: scaleY(var(--height));
+  background: color-mix(in oklab, var(--color-meter-from), var(--color-meter-to) var(--mix));
+}

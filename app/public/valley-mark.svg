@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 484 257">
+  <!-- 山谷 Valley：两座山收成一个 V，太阳从谷里升起。由一份几何生成深色、浅色、无底板三种。 -->
+  <defs>
+    <mask id="sunGap" maskUnits="userSpaceOnUse" x="-60" y="-60" width="600" height="400">
+      <rect x="-60" y="-60" width="600" height="400" fill="#fff"/>
+      <path d="M3 187 C14 148 52 72 100 24 C118 4 150 2 168 22 C205 70 250 150 283 202 C292 216 299 226 306 232 C250 244 160 248 90 238 C40 232 -8 218 3 187 Z" stroke="#000" stroke-width="34" stroke-linejoin="round"/>
+      <path d="M285 226 C303 176 336 102 378 50 C394 30 420 28 434 48 C450 70 468 104 472 128 C476 150 455 168 420 186 C370 210 322 222 285 226 Z" stroke="#000" stroke-width="34" stroke-linejoin="round"/>
+    </mask>
+    <mask id="ridgeGap" maskUnits="userSpaceOnUse" x="-60" y="-60" width="600" height="400">
+      <rect x="-60" y="-60" width="600" height="400" fill="#fff"/>
+      <path d="M285 226 C303 176 336 102 378 50 C394 30 420 28 434 48 C450 70 468 104 472 128 C476 150 455 168 420 186 C370 210 322 222 285 226 Z" stroke="#000" stroke-width="12" stroke-linejoin="round"/>
+    </mask>
+    <clipPath id="aboveFloor"><rect x="0" y="-60" width="472" height="262"/></clipPath>
+  </defs>
+  <g transform="translate(0.0 0.0) scale(1)">
+    <g clip-path="url(#aboveFloor)"><circle cx="284" cy="200" r="136" fill="#EDB477" mask="url(#sunGap)"/></g>
+    <path fill="#2D5A42" mask="url(#ridgeGap)" d="M3 187 C14 148 52 72 100 24 C118 4 150 2 168 22 C205 70 250 150 283 202 C292 216 299 226 306 232 C250 244 160 248 90 238 C40 232 -8 218 3 187 Z"/>
+    <path fill="#89AD8E" d="M285 226 C303 176 336 102 378 50 C394 30 420 28 434 48 C450 70 468 104 472 128 C476 150 455 168 420 186 C370 210 322 222 285 226 Z"/>
+  </g>
+</svg>

@@ -1,0 +1,48 @@
+/* 透明胶囊窗口：覆盖 styles.css 的画布底色与环境光渐变，只保留液态玻璃胶囊本身。 */
+html.capsule-window,
+html.capsule-window body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  overflow: hidden;
+  user-select: none;
+  --glass-surface: transparent;
+}
+
+#capsule-root {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  box-sizing: border-box;
+  background: transparent;
+}
+
+/* 同一个玻璃按钮内叠放三个面，切换时只淡变，不改变尺寸和中心。 */
+.ball-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+.recording-ball[data-phase="ball"] .ball-ready,
+.recording-ball[data-phase="listening"] .ball-signal,
+.recording-ball[data-phase="working"] .ball-busy {
+  opacity: 1;
+}
+.ball-busy .capsule-dot { animation-play-state: paused; }
+.recording-ball[data-phase="working"] .capsule-dot { animation-play-state: running; }
+@media (prefers-reduced-motion: reduce) {
+  .ball-face { transition: none; }
+}

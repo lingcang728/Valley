@@ -1,0 +1,56 @@
+[package]
+name = "valley"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "山谷 Valley 语音输入"
+default-run = "valley"
+
+[lib]
+name = "valley_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.18"
+crossbeam-channel = "0.5"
+arboard = "3"
+libloading = "0.8"
+ureq = { version = "3", features = ["json"] }
+regex = "1"
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+] }
+
+# 自己的代码在 debug 下也开一点优化：重采样和音频回调在 opt-level 0 下太慢。
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+codegen-units = 4
+lto = "thin"

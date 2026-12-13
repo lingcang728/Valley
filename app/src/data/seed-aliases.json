@@ -1,0 +1,22 @@
+{
+  "entries": [
+    {
+      "canonical": "Markdown",
+      "aliases": [
+        "mark down"
+      ]
+    },
+    {
+      "canonical": "TypeScript",
+      "aliases": [
+        "type script"
+      ]
+    },
+    {
+      "canonical": "GitHub",
+      "aliases": [
+        "git hub"
+      ]
+    }
+  ]
+}
