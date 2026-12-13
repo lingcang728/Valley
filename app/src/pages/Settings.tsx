@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CapsuleView, type CapsuleState } from '@/capsule/CapsuleView'
-import { Card, CardTabs, Row } from './ui'
+import { Card, CardButton, CardTabs, Row } from './ui'
+import { ModelsCard } from './ModelsCard'
 
 type Preview = 'recording' | 'processing' | 'nothing' | 'toast' | 'error'
 
@@ -16,23 +17,24 @@ const VIEW: Record<Preview, { state: CapsuleState; text: string; note: string }>
   recording: { state: 'listening', text: '', note: '' },
   processing: { state: 'working', text: '', note: '自然整理中' },
   nothing: { state: 'error', text: '没有听到说话', note: '' },
-  toast: { state: 'toast', text: '没有输入框，已复制 · Ctrl+V 粘贴', note: '' },
+  toast: { state: 'card', text: '请帮我整理这段文字。', note: '未确认原输入框' },
   error: { state: 'error', text: '写不进去，点右边复制', note: '' },
 }
 
 /** 假桌面：胶囊浮在一张风景色上，好看清玻璃在别的窗口上的样子（全站唯一允许的裸色值）。 */
 const DESK = 'bg-[#a9c4b6] bg-[linear-gradient(155deg,#6f8f80_0%,#a9c4b6_45%,#e9dcc2_100%)]'
 
-/** 设置页只有「胶囊」与「关于」两张卡：直接等高并排居中呈现，不再硬塞进 3D 卡叠。 */
+/** 保留两张并排卡。窄窗口优先显示模型准备步骤。 */
 export function SettingsPage() {
+  const [about, setAbout] = useState(false)
   return (
     <div className="settings-stage">
       <div className="settings-grid">
-        <article className="settings-card">
-          <CapsulePreview />
+        <article className="settings-card order-last min-[880px]:order-first">
+          {about ? <AboutCard onBack={() => setAbout(false)} /> : <CapsulePreview onAbout={() => setAbout(true)} />}
         </article>
         <article className="settings-card">
-          <AboutCard />
+          <ModelsCard />
         </article>
       </div>
     </div>
@@ -40,11 +42,11 @@ export function SettingsPage() {
 }
 
 /** 胶囊各状态的样子。背景是一块假桌面，好看清玻璃在别的窗口上的效果。 */
-function CapsulePreview() {
+function CapsulePreview({ onAbout }: { onAbout: () => void }) {
   const [state, setState] = useState<Preview>('recording')
   const v = VIEW[state]
   return (
-    <Card title="胶囊">
+    <Card title="胶囊" aside={<CardButton onClick={onAbout}>关于山谷</CardButton>}>
       <CardTabs aria-label="胶囊状态" options={STATES} value={state} onValueChange={(x) => setState(x as Preview)} />
       <div data-theme="light" className={`relative mt-4 min-h-[300px] flex-1 overflow-hidden rounded-[18px] ${DESK}`}>
         <div className="absolute top-7 left-7 w-[56%] rounded-2xl bg-white/95 p-5 text-body text-neutral-700 shadow-xl">
@@ -62,7 +64,7 @@ function CapsulePreview() {
           <br />✓ test · main
           <br />● deploy · queued
         </div>
-        <div className="absolute inset-x-0 bottom-7 flex justify-center">
+        <div inert className="absolute inset-x-0 bottom-7 flex justify-center">
           <CapsuleView state={v.state} text={v.text} note={v.note} />
         </div>
       </div>
@@ -70,9 +72,9 @@ function CapsulePreview() {
   )
 }
 
-function AboutCard() {
+function AboutCard({ onBack }: { onBack: () => void }) {
   return (
-    <Card title="关于">
+    <Card title="关于" aside={<CardButton onClick={onBack}>胶囊预览</CardButton>}>
       <Row label="版本">
         <span className="text-body text-ink-2 tabular-nums">0.1.0</span>
       </Row>
@@ -89,7 +91,7 @@ function AboutCard() {
         <span className="text-body text-ink-2">只在本机</span>
       </Row>
       <Row label="联网">
-        <span className="text-body text-ink-2">深度润色和 API 测试</span>
+        <span className="text-body text-ink-2">下载模型、深度润色和 API 测试</span>
       </Row>
     </Card>
   )

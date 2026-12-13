@@ -1,0 +1,22 @@
+{
+  "asr": {
+    "name": "Cohere Transcribe 2.0",
+    "quantizer": "devopsfortunato",
+    "quant": "Q8_0 / FFN Q4_K",
+    "dir": "transcribe.cpp/models",
+    "bytes": 1644573056,
+    "sha": "9b35f7df94743346619d7af2b80ef3475e0b446ba600a197f3c3ec48564a59b3",
+    "url": "https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/resolve/6116912e38eeb11eca8382fa44f57417b4bddfa2/cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf",
+    "modelscope": null
+  },
+  "polish": {
+    "name": "Qwen3.5-4B",
+    "quantizer": "Unsloth",
+    "quant": "Q4_K_M",
+    "dir": "polish",
+    "bytes": 2740937888,
+    "sha": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    "url": "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
+    "modelscope": "https://modelscope.cn/models/unsloth/Qwen3.5-4B-GGUF/resolve/167b4afc359863325cb4164418c715421b4e9118/Qwen3.5-4B-Q4_K_M.gguf"
+  }
+}

@@ -417,7 +417,7 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
 }
 @media (min-width: 880px) {
   .settings-stage {
-    align-items: center;
+    align-items: safe center;
   }
 }
 .settings-grid {
@@ -437,6 +437,8 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
   display: flex;
   flex-direction: column;
   min-height: 464px;
+  height: clamp(464px, calc(100dvh - 128px), 552px);
+  min-width: 0;
   border-radius: 26px;
   background: var(--mat-card);
   box-shadow: var(--mat-shadow);

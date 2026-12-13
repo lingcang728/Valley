@@ -163,6 +163,9 @@ impl LocalPolisher {
     }
 
     fn ensure_started(&self) {
+        // Checking a newly downloaded GGUF can take seconds. Never hold the server
+        // state lock while reading it, so cancellation and status checks stay live.
+        let model = crate::models::Model::Polish.path();
         let (lock, cvar) = &*self.inner;
         let mut st = lock.lock().unwrap();
         // 其他模式只在选区改写会话期间临时借用同一个本地模型。
@@ -186,7 +189,6 @@ impl LocalPolisher {
 
         let root = crate::config::assets_root();
         let bin = root.join("llama.cpp").join("bin").join("llama-server.exe");
-        let model = root.join("polish").join("Qwen3.5-4B-Q4_K_M.gguf");
         if !bin.exists() {
             Self::set_status_locked(&mut st, "failed", format!("找不到 llama-server.exe：{}", bin.display()));
             cvar.notify_all();

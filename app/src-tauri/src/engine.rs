@@ -44,7 +44,7 @@ pub fn default_paths() -> (PathBuf, PathBuf) {
     let base = crate::config::assets_root().join("transcribe.cpp");
     (
         base.join("transcribe-native-windows-x86_64-cuda"),
-        base.join("models").join("cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf"),
+        crate::models::Model::Asr.path(),
     )
 }
 

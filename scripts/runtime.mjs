@@ -5,6 +5,7 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, copyFileSync, con
 import { fileURLToPath } from 'node:url'
 import { basename, dirname, join, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
+import models from './models.json' with { type: 'json' }
 
 const asrDir = 'transcribe.cpp/transcribe-native-windows-x86_64-cuda'
 const llamaDir = 'llama.cpp/bin'
@@ -25,11 +26,7 @@ const base = [
     sha: '47e9b82132fa8d2b4944e708049229601448aaad7e6f296f630f2d1a32de35af',
     dir: asrDir, files: ['cublas64_12.dll', 'cublasLt64_12.dll'],
   },
-  {
-    url: 'https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/resolve/6116912e38eeb11eca8382fa44f57417b4bddfa2/cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf',
-    sha: '9b35f7df94743346619d7af2b80ef3475e0b446ba600a197f3c3ec48564a59b3',
-    dir: 'transcribe.cpp/models',
-  },
+  models.asr,
 ]
 const polish = [
   {
@@ -42,11 +39,7 @@ const polish = [
     sha: '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6',
     dir: llamaDir, files: ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'],
   },
-  {
-    url: 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf',
-    sha: '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4',
-    dir: 'polish',
-  },
+  models.polish,
 ]
 
 async function digest(path) {
@@ -105,13 +98,14 @@ async function prepare(item, root, download) {
 
 const args = process.argv.slice(2)
 const options = ['--list', '--check', '--download']
-if (args.some(arg => !options.includes(arg) && arg !== '--polish') ||
+if (args.some(arg => !options.includes(arg) && arg !== '--polish' && arg !== '--engines-only') ||
     args.filter(arg => options.includes(arg)).length !== 1) {
-  console.error('Usage: node scripts/runtime.mjs (--list | --check | --download) [--polish]')
+  console.error('Usage: node scripts/runtime.mjs (--list | --check | --download) [--polish] [--engines-only]')
   process.exitCode = 2
 } else {
   const root = resolve(fileURLToPath(new URL('../runtime/', import.meta.url)))
   for (const item of args.includes('--polish') ? [...base, ...polish] : base) {
+    if (args.includes('--engines-only') && !item.files) continue
     if (args.includes('--list')) console.log(item.sha, item.url)
     else {
       try { await prepare(item, root, args.includes('--download')) }

@@ -13,6 +13,7 @@ mod decode;
 pub mod dict;
 pub mod engine;
 pub mod learn;
+mod models;
 #[cfg(test)]
 mod perf;
 #[cfg(test)]
@@ -1626,6 +1627,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             comparison::observe_dictation,
             comparison::stop_observing,
+            models::model_setup_needed,
+            models::model_status,
+            models::download_model,
+            models::cancel_model_download,
             get_config,
             set_config,
             capture_hotkey,
@@ -1661,6 +1666,9 @@ pub fn run() {
                 .unwrap_or_else(|_| data_dir.join("logs"));
 
             config::init(data_dir);
+            if let Ok(local) = app.path().app_local_data_dir() {
+                models::init(local);
+            }
             dict::init();
             let cfg = config::get();
             win::set_bindings(&cfg.talk_keys, &cfg.paste_keys);

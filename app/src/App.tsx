@@ -1,9 +1,11 @@
 import { Component, memo, useEffect, useState, type ReactNode } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { ComputerIcon, Moon02Icon, Sun03Icon } from '@hugeicons/core-free-icons'
 import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
 import { GlassToaster } from '@/components/liquid-glass/glass-toast'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
+import { isTauri } from '@/lib/config'
 import { runPageTransition, useTheme, type ThemeChoice } from '@/lib/theme'
 import { DictationPage } from '@/pages/Dictation'
 import { DictionaryPage } from '@/pages/Dictionary'
@@ -45,6 +47,17 @@ export function App() {
   useEffect(() => {
     // 窗口打开时把已确认的词典同步给后端（后端自己也存盘，这里只是兜底）。
     syncStoredDictionaryToBackend()
+    // 首次启动只查必需文件是否存在。没有选中的页面时才引导，不覆盖用户切页。
+    if (!isTauri() || location.hash) return
+    let live = true
+    void invoke<boolean>('model_setup_needed').then((needed) => {
+      if (live && needed && !location.hash) {
+        history.replaceState(null, '', '#settings')
+        setPage('settings')
+        setShown('settings')
+      }
+    }).catch(() => { /* 设置页可手动复查。 */ })
+    return () => { live = false }
   }, [])
 
   const go = (p: Page) => {
