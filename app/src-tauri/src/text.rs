@@ -5,12 +5,15 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+mod cjk;
+pub(crate) use cjk::{format_mixed, preserves_literals, protected_ranges};
+
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("text regex"))
 }
 
 /// 「嗯」「呃」任何位置都去掉，连带它后面的逗号；去完留下的「，。」「开头的逗号」顺手收拾。
-fn drop_fillers(s: &str) -> String {
+fn drop_fillers(s: &str, at_start: bool) -> String {
     static LEAD: OnceLock<Regex> = OnceLock::new();
     static INLINE: OnceLock<Regex> = OnceLock::new();
     static DANGLE: OnceLock<Regex> = OnceLock::new();
@@ -18,16 +21,20 @@ fn drop_fillers(s: &str) -> String {
     let t = re(&LEAD, r"(^|[，。！？、；：,.!?;:\s])[嗯呃唔]+[，、,\s]*").replace_all(s, "$1");
     let t = re(&INLINE, r"[嗯呃]+").replace_all(&t, "");
     let t = re(&DANGLE, r"[，、,]+([。！？.!?])").replace_all(&t, "$1");
-    let t = re(&HEAD, r"^[，、,。\s]+").replace(&t, "");
+    let t = if at_start {
+        re(&HEAD, r"^[，、,。\s]+").replace(&t, "").into_owned()
+    } else {
+        t.into_owned()
+    };
     if t.trim().is_empty() {
         s.to_string()
     } else {
-        t.into_owned()
+        t
     }
 }
 
 fn is_han(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
 }
 
 /// 两个字的重复只在这些字打头时才算口吃（「我很我很」「就是就是」「这个这个」）；
@@ -107,14 +114,37 @@ fn is_cjk(c: char) -> bool {
 /// 识别模型在中文里常输出半角标点（「教育,教育」）。紧挨着中文的 , ? ! : ; 改成全角，并去掉它后面多余的空格。
 /// 英文和数字之间的不动：「3,000」「v2.1」「Hello, world」原样保留。
 pub fn normalize(s: &str) -> String {
-    let s = spoken_dots(&drop_stutter(&drop_fillers(s)));
+    let s = s.trim();
+    let ranges = protected_ranges(s);
+    if ranges.is_empty() {
+        return normalize_prose(s, true);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for span in ranges {
+        if cursor < span.start {
+            out.push_str(&normalize_prose(&s[cursor..span.start], cursor == 0));
+        }
+        out.push_str(&s[span.clone()]);
+        cursor = span.end;
+    }
+    if cursor < s.len() {
+        out.push_str(&normalize_prose(&s[cursor..], false));
+    }
+    out
+}
+
+fn normalize_prose(s: &str, at_start: bool) -> String {
+    let collapsed = crate::engine::collapse_asr_loops(s);
+    let s = spoken_dots(&drop_stutter(&drop_fillers(&collapsed, at_start)));
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        let prev = out.chars().last();
-        let next = chars[i + 1..].iter().copied().find(|c| !c.is_whitespace());
+        let prev = out.chars().next_back().or_else(|| (!at_start).then_some('x'));
+        let next = matches!(c, ',' | '?' | '!' | ':' | ';')
+            .then(|| chars[i + 1..].iter().copied().find(|c| !c.is_whitespace())).flatten();
         let near_cjk =
             prev.is_some_and(is_cjk) || (next.is_some_and(is_cjk) && !prev.is_some_and(|p| p.is_ascii_alphanumeric()));
         let full = match c {
@@ -182,5 +212,5 @@ pub fn join_parts(parts: &[String]) -> String {
         }
         result.push_str(part);
     }
-    result
+    format_mixed(&result)
 }

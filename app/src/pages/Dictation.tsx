@@ -16,6 +16,7 @@ import { Envelope, HEARING_LABEL, openMeter, verdict, whisperTest, type Hearing,
 import { Card, CardButton, CardSwitch, CardTabs, Row, Stat, Tag, useCardState, useStored, type Tone } from './ui'
 import { usePopup } from '@/lib/popup'
 import { Deck } from './deck'
+import { ComparisonCard } from './Comparison'
 
 const MODES = [
   { value: 'faithful', label: '忠实听写' },
@@ -59,6 +60,7 @@ export function DictationPage() {
         { id: 'mode', title: '模式', render: () => <ModeCard /> },
         { id: 'hotkey', title: '快捷键', render: () => <HotkeyCard /> },
         { id: 'mic', title: '麦克风', render: () => <MicCard /> },
+        { id: 'comparison', title: '诊断', render: () => <ComparisonCard /> },
       ]}
     />
   )

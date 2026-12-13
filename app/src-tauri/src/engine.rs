@@ -250,7 +250,9 @@ impl Asr {
             } else {
                 CStr::from_ptr(t).to_string_lossy().trim().to_string()
             };
-            Ok(collapse_asr_loops(&raw))
+            // Keep the model output intact for one-shot comparison. The ordinary
+            // text pass collapses loops outside URLs, code and identifiers.
+            Ok(raw)
         }
     }
 }

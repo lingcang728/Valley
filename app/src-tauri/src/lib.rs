@@ -6,6 +6,7 @@
 //! - 纠错学习：粘贴后后台观察 60 秒，同一更正第 2 次自动入词典。
 
 pub mod audio;
+mod comparison;
 pub mod config;
 mod context;
 mod decode;
@@ -14,6 +15,8 @@ pub mod engine;
 pub mod learn;
 #[cfg(test)]
 mod perf;
+#[cfg(test)]
+mod quality_eval;
 pub mod polish;
 mod shake;
 pub mod text;
@@ -427,6 +430,7 @@ struct Recording {
     diag: bool,
     diag_rate: u32,
     diag_segs: Vec<serde_json::Value>,
+    comparison: comparison::Capture,
 }
 
 struct Piece {
@@ -443,6 +447,7 @@ impl Recording {
         self.bg_polish.take();
         self.committed_aliased.clear();
         self.diag_segs.clear();
+        self.comparison.segment(None);
         self.max_gain_db = 0.;
         self.seg_start = 0;
         self.early = Early::Off;
@@ -456,6 +461,7 @@ impl Recording {
         match result {
             Ok(Some(piece)) => {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
+                self.comparison.segment(Some(&piece.text));
                 let (aliased, hits) = dict::apply(&text::normalize(&piece.text));
                 if self.cfg.mode == "deep" {
                     for h in &hits {
@@ -764,6 +770,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     screen,
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                     _polish_session: (cfg.mode == "tidy" || selection.is_some()).then(|| polisher.begin()),
+                    comparison: app.state::<comparison::Monitor>().start(&cfg.mode),
                     diag: selection.is_none() && diag_dir(app).is_some(),
                     selection,
                     cfg,
@@ -944,6 +951,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             Ok(Some(piece)) => {
                 asr_ms = piece.ms;
                 st.max_gain_db = st.max_gain_db.max(piece.gain_db);
+                st.comparison.segment(Some(&piece.text));
                 (tail_aliased, tail_hits) = dict::apply(&text::normalize(&piece.text));
                 if st.diag {
                     let r = rate.max(1) as f64;
@@ -1171,6 +1179,14 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         } else if let Some(mut bg) = st.bg_polish.take() {
             bg.cancel();
         }
+        if final_text != joined_aliased {
+            final_text = text::format_mixed(&final_text);
+            if !text::preserves_literals(&joined_aliased, &final_text) {
+                final_text = joined_aliased.clone();
+                extra_toast = "已保留原文中的技术标识".into();
+                guard_reasons.push("技术标识变动".into());
+            }
+        }
         let polish_ms = t_polish.elapsed().as_millis();
 
         for event in rx.try_iter() {
@@ -1185,6 +1201,8 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let t_deliver = Instant::now();
         let (how, _) = deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball);
         win::BUSY.store(false, Ordering::SeqCst);
+
+        st.comparison.finish(&cfg.mode, &joined_aliased, &final_text, released.elapsed().as_millis());
 
         if let Some(dir) = st.diag.then(|| diag_dir(app)).flatten() {
             let _ = std::fs::create_dir_all(&dir);
@@ -1597,7 +1615,10 @@ fn open_settings(app: &AppHandle) {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| open_settings(app)))
+        .manage(comparison::Monitor::default())
         .invoke_handler(tauri::generate_handler![
+            comparison::observe_dictation,
+            comparison::stop_observing,
             get_config,
             set_config,
             capture_hotkey,
@@ -1701,6 +1722,9 @@ pub fn run() {
         .expect("山谷启动失败");
 
     app.run(|handle, event| match event {
+        RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
+            handle.state::<comparison::Monitor>().close();
+        }
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => handle.state::<Arc<Shared>>().polisher.stop(),
         _ => {}
@@ -1772,7 +1796,7 @@ mod pipeline_tests {
             committed_aliased: vec![], committed_hits: vec![], bg_polish: None,
             _polish_session: None,
             mic_name: String::new(), max_gain_db: 0.,
-            diag: false, diag_rate: 0, diag_segs: vec![],
+            diag: false, diag_rate: 0, diag_segs: vec![], comparison: Default::default(),
         }
     }
 
@@ -1830,6 +1854,6 @@ mod pipeline_tests {
         assert!(decode_piece(&pcm, |_| Err("超时".into())).is_err());
         assert!(decode_piece(&pcm, |_| Ok((" ".into(), 0))).is_err());
         assert!(decode_piece(&[0.0; 3200], |_| panic!("silence")).unwrap().is_none());
-        assert_eq!(text::join_parts(&["使用 Claude".into(), "Code".into(), "检查".into()]), "使用 Claude Code检查");
+        assert_eq!(text::join_parts(&["使用 Claude".into(), "Code".into(), "检查".into()]), "使用 Claude Code 检查");
     }
 }
