@@ -1,0 +1,45 @@
+name: Publish verified Valley Windows preview assets
+on:
+  push:
+    branches: [release/valley-preview-delivery-20261213]
+jobs:
+  publish:
+    if: github.repository == 'lingcang728/Valley'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 848a208892ba005f18f4288fb7447c1b69058001
+          persist-credentials: false
+      - name: Verify exact digests, then publish the requested prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          REPO=lingcang728/Valley
+          TARGET=848a208892ba005f18f4288fb7447c1b69058001
+          TAG=v0.1.0-preview.1
+          SETUP=Valley_0.1.0-preview.1_x64-setup.exe
+          VIDEO=Valley-Demo-4K60.mp4
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          mkdir -p "$RUNNER_TEMP/release"
+          gh run download 49117909279 -R "$REPO" -n Valley-windows-x64-preview -D "$RUNNER_TEMP/release"
+          cp scripts/Valley-Engines.ps1 THIRD-PARTY-NOTICES.md "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release"
+          tr -d '\r' < SHA256SUMS.txt > SHA256SUMS.lf
+          mv SHA256SUMS.lf SHA256SUMS.txt
+          grep -Fx "71bd526c933964d0d1ff3ccdcffd910c89f4b51952135beef40104e180d43f6b  $SETUP" SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          for sha in 147fd31ec47c001ff2393c2314c9056753e15b94 c2c41b0fc65b1f6ff83119d5cb3677b187bd1a1f 57d0063192873f1b3c6d6e35f9330dd3b8ad8005 b983365165aeba4697397e5155886dff7dbc5b9f c583e47d2e74229162453afaac934669a1384bbe 23d894ce105724df9bcef9b36bd5f580aeff9d62 0e4255431be4fb551567e37666ad57143845e8aa b43e7e8e3a330a40ed2cbe2e0e67bd17bb145f75 a97a0cf3ef1a60434a2280eedbe9767b73bd481c e84e1d99be42a0ad518942008a047af27c0df24c 09dd047fb7442362ad280dadcc3c9a71edc3d305 09fcf7d3b774602f206e3699a92d992caa54db47 343579c806b75a5c2d8b5c659d1c1ae5172e12ea 962c46cf98918b5ca9ec4978e5a35cb8051cf481 43fb10a3569e6e28a39fd8adfdcfbc5d9e50ccd6; do
+            curl -fLsS --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github.raw+json' "https://api.github.com/repos/$REPO/git/blobs/$sha" -o part.bin
+            cat part.bin >> "$VIDEO"
+          done
+          printf '%s  %s\n' "108d25756416cacc329661d35938d32d5d3a7f04ddef1129c855ba89546e638b" "$VIDEO" | sha256sum -c -
+          printf '%s  %s\n' "4503893bc6582fd470671ef41a4371330b51e3a517fdd0812035664c8c700d93" "Valley-Engines.ps1" | sha256sum -c -
+          sha256sum Valley-Engines.ps1 "$VIDEO" THIRD-PARTY-NOTICES.md >> SHA256SUMS.txt
+          gh release create "$TAG" -R "$REPO" --target "$TARGET" --prerelease --title "山谷 Valley 0.1.0 Preview 1" --notes-file "$GITHUB_WORKSPACE/docs/preview-release-notes.md" \
+            "$SETUP" Valley-Engines.ps1 "$VIDEO" THIRD-PARTY-NOTICES.md SHA256SUMS.txt
