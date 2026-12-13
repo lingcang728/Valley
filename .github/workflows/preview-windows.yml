@@ -30,6 +30,13 @@ jobs:
       - name: Run UI self-checks
         working-directory: app
         run: pnpm run check
+      - name: Compare offline setup manifests (Windows PowerShell)
+        shell: powershell
+        run: |
+          $pins = @(node scripts/runtime.mjs --list --engines-only --polish)
+          $actual = @(& .\scripts\Valley-Engines.ps1 -List -Polish)
+          $default = @(& .\scripts\Valley-Engines.ps1)
+          if ($pins.Count -ne 5 -or ($pins -join '|') -cne ($actual -join '|') -or ($pins[0..2] -join '|') -cne ($default -join '|')) { throw 'Engine sources differ' }
       - name: Build unsigned x64 NSIS installer
         working-directory: app
         run: .\node_modules\.bin\tauri.cmd build --bundles nsis -- --locked
@@ -47,11 +54,24 @@ jobs:
           if ($LASTEXITCODE -or $listing -notcontains 'Type = Nsis') { throw 'Missing NSIS header' }
           7z x $setup -oinspect -y
           if ($LASTEXITCODE) { throw 'Failed to extract installer' }
-          $files = @(Get-ChildItem inspect -File -Recurse)
+          $files = @(Get-ChildItem inspect -File -Recurse -Force)
           $files | Format-Table Name,Length
           if ($files.Name -match '\.(gguf|pdb|wav|mp[34]|sqlite|db)$|^(transcribe|ggml.*|cublas.*|cudart.*|llama.*)\.(dll|exe)$') { throw 'Unexpected payload' }
           $payload = @($files | Where-Object Name -eq 'valley.exe')
-          if ($payload.Count -ne 1 -or (Get-FileHash -LiteralPath $payload[0].FullName).Hash -ne (Get-FileHash "$build/valley.exe").Hash) { throw 'Application hash mismatch' }
+          $allowed = @('uninstall.exe','valley.exe','modern-wizard.bmp','nsDialogs.dll','nsis_tauri_utils.dll','NSISdl.dll','StartMenu.dll','System.dll','Valley-GPL-3.0.txt','liquid-glass-MIT.txt','hex-quality.md','hex-vocab.md','hex-runtime.md')
+          if ($payload.Count -ne 1 -or (Compare-Object $allowed $files.Name)) { throw 'Unexpected package manifest' }
+          $meta = $payload[0].VersionInfo
+          if ($meta.ProductName -ne 'Valley' -or $meta.ProductVersion -ne '0.1.0-preview.1') { throw 'Unexpected Valley product/version' }
+          # Tauri bundler patch_binary replaces the first UNK with NSS before NSIS,
+          # and then restores the unpatched target. Reproduce only that edit in RAM.
+          $expected = [IO.File]::ReadAllBytes((Resolve-Path "$build/valley.exe").ProviderPath)
+          $pos = [Text.Encoding]::ASCII.GetString($expected).IndexOf('__TAURI_BUNDLE_TYPE_VAR_UNK', [StringComparison]::Ordinal)
+          if ($pos -lt 0 -or $expected.Length -ne $payload[0].Length) { throw 'Missing Tauri marker or incorrect length' }
+          [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS').CopyTo($expected, $pos)
+          $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($expected))
+          $actualHash = (Get-FileHash -LiteralPath $payload[0].FullName).Hash
+          if ($expectedHash -ne $actualHash) { throw 'Application differs beyond the NSIS marker' }
+          Write-Host "Verified Valley $($meta.ProductVersion) NSIS payload SHA-256 $actualHash"
           $bytes = [IO.File]::ReadAllBytes($payload[0].FullName)
           $pe = [BitConverter]::ToInt32($bytes,60)
           if ([BitConverter]::ToUInt16($bytes,0) -ne 0x5a4d -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,($pe+4)) -ne 0x8664) { throw 'Application is not x64 PE' }
