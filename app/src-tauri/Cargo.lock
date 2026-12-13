@@ -4404,6 +4404,7 @@ name = "valley"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "clipboard-win",
  "cpal",
  "crossbeam-channel",
  "libloading 0.8.9",

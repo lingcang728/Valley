@@ -954,12 +954,7 @@ pub fn clipboard_seq() -> u32 {
 /// 等用户松开所有修饰键再粘贴，否则 Ctrl+V 会变成 Ctrl+Alt+V。最多等 1.5 秒。
 pub fn wait_modifiers_released() -> bool {
     let start = Instant::now();
-    let held = || unsafe {
-        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-            .iter()
-            .any(|vk| GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0)
-    };
-    while held() {
+    while modifiers_held() {
         if start.elapsed() > Duration::from_millis(1500) {
             return false;
         }
@@ -968,12 +963,29 @@ pub fn wait_modifiers_released() -> bool {
     true
 }
 
-pub fn send_paste() -> bool {
+fn modifiers_held() -> bool {
     unsafe {
-        SendInput(
-            &[key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)],
-            std::mem::size_of::<INPUT>() as i32,
-        ) == 4
+        [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|vk| GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0)
+    }
+}
+
+pub fn send_paste() -> bool {
+    // UIA 查询和剪贴板写入期间，用户有可能再次按下修饰键。
+    if modifiers_held() { return false; }
+    let chord = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+    let size = std::mem::size_of::<INPUT>() as i32;
+    unsafe {
+        match SendInput(&chord, size) {
+            4 => true,
+            n @ 1..=3 => {
+                // 只松开已成功按下、尚未松开的键，不重发 V。
+                let _ = SendInput(if n == 2 { &chord[2..] } else { &chord[3..] }, size);
+                false
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1151,10 +1163,56 @@ pub enum Focus {
     Editable,
     /// 密码框：不写入。
     Password,
-    /// 明确不能打字（桌面、文件列表、按钮、没点进输入框的网页）：不粘贴，文字留在剪贴板。
+    /// 桌面、文件列表、按钮等：不碰剪贴板，只显示结果卡。
     NotEditable,
-    /// 说不准（终端、自绘界面、读不到）：照样粘贴，但文字也留在剪贴板，丢不了。
+    /// 未确认（终端、自绘界面、读不到）：不猜测输入焦点，交给用户复制。
     Unknown,
+}
+
+// Hex 的窗口身份核对 + Valley 的 UIA 输入框锁。见 docs/licenses/hex-runtime.md。
+fn process_id(window: isize) -> Option<u32> {
+    let mut pid = 0;
+    if window == 0 { return None; }
+    unsafe { GetWindowThreadProcessId(HWND(window as _), Some(&mut pid)); }
+    (pid != 0).then_some(pid)
+}
+
+fn shell_without_editor(class: &str, field_class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        | "TopLevelWindowForOverflowXamlIsland")
+        && !field_class.eq_ignore_ascii_case("edit")
+        && !field_class.to_ascii_lowercase().starts_with("richedit")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PasteTarget {
+    window: isize,
+    pid: u32,
+    pub field: Vec<i32>,
+}
+
+impl PasteTarget {
+    pub fn read(window: isize, uia: Option<&Uia>) -> Option<Self> {
+        if foreground() != window { return None; }
+        let pid = process_id(window)?;
+        let el = uia?.focused()?;
+        let field = field_id(&el)?;
+        unsafe {
+            if !el.CurrentIsEnabled().ok()?.as_bool() || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || composing(&el) { return None; }
+        }
+        if probe_element(window, &el).0 != Focus::Editable || foreground() != window
+            || process_id(window) != Some(pid) { return None; }
+        Some(Self { window, pid, field })
+    }
+
+    pub fn return_overlay_focus(&self) {
+        if process_id(self.window) == Some(self.pid) { return_overlay_focus(self.window); }
+    }
+
+    pub fn matches(&self, uia: Option<&Uia>) -> bool {
+        Self::read(self.window, uia).as_ref() == Some(self)
+    }
 }
 
 /// 每个线程一份：UI 自动化的 COM 对象不跨线程用。
@@ -1182,6 +1240,7 @@ impl Uia {
     pub(crate) fn selection(&self, window: isize) -> Result<Option<Selection>, &'static str> {
         if window == 0 { return Ok(None); }
         if foreground() != window { return Err("焦点已变化"); }
+        let pid = process_id(window).ok_or("焦点已变化")?;
         let Some(focused) = self.focused() else { return Ok(None) };
         let Some(field) = field_id(&focused) else { return Ok(None) };
         unsafe {
@@ -1232,7 +1291,8 @@ impl Uia {
                 let text = value.to_string();
                 if text.trim().is_empty() { continue; }
                 if foreground() != window || self.field_id().as_ref() != Some(&field) { return Err("焦点已变化"); }
-                return Ok(Some(Selection { window, field, range, text }));
+                if process_id(window) != Some(pid) { return Err("焦点已变化"); }
+                return Ok(Some(Selection { window, pid, field, range, text }));
             }
             Ok(None)
         }
@@ -1320,20 +1380,25 @@ impl Uia {
         if fg == 0 {
             return (Focus::NotEditable, "no-fg".into());
         }
-        let cls = class_name(fg);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-            return (Focus::NotEditable, format!("desktop:{cls}"));
-        }
         let Some(el) = self.focused() else {
             return (Focus::Unknown, "no-focus".into());
         };
-        // Chrome 的整页 Document 可能暴露 TextPattern，不能据此把网页当输入框。
-        if cls.starts_with("Chrome_WidgetWin")
-            && unsafe { el.CurrentControlType().ok() } == Some(UIA_DocumentControlTypeId) {
-            return (Focus::NotEditable, "web-document".into());
-        }
-        classify(&el)
+        probe_element(fg, &el)
     }
+}
+
+fn probe_element(fg: isize, el: &IUIAutomationElement) -> (Focus, String) {
+    let cls = class_name(fg);
+    let field_class = unsafe { el.CurrentClassName().map(|v| v.to_string()).unwrap_or_default() };
+    if shell_without_editor(&cls, &field_class) {
+        return (Focus::NotEditable, format!("desktop:{cls}"));
+    }
+    // Chrome 的整页 Document 可能暴露 TextPattern，不能据此把网页当输入框。
+    if cls.starts_with("Chrome_WidgetWin")
+        && unsafe { el.CurrentControlType().ok() } == Some(UIA_DocumentControlTypeId) {
+        return (Focus::NotEditable, "web-document".into());
+    }
+    classify(el)
 }
 
 unsafe fn append_visible_ranges(el: &IUIAutomationElement, text: &mut String, deadline: Instant) {
@@ -1359,15 +1424,20 @@ fn can_rewrite(edit: bool, native_document: bool, value: Option<bool>, range: Op
 pub(crate) struct Selection {
     pub text: String,
     window: isize,
+    pid: u32,
     field: Vec<i32>,
     range: IUIAutomationTextRange,
 }
 
 impl Selection {
+    pub fn belongs_to(&self, target: &PasteTarget) -> bool {
+        self.window == target.window && self.pid == target.pid && self.field == target.field
+    }
+
     pub fn valid_target(&self, uia: &Uia) -> bool {
         if foreground() != self.window { return false; }
         let Ok(Some(now)) = uia.selection(self.window) else { return false };
-        now.field == self.field && now.text == self.text
+        now.pid == self.pid && now.field == self.field && now.text == self.text
             && unsafe { self.range.Compare(&now.range).is_ok_and(|b| b.as_bool()) }
             && foreground() == self.window
     }
@@ -1577,6 +1647,19 @@ fn runtime_id(sa: *mut windows::Win32::System::Com::SAFEARRAY) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_target_rejects_reused_handles_and_switches_within_a_window() {
+        let pinned = PasteTarget { window: 11, pid: 30, field: vec![42, 1] };
+        assert_eq!(pinned, PasteTarget { window: 11, pid: 30, field: vec![42, 1] });
+        assert_ne!(pinned, PasteTarget { pid: 31, ..pinned.clone() });
+        assert_ne!(pinned, PasteTarget { window: 12, ..pinned.clone() });
+        assert_ne!(pinned, PasteTarget { field: vec![42, 2], ..pinned.clone() });
+        assert!(shell_without_editor("TopLevelWindowForOverflowXamlIsland", "Button"));
+        assert!(shell_without_editor("Shell_TrayWnd", ""));
+        assert!(!shell_without_editor("Progman", "RichEdit20W"));
+        assert!(!shell_without_editor("WorkerW", "Edit"));
+    }
 
     #[test]
     fn ball_center_is_stable_and_clamped_on_negative_monitors() {

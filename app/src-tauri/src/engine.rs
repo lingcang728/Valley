@@ -257,6 +257,11 @@ impl Asr {
     }
 }
 
+/// 启动和长时间空闲后的预热只使用合成信号；不打开麦克风，也不保留结果。
+fn warmup_pcm() -> Vec<f32> {
+    (0..16000).map(|i| ((i as f32) * 0.07).sin() * 0.001).collect()
+}
+
 fn say(r: &Reply) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "\n{MARK}{}", serde_json::to_string(r).unwrap_or_default());
@@ -274,8 +279,10 @@ pub fn serve(runtime: &Path, model: &Path) {
         }
     };
     // 预热：第一次推理要建 CUDA 图和缓存，放在就绪之前做掉。
-    let warm: Vec<f32> = (0..16000).map(|i| ((i as f32) * 0.07).sin() * 0.001).collect();
-    let _ = asr.transcribe(&warm, Style::Clean as c_int);
+    if let Err(error) = asr.transcribe(&warmup_pcm(), Style::Clean as c_int) {
+        say(&Reply { error: format!("识别预热失败：{error}"), ..Default::default() });
+        return;
+    }
     say(&Reply { ready: true, ok: true, ms: t0.elapsed().as_millis() as u64, ..Default::default() });
 
     let mut input = std::io::stdin().lock();
@@ -449,6 +456,11 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// 0 号会话仅供预热，不会与实际听写的请求号重叠。
+    pub(super) fn rewarm(&mut self) -> Result<(), String> {
+        self.transcribe(&warmup_pcm(), Style::Clean, [0, 0]).map(|_| ())
     }
 
     pub fn alive(&mut self) -> bool {

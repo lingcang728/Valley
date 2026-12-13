@@ -4,7 +4,10 @@
 //! - 缓存带限重采样核（48kHz→16kHz 走定长整数倍抽取 FIR，速度提升数十倍）。
 //! - 轻声语音增强管线（prepare_for_asr）：75 Hz 高通去低频嗡鸣 → 静音/纯风扇防幻觉闸门 → 语音感知自适应响度归一化 + 软拐点限幅 → 首尾 160ms 静音缓冲防吞首尾字。
 
+mod pause;
+
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,6 +37,7 @@ fn publish(sink: &Mutex<CaptureState>, mono: &[f32]) {
         return;
     }
     let mut capture = sink.lock().unwrap();
+    capture.last_delivery = Instant::now();
     let first = capture.frame_dbs.len();
     capture.push_mono(mono);
     // 复用分段已有的 20ms RMS，无需按驱动回调长度再扫一遍音频。
@@ -53,6 +57,16 @@ struct CaptureState {
     acc_sq: f64,
     acc_n: usize,
     last_signal: usize,
+    pause: Option<pause::Detector>,
+    acc_sum: f64,
+    failed: bool,
+    last_delivery: Instant,
+}
+
+/// 实验项只改变解码边界，不改变 VAD、增益或输入方式。
+pub(crate) fn pause_segments_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VALLEY_PAUSE_SEGMENTS").as_deref() == Ok("1"))
 }
 
 impl CaptureState {
@@ -66,7 +80,22 @@ impl CaptureState {
             acc_sq: 0.0,
             acc_n: 0,
             last_signal: 0,
+            pause: None,
+            acc_sum: 0.,
+            failed: false,
+            last_delivery: Instant::now(),
         }
+    }
+
+    fn stream_error(&mut self, kind: cpal::ErrorKind) {
+        // WASAPI 会在不停止音频流的情况下报告偶发的缓冲区溢出。
+        use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+        if !matches!(kind, DeviceChanged | RealtimeDenied | Xrun) { self.failed = true; }
+    }
+
+    fn interrupted(&self, now: Instant) -> bool {
+        // 检查驱动有没有交付数据，而不是有没有声音。数字静音本身不是故障。
+        self.failed || now.saturating_duration_since(self.last_delivery) >= Duration::from_secs(5)
     }
 
     fn push_mono(&mut self, mono: &[f32]) {
@@ -79,11 +108,20 @@ impl CaptureState {
         for &s in mono {
             let v = s as f64;
             self.acc_sq += v * v;
+            self.acc_sum += v;
             self.acc_n += 1;
             if self.acc_n >= self.frame_len {
                 let rms = (self.acc_sq / self.acc_n as f64).sqrt() as f32;
                 let db = 20.0 * rms.max(1e-6).log10();
                 self.frame_dbs.push(db);
+                if let Some(pause) = &mut self.pause {
+                    let n = self.acc_n as f64;
+                    // 去掉麦克风直流偏置，仅用于停顿判断，不改电平表或原始样本。
+                    let power = self.acc_sq / n - (self.acc_sum / n).powi(2);
+                    let level = if power.is_finite() { 10. * power.max(1e-18).log10() } else { f64::NAN };
+                    pause.push(self.base / self.frame_len + self.frame_dbs.len(), level);
+                }
+                self.acc_sum = 0.;
                 self.acc_sq = 0.0;
                 self.acc_n = 0;
             }
@@ -129,6 +167,14 @@ impl CaptureState {
             // 已经进入长口述区间且试算已成功。剩余静音归入下一段，避免无限保留首段。
             return if from == end && self.frame_dbs.len() > SEGMENT_FRAMES { Cut::Seal } else { Cut::Wait };
         }
+        if let Some(boundary) = self.pause.as_ref().and_then(|d| d.boundary(from / self.frame_len)) {
+            let end = boundary * self.frame_len;
+            if from >= self.base && end > from && end <= self.base + self.samples.len() {
+                return Cut::Audio {
+                    samples: self.samples[from - self.base..end - self.base].to_vec(), rate, trial: false,
+                };
+            }
+        }
         let Some(from) = from.checked_sub(self.base) else { return Cut::Wait };
         let start = from / self.frame_len;
         let Some(dbs) = self.frame_dbs.get(start..) else { return Cut::Wait };
@@ -154,7 +200,7 @@ enum Cmd {
     Start {
         mic: String,
         pin_relay: bool,
-        reply: Sender<Result<String, String>>,
+        reply: Sender<Result<(String, Instant, Arc<Mutex<CaptureState>>), String>>,
     },
     /// 零拷贝检查从 `from` 起是否满足长口述停顿切段；只有真正需要切段时才返回那一段样本。
     TakeSegment {
@@ -163,11 +209,12 @@ enum Cmd {
         keep_raw: bool,
         reply: Sender<Cut>,
     },
-    Stop(Sender<(Vec<f32>, u32, usize)>),
+    Stop(Sender<(Vec<f32>, u32, usize, bool)>),
 }
 
 pub struct Recorder {
     tx: Sender<Cmd>,
+    active: Mutex<Option<Arc<Mutex<CaptureState>>>>,
 }
 
 impl Recorder {
@@ -184,8 +231,10 @@ impl Recorder {
                             reset_level();
                             match open(&mic, pin_relay) {
                                 Ok((stream, state, rate, name)) => {
-                                    live = Some((stream, state, rate));
-                                    let _ = reply.send(Ok(name));
+                                    let opened = Instant::now();
+                                    state.lock().unwrap().last_delivery = opened;
+                                    live = Some((stream, state.clone(), rate));
+                                    let _ = reply.send(Ok((name, opened, state)));
                                 }
                                 Err(e) => {
                                     let _ = reply.send(Err(e));
@@ -210,11 +259,12 @@ impl Recorder {
                                 let mut guard = state.lock().unwrap();
                                 let samples = std::mem::take(&mut guard.samples);
                                 let base = guard.base;
+                                let interrupted = guard.interrupted(Instant::now());
                                 drop(guard);
-                                let _ = reply.send((samples, rate, base));
+                                let _ = reply.send((samples, rate, base, interrupted));
                                 drop(stream);
                             } else {
-                                let _ = reply.send((Vec::new(), 16000, 0));
+                                let _ = reply.send((Vec::new(), 16000, 0, true));
                             }
                             LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
                         }
@@ -222,11 +272,18 @@ impl Recorder {
                 }
             })
             .expect("recorder thread");
-        Self { tx }
+        Self { tx, active: Mutex::new(None) }
     }
 
     /// 按当前设置打开麦克风，返回实际打开的设备名。
     pub fn start(&self, cfg: &crate::config::Config) -> Result<String, String> {
+        self.start_while(cfg, || ()).map(|(name, _, ())| name)
+    }
+
+    /// 录音线程打开设备期间，主控可同时钉住输入框；时间戳以真正打开为准。
+    pub(crate) fn start_while<T>(
+        &self, cfg: &crate::config::Config, probe: impl FnOnce() -> T,
+    ) -> Result<(String, Instant, T), String> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Cmd::Start {
@@ -235,7 +292,18 @@ impl Recorder {
                 reply: tx,
             })
             .map_err(|e| e.to_string())?;
-        rx.recv().map_err(|e| e.to_string())?
+        let result = probe();
+        let (name, opened, state) = rx.recv().map_err(|e| e.to_string())??;
+        *self.active.lock().unwrap() = Some(state);
+        Ok((name, opened, result))
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.active.lock().unwrap().as_ref().is_some_and(|state| {
+            let mut capture = state.lock().unwrap();
+            if capture.interrupted(Instant::now()) { capture.failed = true; }
+            capture.failed
+        })
     }
 
     pub(crate) fn take_segment_if_ready(&self, from: usize, early: Early, keep_raw: bool) -> Cut {
@@ -248,16 +316,17 @@ impl Recorder {
 
     /// 停止录音，返回原采样率单声道样本及采样率。
     pub fn stop_raw(&self) -> (Vec<f32>, u32) {
-        let (samples, rate, _) = self.stop_buffer();
+        let (samples, rate, _, _) = self.stop_buffer();
         (samples, rate)
     }
 
-    pub(crate) fn stop_buffer(&self) -> (Vec<f32>, u32, usize) {
+    pub(crate) fn stop_buffer(&self) -> (Vec<f32>, u32, usize, bool) {
+        self.active.lock().unwrap().take();
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Stop(tx)).is_err() {
-            return (Vec::new(), 16000, 0);
+            return (Vec::new(), 16000, 0, true);
         }
-        rx.recv().unwrap_or((Vec::new(), 16000, 0))
+        rx.recv().unwrap_or((Vec::new(), 16000, 0, true))
     }
 
     /// 停止录音，返回 16 kHz 单声道样本。
@@ -379,9 +448,12 @@ fn open(mic: &str, pin_relay: bool) -> Result<(cpal::Stream, Arc<Mutex<CaptureSt
     let config = device.default_input_config().map_err(|e| format!("读不到麦克风格式：{e}"))?;
     let rate = config.sample_rate() as u32;
     let channels = config.channels() as usize;
-    let state = Arc::new(Mutex::new(CaptureState::new(rate)));
+    let mut capture = CaptureState::new(rate);
+    if pause_segments_enabled() { capture.pause = Some(Default::default()); }
+    let state = Arc::new(Mutex::new(capture));
     let sink = state.clone();
-    let err = |e| eprintln!("录音出错：{e}");
+    let errors = state.clone();
+    let err = move |e: cpal::Error| errors.lock().unwrap().stream_error(e.kind());
 
     fn push(mono: &mut Vec<f32>, sink: &Mutex<CaptureState>, channels: usize, frames: impl Iterator<Item = f32>) {
         mono.clear();
@@ -806,6 +878,67 @@ pub fn possible_speech(raw: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{match_score, prepare_for_asr, resample, should_cut_segment};
+
+    #[test]
+    fn interruption_watches_driver_delivery_not_voice_activity() {
+        use super::{CaptureState, Duration};
+        use cpal::ErrorKind;
+        let mut state = CaptureState::new(16000);
+        let t = state.last_delivery;
+        state.push_mono(&[0.; 320]);
+        for warning in [ErrorKind::DeviceChanged, ErrorKind::Xrun, ErrorKind::RealtimeDenied] {
+            state.stream_error(warning);
+            assert!(!state.interrupted(t + Duration::from_millis(4999)));
+        }
+        assert!(state.interrupted(t + Duration::from_secs(5)));
+        state.last_delivery = t + Duration::from_secs(5);
+        assert!(!state.interrupted(t + Duration::from_secs(6)));
+        state.stream_error(ErrorKind::DeviceNotAvailable);
+        assert!(state.interrupted(t + Duration::from_secs(6)));
+        assert_eq!(state.samples.len(), 320);
+    }
+
+    #[test]
+    fn adaptive_cuts_reassemble_exactly_with_bias_quiet_speech_and_odd_chunks() {
+        use super::{CaptureState, Cut, Early};
+        for rate in [16000, 44100, 48000] {
+            let frame = rate as usize / 50;
+            let mut adaptive = CaptureState::new(rate);
+            adaptive.pause = Some(Default::default());
+            let mut original = CaptureState::new(rate);
+            let mut pcm = Vec::new();
+            // 两段 5s 正常语音 + 1s 轻声 + 700ms 停顿，带 0.08 直流偏置。
+            for _ in 0..2 {
+                for (frames, amplitude) in [(250, 0.04), (50, 0.001), (35, 0.)] {
+                    pcm.extend((0..frames * frame).map(|i| {
+                        0.08 + amplitude * (std::f32::consts::TAU * 450. * i as f32 / rate as f32).sin()
+                    }));
+                }
+            }
+            pcm.extend([0.002; 103]);
+            let mut recovered = Vec::new();
+            let mut cuts = Vec::new();
+            for chunk in pcm.chunks(373) {
+                adaptive.push_mono(chunk);
+                original.push_mono(chunk);
+                let from = recovered.len();
+                if let Cut::Audio { samples, trial: false, .. } = adaptive.cut(from, rate, Early::Off) {
+                    // 未确认时不提前释放。回放或识别失败时能重新取得完整区间。
+                    assert!(matches!(adaptive.cut(from, rate, Early::Off),
+                        Cut::Audio { samples: retry, .. } if retry == samples));
+                    recovered.extend(samples);
+                    cuts.push(recovered.len() / frame);
+                    adaptive.release_before(recovered.len());
+                }
+            }
+            assert_eq!(cuts, [316, 651]);
+            assert_eq!(adaptive.acc_n, 103);
+            recovered.extend(&adaptive.samples);
+            assert_eq!(recovered, pcm);
+            assert!(matches!(original.cut(0, rate, Early::Off), Cut::Wait));
+            assert_eq!(original.samples, pcm);
+        }
+    }
 
     #[test]
     fn long_capture_retains_uncommitted_samples_and_partial_frames() {

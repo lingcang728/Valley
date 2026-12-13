@@ -2,11 +2,12 @@
 //! - 三层零掉线全局热键（WH_KEYBOARD_LL + Raw Input 监控兜底 + RegisterHotKey 内核兜底），任意界面（含无输入框、桌面、全屏、高权限窗口）随时一按即唤。
 //! - 轻声语音 DSP 预处理（75Hz 高通 + 语音感知自适应响度归一化 + 软限幅 + 首尾静音缓冲 + 70ms 尾音保护）。
 //! - 长口述按停顿切段，逐段送本地 Qwen3.5-4B 后台整理。
-//! - 零阻塞极速上屏：剪贴板粘贴后立即隐藏胶囊并后台按序列号安全还原剪贴板（交付延迟 ~18ms）。
+//! - 安全回填：核对原窗口和输入框，按代次和剪贴板序号异步还原；无法确认时保留结果卡。
 //! - 纠错学习：粘贴后后台观察 60 秒，同一更正第 2 次自动入词典。
 
 pub mod audio;
 mod comparison;
+mod clipboard;
 pub mod config;
 mod context;
 mod decode;
@@ -56,7 +57,7 @@ struct Capsule {
 struct Offer {
     id: u64,
     window: isize,
-    field: Option<Vec<i32>>,
+    field: Option<win::PasteTarget>,
     selection: Option<win::Selection>,
 }
 
@@ -208,42 +209,6 @@ fn show_toast(app: &AppHandle, near: isize, text: impl Into<String>, after: Dura
         },
     );
     hide_later(app, g, after);
-}
-
-fn copy_to_clipboard(text: &str) -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text.to_string()))
-        .is_ok()
-}
-
-/// 极速无阻塞粘贴：写入剪贴板 → 12ms 后发 Ctrl+V → 立刻返回让胶囊秒隐；
-/// 若 `restore` 为 true，后台线程 260ms 后按系统剪贴板序号校验无新复制再还原原剪贴板文字。
-fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> Result<(), &'static str> {
-    let mut cb = arboard::Clipboard::new().map_err(|_| "剪贴板打不开")?;
-    let prev = if restore { cb.get_text().ok() } else { None };
-    cb.set_text(text.to_string()).map_err(|_| "剪贴板写不进去")?;
-    let seq_after = win::clipboard_seq();
-    drop(cb);
-    std::thread::sleep(Duration::from_millis(12));
-    let sent = valid() && win::clipboard_seq() == seq_after && win::send_paste();
-    if let Some(p) = prev {
-        let expected = text.to_string();
-        std::thread::Builder::new()
-            .name("cb-restore".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(260));
-                if win::clipboard_seq() != seq_after {
-                    return;
-                }
-                if let Ok(mut cb2) = arboard::Clipboard::new() {
-                    if cb2.get_text().ok().as_deref() == Some(expected.as_str()) {
-                        let _ = cb2.set_text(p);
-                    }
-                }
-            })
-            .ok();
-    }
-    if sent { Ok(()) } else { Err("目标已变化或粘贴失败") }
 }
 
 fn log_latency(app: &AppHandle, line: serde_json::Value) {
@@ -398,8 +363,7 @@ impl Drop for BgPolisher {
 
 struct Recording {
     target: isize,
-    field: Option<Vec<i32>>,
-    from_ball: bool,
+    field: Option<win::PasteTarget>,
     selection: Option<win::Selection>,
     screen: context::Snapshot,
     id: u64,
@@ -608,6 +572,16 @@ fn asr_style_for(mode: &str) -> Style {
     }
 }
 
+/// 设备中断只允许本地抢救，不把未说完的话写回、送去润色或当作改写指令。
+fn interruption_result(rewrite: bool, partial: String) -> Capsule {
+    if rewrite || partial.trim().is_empty() {
+        let msg = if rewrite { "录音中断，未改动选区" } else { "录音中断，未识别到文字" };
+        Capsule { state: "error", text: msg.into(), note: "no-copy".into() }
+    } else {
+        Capsule { state: "card", text: partial, note: "录音中断，仅部分结果".into() }
+    }
+}
+
 /// 把文字按 UI 自动化焦点状态交付到 `target`，返回交付方式标签和焦点描述。
 fn deliver_final(
     app: &AppHandle,
@@ -616,87 +590,45 @@ fn deliver_final(
     text: &str,
     extra_toast: &str,
     allow_learn: bool,
-    pinned: Option<&[i32]>,
-    from_ball: bool,
+    pinned: Option<&win::PasteTarget>,
 ) -> (&'static str, String) {
-    let now_fg = win::foreground();
-    let same_target = || (target == 0 || win::foreground() == target)
-        && pinned.is_none_or(|field| uia.and_then(win::Uia::field_id).as_deref() == Some(field));
-    if !same_target() {
-        show(app, now_fg, Capsule {
-            state: "card", text: text.to_owned(), note: "焦点已变，未写入".into(),
-        });
+    let now = win::foreground();
+    let card = |note: &str| {
+        show(app, now, Capsule { state: "card", text: text.to_owned(), note: note.into() });
+    };
+    if target == 0 || now != target {
+        card("焦点已变，未写入");
         return ("card:switched", "switched".into());
     }
-
-    let eff_target = if target != 0 { target } else { now_fg };
-    let (focus, focus_desc) = uia
-        .map(|u| u.probe(eff_target))
-        .unwrap_or((Focus::Unknown, "no-uia".into()));
-    trace!("焦点探测：{focus:?} ({focus_desc})");
-
-    if from_ball && focus != Focus::Editable && focus != Focus::Password {
-        show(app, eff_target, Capsule {
-            state: "card", text: text.to_owned(), note: "未确认输入框".into(),
+    let (focus, desc) = uia.map(|u| u.probe(target)).unwrap_or((Focus::Unknown, "no-uia".into()));
+    if focus == Focus::Password {
+        show_toast(app, target, "密码框不自动写入", Duration::from_millis(2500));
+        return ("blocked:password", desc);
+    }
+    let Some(pinned) = pinned.filter(|_| focus == Focus::Editable) else {
+        card("未确认原输入框");
+        return ("card:no-field", desc);
+    };
+    if !win::wait_modifiers_released() {
+        card("请松开修饰键");
+        return ("card:not-ready", desc);
+    }
+    if let Err(why) = clipboard::paste(text, || pinned.matches(uia)) {
+        card(why);
+        return ("card:guarded", desc);
+    }
+    if !extra_toast.is_empty() {
+        show_toast(app, target, extra_toast, Duration::from_millis(2500));
+    } else {
+        hide(app);
+    }
+    if allow_learn && config::learning_enabled() {
+        let app_cb = app.clone();
+        learn::start_watch(app.clone(), target, pinned.field.clone(), text.to_string(), move |note| {
+            send_ev(&app_cb, Ev::Learned(target, note));
         });
-        return ("card:no-field", focus_desc);
     }
-    match focus {
-        Focus::Password => {
-            show_toast(app, eff_target, "密码框不自动写入", Duration::from_millis(2500));
-            ("blocked:password", focus_desc)
-        }
-        Focus::NotEditable => {
-            let _ = copy_to_clipboard(text);
-            show_toast(
-                app,
-                eff_target,
-                "没有输入框，已复制 · Ctrl+V 粘贴",
-                Duration::from_millis(2600),
-            );
-            ("clipboard:not-editable", focus_desc)
-        }
-        Focus::Editable | Focus::Unknown => {
-            if !win::wait_modifiers_released() || !same_target() {
-                show(app, eff_target, Capsule {
-                    state: "card", text: text.to_string(), note: "未写入，可复制".into(),
-                });
-                return ("card:not-ready", focus_desc);
-            }
-
-            let restore = focus == Focus::Editable;
-            let field = if allow_learn && eff_target != 0 && config::learning_enabled() {
-                uia.and_then(win::Uia::field_id)
-            } else { None };
-            match paste_text_fast(text, restore, same_target) {
-                Ok(()) => {
-                    if !extra_toast.is_empty() {
-                        show_toast(app, eff_target, extra_toast, Duration::from_millis(2500));
-                    } else {
-                        hide(app);
-                    }
-                    if let Some(field) = field {
-                        let app_cb = app.clone();
-                        let t_cb = eff_target;
-                        learn::start_watch(app.clone(), eff_target, field, text.to_string(), move |note| {
-                            send_ev(&app_cb, Ev::Learned(t_cb, note));
-                        });
-                    }
-                    if restore {
-                        ("paste:editable", focus_desc)
-                    } else {
-                        ("paste:unknown", focus_desc)
-                    }
-                }
-                Err(why) => {
-                    show(app, eff_target, Capsule {
-                        state: "card", text: text.to_string(), note: why.into(),
-                    });
-                    ("card:clipboard-err", focus_desc)
-                }
-            }
-        }
-    }
+    ("paste:editable", desc)
 }
 
 fn orb_enabled(rewrite: bool) -> bool {
@@ -716,20 +648,25 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     let start_recording = |rec: &audio::Recorder, app: &AppHandle, pressed: Instant, offer: Option<Offer>, from_ball: bool| -> Option<Recording> {
         win::swallow_alt_menu_if_held();
         learn::finish_watch();
-        if let Some(o) = &offer { win::return_overlay_focus(o.window); }
+        if let Some(original) = offer.as_ref().and_then(|o| o.field.as_ref()) {
+            original.return_overlay_focus();
+        }
         let near = win::foreground();
         let mut cfg = config::get();
         let field = offer.as_ref().and_then(|o| o.field.clone());
         if offer.as_ref().is_some_and(|o| o.window != near)
-            || field.as_ref().is_some_and(|id| uia.as_ref().and_then(win::Uia::field_id).as_ref() != Some(id)) {
+            || field.as_ref().is_some_and(|target| !target.matches(uia.as_ref())) {
             let g = show(app, near, Capsule { state: "error", text: "输入框已变化".into(), note: "no-copy".into() });
             hide_later(app, g, Duration::from_secs(2));
             return None;
         }
-        match rec.start(&cfg) {
-            Ok(mic_name) => {
-                let opened = Instant::now();
+        // 键盘触发也锁定原输入框。打开设备和查询 UIA 并行，避免把开头的声音丢给焦点探测。
+        match rec.start_while(&cfg, || {
+            if offer.is_some() { field } else { win::PasteTarget::read(near, uia.as_ref()) }
+        }) {
+            Ok((mic_name, opened, field)) => {
                 win::BUSY.store(true, Ordering::SeqCst);
+                decoder.prewarm();
                 let selected = match offer.and_then(|o| o.selection) {
                     Some(sel) if cfg.rewrite_selection && uia.as_ref().is_some_and(|u| sel.valid_target(u)) => Ok(Some(sel)),
                     Some(_) => Err("选区已变化"),
@@ -739,6 +676,11 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     }
                     None => Ok(None),
                 };
+                // 设备打开时若切到了同一窗口的另一个选区，不得把它当作本次改写目标。
+                let selected = selected.and_then(|s| match &s {
+                    Some(range) if !field.as_ref().is_some_and(|p| range.belongs_to(p)) => Err("选区已变化"),
+                    _ => Ok(s),
+                });
                 let selection = match selected {
                     Ok(s) => s,
                     Err(msg) => {
@@ -767,7 +709,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     },
                 );
                 Some(Recording {
-                    target: near, field, from_ball,
+                    target: near, field,
                     screen,
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                     _polish_session: (cfg.mode == "tidy" || selection.is_some()).then(|| polisher.begin()),
@@ -782,7 +724,9 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     fresh: true,
                     seg_start: 0,
                     pending: None,
-                    next_cut: opened + if early == Early::Eligible { Duration::from_millis(1500) } else { Duration::from_secs(audio::SEGMENT_SECONDS as u64) },
+                    next_cut: opened + if early == Early::Eligible { Duration::from_millis(1500) }
+                        else if audio::pause_segments_enabled() { Duration::from_secs(5) }
+                        else { Duration::from_secs(audio::SEGMENT_SECONDS as u64) },
                     committed_aliased: Vec::new(),
                     committed_hits: Vec::new(),
                     bg_polish: None,
@@ -830,13 +774,13 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let cfg = st.cfg.clone();
         let held = released.saturating_duration_since(st.t0);
         let target = st.target;
-        win::return_overlay_focus(target);
+        if let Some(original) = &st.field { original.return_overlay_focus(); }
 
         let no_segments = st.committed_aliased.is_empty();
         let test_wav = cfg!(debug_assertions) && std::env::var_os("VALLEY_TEST_WAV").is_some();
 
         // 按住模式误触秒松：不等尾音，立即关闭。
-        if !test_wav && no_segments && cfg.trigger == "hold" && held < MIN_HOLD {
+        if !test_wav && no_segments && cfg.trigger == "hold" && held < MIN_HOLD && !rec.interrupted() {
             if let Some(mut bg) = st.bg_polish.take() {
                 bg.cancel();
             }
@@ -862,7 +806,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             },
         );
         let mut control = Finishing { events: rx, esc_raw: cfg.esc_raw, raw: false };
-        if !test_wav && control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
+        if !test_wav && !rec.interrupted() && control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
             let _ = rec.stop_raw();
             win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
@@ -870,7 +814,16 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
 
         // 在等待分段结果之前关闭麦克风并固定尾音边界，不把推理耗时录进下一段。
-        let (all_raw, rate, base) = rec.stop_buffer();
+        let (all_raw, rate, base, interrupted) = rec.stop_buffer();
+        if interrupted {
+            st.bg_polish.take();
+            if st.selection.is_some() {
+                win::BUSY.store(false, Ordering::SeqCst);
+                let g = show(app, target, interruption_result(true, String::new()));
+                hide_later(app, g, Duration::from_secs(3));
+                return;
+            }
+        }
         let capture_ms = released.elapsed().as_millis();
         // 这里一定检查到最后一个样本，覆盖最后一次轮询到松键后 70ms 的盲区。
         if st.early.invalid(&all_raw) {
@@ -922,7 +875,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             None
         };
 
-        if !test_override && no_segments && st.seg_start == 0 && tail_16k.len() < 4800 {
+        if !interrupted && !test_override && no_segments && st.seg_start == 0 && tail_16k.len() < 4800 {
             if let Some(mut bg) = st.bg_polish.take() {
                 bg.cancel();
             }
@@ -971,6 +924,25 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             Err(error) => failure = Some(error),
         }
 
+        if interrupted {
+            for event in rx.try_iter() {
+                if control.handle(event).is_err() { return abort(); }
+            }
+            let mut parts = st.committed_aliased;
+            if !tail_aliased.trim().is_empty() { parts.push(tail_aliased); }
+            let result = interruption_result(false, text::join_parts(&parts));
+            if result.state == "card" {
+                *app.state::<Arc<Shared>>().last.lock().unwrap() = result.text.clone();
+            }
+            log_latency(app, serde_json::json!({
+                "session": st.id, "how": "interrupted", "segments": parts.len(),
+                "tail_failed": failure.is_some(), "total_ms": released.elapsed().as_millis(),
+            }));
+            win::BUSY.store(false, Ordering::SeqCst);
+            let g = show(app, target, result);
+            hide_later(app, g, Duration::from_secs(3));
+            return;
+        }
         if let Some(error) = failure {
             if st.selection.is_some() {
                 win::BUSY.store(false, Ordering::SeqCst);
@@ -1050,7 +1022,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             for event in rx.try_iter() {
                 if control.handle(event).is_err() { return abort(); }
             }
-            let pasted = ready && paste_text_fast(&edited, true, || uia.is_some_and(|u| selected.valid_target(u))).is_ok();
+            let pasted = ready && clipboard::paste(&edited, unchanged).is_ok();
             log_latency(app, serde_json::json!({
                 "mode": "rewrite", "session": st.id, "source": "uia", "pasted": pasted
             }));
@@ -1200,10 +1172,13 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
         *app.state::<Arc<Shared>>().last.lock().unwrap() = final_text.clone();
         let t_deliver = Instant::now();
-        let (how, _) = deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball);
+        let (how, _) = deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_ref());
+        // 诊断 WAV 的重采样、落盘时间不是用户等待的交付时间。
+        let deliver_ms = t_deliver.elapsed().as_millis();
+        let total_ms = released.elapsed().as_millis();
         win::BUSY.store(false, Ordering::SeqCst);
 
-        st.comparison.finish(&cfg.mode, &joined_aliased, &final_text, released.elapsed().as_millis());
+        st.comparison.finish(&cfg.mode, &joined_aliased, &final_text, total_ms);
 
         if let Some(dir) = st.diag.then(|| diag_dir(app)).flatten() {
             let _ = std::fs::create_dir_all(&dir);
@@ -1241,11 +1216,13 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 "early_reused": reused,
                 "capture_ms": capture_ms,
                 "segment_wait_ms": segment_wait_ms,
+                "pause_segments_enabled": audio::pause_segments_enabled(),
+                "last_asr_warm_ms": decoder.last_warm_ms(),
                 "stop_ms": stop_ms,
                 "asr_ms": asr_ms,
                 "polish_ms": polish_ms,
-                "deliver_ms": t_deliver.elapsed().as_millis(),
-                "total_ms": released.elapsed().as_millis(),
+                "deliver_ms": deliver_ms,
+                "total_ms": total_ms,
                 "chars": final_text.chars().count(),
                 "gain_db": (st.max_gain_db * 10.0).round() / 10.0,
                 "mode": cfg.mode,
@@ -1399,13 +1376,18 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                             }
                             win::swallow_alt_menu_if_held();
                             let target = win::foreground();
-                            let _ = deliver_final(&app, uia.as_ref(), target, &last, "", false, None, false);
+                            let field = win::PasteTarget::read(target, uia.as_ref());
+                            let _ = deliver_final(&app, uia.as_ref(), target, &last, "", false, field.as_ref());
                         }
                     }
                 }
             },
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(st) = &mut recording {
+                if recording.is_some() && rec.interrupted() {
+                    if let Some(st) = recording.take() {
+                        finish_recording(st, Instant::now(), &rec, &rx, &app, uia.as_ref());
+                    }
+                } else if let Some(st) = &mut recording {
                     next_level = Instant::now() + Duration::from_millis(40);
                     let _ = app.emit_to("capsule", "level", audio::level());
                     st.tick(&rec, &decoder, &polisher);
@@ -1417,10 +1399,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                         let Some(sel) = uia.as_ref().and_then(|u| u.selection(target).ok().flatten()) else { continue };
                         Some(sel)
                     } else { None };
-                    let field = uia.as_ref().and_then(|u| {
-                        let el = u.focused()?;
-                        (u.probe(target).0 == Focus::Editable).then(|| win::field_id(&el)).flatten()
-                    });
+                    let field = win::PasteTarget::read(target, uia.as_ref());
                     if target != win::foreground() || !rx.is_empty()
                         || copy_invalidated(seq, win::clipboard_seq()) { continue; }
                     let id = show(&app, target, Capsule {
@@ -1548,7 +1527,9 @@ fn remove_learned(app: AppHandle, canonical: String) -> Result<dict::LearnedStor
 fn capsule_copy(app: AppHandle, id: u64) {
     if id != app.state::<Arc<Shared>>().generation.load(Ordering::Acquire) { return; }
     let text = app.state::<Arc<Shared>>().last.lock().unwrap().clone();
-    if copy_to_clipboard(&text) { send_ev(&app, Ev::Hide(id)); }
+    if clipboard::copy(&text, || id != 0 && id == app.state::<Arc<Shared>>().generation.load(Ordering::Acquire)) {
+        send_ev(&app, Ev::Hide(id));
+    }
 }
 
 #[tauri::command]
@@ -1752,6 +1733,18 @@ mod pipeline_tests {
     use super::*;
 
     #[test]
+    fn interrupted_speech_only_offers_a_local_partial_result() {
+        let partial = interruption_result(false, "半句话".into());
+        assert_eq!(partial.state, "card");
+        assert_eq!(partial.text, "半句话");
+        assert!(partial.note.contains("部分"));
+        let rewrite = interruption_result(true, "改写指令".into());
+        assert_eq!(rewrite.state, "error");
+        assert!(!rewrite.text.contains("改写指令"));
+        assert_eq!(interruption_result(false, "".into()).note, "no-copy");
+    }
+
+    #[test]
     fn selection_waits_for_copy_and_keyboard_capsule_clears_the_toolbar() {
         assert_eq!(offer_delay(true), Duration::from_secs(1));
         assert!(offer_delay(false) < offer_delay(true));
@@ -1803,7 +1796,7 @@ mod pipeline_tests {
 
     fn empty_recording() -> Recording {
         Recording {
-            target: 0, field: None, from_ball: false,
+            target: 0, field: None,
             selection: None,
             screen: Default::default(),
             id: 1, cfg: config::Config::default(), t0: Instant::now(), fresh: false,
