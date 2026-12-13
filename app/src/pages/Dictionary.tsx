@@ -111,7 +111,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
         { id: 'learn', title: '学词', render: () => <LearnCard store={store} setStore={setStore} total={total} sounds={d.sound_alike === true} /> },
         { id: 'review', title: '待分拣', render: () => <ReviewCard items={items} d={d} decide={decide} /> },
         { id: 'terms', title: '词条', render: () => <TermsCard items={items} setD={setD} /> },
-        { id: 'try', title: '试一句', render: () => <TryCard matcher={matcher} revision={[d, store]} /> },
+        { id: 'try', title: '试一句', render: () => <TryCard matcher={matcher} decisions={d} store={store} /> },
       ]}
     />
   )
@@ -165,11 +165,11 @@ function LearnCard({ store, setStore, total, sounds }: { store: LearnedStore; se
     <Card title="学词" aside={<CardButton size="sm" disabled={saving} onClick={() => adding ? setAdding(false) : edit()}>{adding ? '取消' : '添加词条'}</CardButton>}>
       <Row
         label="改过的词自动记住"
-        help={`写入后 60 秒内，在同一个输入框里把听错的词改对，停顿约一秒后，山谷会记下 **错 → 对**。可以接着改下一个词。
+        help={`写入后 60 秒内，在同一个输入框里把听错的词改对，停顿片刻或发送后，山谷会记下 **错 → 对**。可以接着改下一个词。
 
-- 不同听写里两次改成同一个、读音或拼写接近的英文专名，才自动收入。中文和有歧义的改动由你确认
+- 不同听写里两次改成同一个词条（英文专名、型号或 2 字以上中文词，排除常用词和冲突改动），自动收入生效；有歧义或常用词改动仍需你确认
 - 只保存短词对、应用名、次数和时间，不保存整段输入框文字
-- 点已收入的别名可以修改或单独移除。两字中文别名只在不紧邻其他汉字时生效，单字不能做别名
+- 点已收入的别名可以修改或单独移除；单字和常用虚词不能做别名
 - 密码框不读`}
       >
         <div className="flex items-center gap-3">
@@ -380,7 +380,7 @@ function TermLine({ it, onCanonical }: { it: TriageItem; onCanonical?: (c: strin
       <span className="text-label font-semibold">{it.canonical}</span>
       {it.version && <Tag tone="blue">{[it.version.series.join(' '), it.version.version.join(' '), it.version.tier.join(' ')].filter(Boolean).join(' · ')}</Tag>}
       {it.aliases.map((a) =>
-        onCanonical ? (
+        onCanonical && normalize(a) === it.id ? (
           <CardButton size="sm"
             key={a}
             onClick={() => onCanonical(a)}
@@ -403,7 +403,7 @@ function List({ children }: { children: ReactNode }) {
 
 // ------------------------------------------------------------------ 试一句
 
-function TryCard({ matcher, revision }: { matcher: ReturnType<typeof createMatcher> | null; revision: unknown[] }) {
+function TryCard({ matcher, decisions, store }: { matcher: ReturnType<typeof createMatcher> | null; decisions: DictionaryDecisions; store: LearnedStore }) {
   const [text, setText] = useState(SAMPLE)
   const [parts, setParts] = useState<Segment[]>([])
   const [error, setError] = useState(false)
@@ -419,7 +419,7 @@ function TryCard({ matcher, revision }: { matcher: ReturnType<typeof createMatch
       }).catch(() => { if (!stale) { setParts([]); setError(true) } })
     }, 65)
     return () => { stale = true; clearTimeout(timer) }
-  }, [matcher, text, revision])
+  }, [matcher, text, decisions, store])
   const changed = parts.filter(s => s.hit && s.hit !== s.text).length
   const near = parts.filter(s => s.sound && s.hit !== s.text).length
   return (

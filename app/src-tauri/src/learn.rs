@@ -1,6 +1,6 @@
 //! 纠错学习：
 //! 粘贴成功且设置开启时观察输入框 60 秒（读不到文字的控件会立刻放弃）。
-//! 读到的输入框文字只在内存里，观察结束即丢弃；可信英文专名更正第 2 次才自动收录，其余需确认。
+//! 读到的输入框文字只在内存里，观察结束即丢弃；稳定或发送后提取短词更正，非常用词且无冲突的更正第 2 次自动收录，其余需确认。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -53,30 +53,30 @@ pub fn start_watch(
             let app_name = crate::win::exe_name(target_hwnd);
             let pasted = pasted.trim();
             let length = pasted.encode_utf16().count();
-            let limit = length + 640;
+            let limit = length + 4096;
             let mut baseline = None;
             for _ in 0..8 {
                 if !permitted() || !same_field() || WATCH_SEQ.load(Ordering::SeqCst) != my_seq { return; }
-                // Chromium 重建文字节点后旧 Range 可能停在粘贴时的内容。短输入框逐次重读。
+                // Chromium 重建文字节点后旧 Range 可能停在粘贴时的内容。优先读取完整短输入框，超长编辑器回退光标附近。
                 for window in [Some(crate::win::EditWindow::Value), Some(crate::win::EditWindow::Editor),
                     crate::win::EditWindow::near_caret(&el, length)]
                     .into_iter().flatten() {
                     let Some(raw) = window.read(&el, limit) else { continue };
                     let before = norm_nl(&raw);
-                    let Some((prefix, suffix)) = before.split_once(pasted) else { continue };
-                    if suffix.contains(pasted) { continue; }
+                    let Some((prefix, suffix)) = before.rsplit_once(pasted) else { continue };
                     baseline = Some((window, prefix.to_owned(), suffix.to_owned(), before));
                     break;
                 }
                 if baseline.is_some() { break; }
                 std::thread::sleep(Duration::from_millis(65));
             }
-            let Some((window, prefix, suffix, before)) = baseline else { return };
+            let Some((mut window, prefix, suffix, before)) = baseline else { return };
             let events = uia.text_events(&el);
             let start = Instant::now();
             let mut pending = PendingEdit::default();
             let mut seen = std::collections::HashSet::new();
             let mut misses = 0;
+            let mut was_composing = false;
             let mut enter = crate::win::ENTER_AT.load(Ordering::Relaxed);
             let mut record = |after: &str| {
                 let mut notes = Vec::new();
@@ -100,32 +100,56 @@ pub fn start_watch(
             while start.elapsed() < Duration::from_secs(60) {
                 events.wait();
                 if !permitted() { return; }
-                if WATCH_SEQ.load(Ordering::SeqCst) != my_seq || !same_field() { break; }
+                let now = start.elapsed();
+                if WATCH_SEQ.load(Ordering::SeqCst) != my_seq || !same_field() {
+                    if !was_composing {
+                        if let Some(snapshot) = pending.take_if_settled(now, 250) {
+                            record(&snapshot);
+                        }
+                    }
+                    break;
+                }
                 let key = crate::win::ENTER_AT.load(Ordering::Relaxed);
                 let sent = key != enter;
                 enter = key;
                 if crate::win::composing(&el) {
+                    was_composing = true;
                     pending.clear();
                     continue;
                 }
-                let Some(raw) = window.read(&el, limit) else {
+                was_composing = false;
+                let Some(raw) = window.read_or_refresh(&el, length, limit) else {
                     misses += 1;
-                    if misses >= 3 { break; }
+                    if misses >= 3 {
+                        if let Some(snapshot) = pending.take_if_settled(now, 250) {
+                            record(&snapshot);
+                        }
+                        break;
+                    }
                     continue;
                 };
                 misses = 0;
                 let mut after = norm_nl(&raw);
-                if after.trim().is_empty() { break; }
+                if after.trim().is_empty() {
+                    // 发送按钮或回车清空输入框：若是刚改完词提交，立刻结算上一次非组字态的改动。
+                    let min_age = if sent { 0 } else { 150 };
+                    if let Some(snapshot) = pending.take_if_settled(now, min_age) {
+                        record(&snapshot);
+                    }
+                    break;
+                }
                 if sent && after.ends_with('\n') && !suffix.ends_with('\n') { after.pop(); }
                 if after == before || !matches_frame(&after, &prefix, &suffix) {
                     pending.clear();
-                } else if pending.observe(after, start.elapsed()) {
+                } else if sent && pending.waiting && pending.text == after {
+                    if let Some(snapshot) = pending.take_if_settled(now, 0) {
+                        record(&snapshot);
+                    }
+                } else if pending.observe(after, now) {
                     record(&pending.text);
                 }
                 // 回车也可能是输入法确认或插入换行，继续等真实的发送、失焦或下一次口述。
             }
-            // Never promote a transient IME fragment when focus or generation changes.
-            // Only the observations that passed the stability check above are evidence.
         })
         .ok();
 }
@@ -150,11 +174,19 @@ impl PendingEdit {
             self.since = now;
             self.waiting = true;
         }
-        if self.waiting && now.saturating_sub(self.since) >= Duration::from_millis(900) {
+        if self.waiting && now.saturating_sub(self.since) >= Duration::from_millis(600) {
             self.waiting = false;
             return true;
         }
         false
+    }
+
+    fn take_if_settled(&mut self, now: Duration, min_age_ms: u64) -> Option<String> {
+        if self.waiting && !self.text.is_empty() && now.saturating_sub(self.since) >= Duration::from_millis(min_age_ms) {
+            self.waiting = false;
+            return Some(self.text.clone());
+        }
+        None
     }
 }
 
@@ -360,19 +392,19 @@ fn corrections(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Vec<Edi
     };
     let before_offsets = offsets(pasted);
     let after_offsets = offsets(revised);
+    let single = merged.len() == 1;
     let mut edits: Vec<Edit> = merged.into_iter().filter_map(|mut sp| {
         if sp.p0 == sp.p1 || sp.r0 == sp.r1 { return None; }
-        let mut auto = !rewrite;
         let x = &p[sp.p0..sp.p1];
         let y = &r[sp.r0..sp.r1];
         if rewrite && (x.len() > 4 || y.len() > 4) && !x.iter().all(|c| is_latin_word_char(*c) || *c == ' ') {
             return None;
         }
+        let mut auto = !rewrite || (single && x.len() <= 16 && y.len() <= 16);
         if is_num_or_time_only(&x.iter().collect::<String>()) && is_num_or_time_only(&y.iter().collect::<String>()) { return None; }
         if x.len() == 1 && y.len() == 1 && is_han(x[0]) && is_han(y[0]) {
             if "的地得再在他她它吗嘛吧呢了".contains(x[0]) || "的地得再在他她它吗嘛吧呢了".contains(y[0]) { return None; }
-            auto = false;
-            // Suggest a local phrase for human confirmation. Never learn a lone character globally.
+            // Expand single-character Chinese correction to a 2-char phrase; never learn a lone character globally.
             if sp.p0 > 0 && sp.r0 > 0 && p[sp.p0-1] == r[sp.r0-1] && is_han(p[sp.p0-1]) {
                 sp.p0 -= 1;
                 sp.r0 -= 1;
@@ -389,8 +421,7 @@ fn corrections(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Vec<Edi
         for word in [&wrong, &right] {
             if word.chars().count() > 32 || !word.chars().any(char::is_alphabetic)
                 || word.split_whitespace().count() > 4
-                || !word.chars().all(|c| c.is_alphanumeric() || " -_’'".contains(c)) { return None; }
-            if word.chars().any(is_han) { auto = false; }
+                || !word.chars().all(|c| c.is_alphanumeric() || " -_.’'".contains(c)) { return None; }
         }
         if wrong.chars().count() == 1 || right.chars().count() == 1 { auto = false; }
         Some(Edit { wrong, right, auto })
@@ -421,22 +452,25 @@ mod tests {
     use super::extract_correction;
 
     #[test]
-    fn stable_edits_report_once_and_resume_after_ime() {
+    fn stable_edits_report_once_and_flush_on_submit() {
         use super::{PendingEdit, Duration};
         let mut p = PendingEdit::default();
         let ms = Duration::from_millis;
         assert!(!p.observe("pin".into(), ms(0)));
-        assert!(!p.observe("拼音".into(), ms(700)));
-        assert!(!p.observe("拼音".into(), ms(1200)));
-        assert!(p.observe("拼音".into(), ms(1600)));
-        assert!(!p.observe("拼音".into(), ms(3000)));
+        assert!(!p.observe("拼音".into(), ms(400)));
+        assert!(!p.observe("拼音".into(), ms(850)));
+        assert!(p.observe("拼音".into(), ms(1000)));
+        assert!(!p.observe("拼音".into(), ms(2000)));
         p.clear();
-        assert!(!p.observe("拼音和山谷".into(), ms(3100)));
-        assert!(p.observe("拼音和山谷".into(), ms(4010)));
+        assert!(!p.observe("拼音和山谷".into(), ms(2100)));
+        // Too fresh for focus-loss flush, but immediate submit (Enter) still flushes.
+        assert!(p.take_if_settled(ms(2200), 250).is_none());
+        assert_eq!(p.take_if_settled(ms(2200), 0).as_deref(), Some("拼音和山谷"));
+        assert!(p.take_if_settled(ms(2600), 0).is_none());
     }
 
     #[test]
-    fn technical_edits_stay_out_of_learning_and_han_needs_review() {
+    fn technical_edits_stay_out_of_learning_and_conflicts_need_review() {
         for (original, revised) in [
             ("打开 https://example.org/tabless", "打开 https://example.org/Typeless"),
             ("发给 tabless@example.org", "发给 Typeless@example.org"),
@@ -450,7 +484,7 @@ mod tests {
         assert!(super::corrections("tabless", "https://example.com/", "", "https://example.com/Typeless").is_empty());
         let mixed = super::corrections("先把克劳德代码打开看看", "", "", "先把Claude Code打开看看");
         assert_eq!(mixed.len(), 1);
-        assert!(!mixed[0].auto);
+        assert!(mixed[0].auto);
         let competing = super::corrections("打开 tabless 和 tabless", "", "", "打开 Typeless 和 Tablets");
         assert_eq!(competing.len(), 2);
         assert!(competing.iter().all(|x| !x.auto));
@@ -534,14 +568,18 @@ mod tests {
     }
 
     #[test]
-    fn local_edits_preserve_context_and_require_confirmation_when_ambiguous() {
+    fn local_edits_preserve_context_and_allow_chinese_and_short_auto_learning() {
         let edits = super::corrections("去沙县吃扁肉", "", "", "去沙县吃扁食");
         assert_eq!(edits[0].wrong, "扁肉");
         assert_eq!(edits[0].right, "扁食");
-        assert!(!edits[0].auto);
+        assert!(edits[0].auto);
+        let homophone = super::corrections("开启轻生测试", "", "", "开启轻声测试");
+        assert_eq!(homophone[0].wrong, "轻生");
+        assert_eq!(homophone[0].right, "轻声");
+        assert!(homophone[0].auto);
         let short = super::corrections("tabless", "", "", "Typeless");
         assert_eq!(short[0].right, "Typeless");
-        assert!(!short[0].auto);
+        assert!(short[0].auto);
         let long = "普通句子。".repeat(300);
         let edits = super::corrections(&format!("{long}请打开 tabless。"), "", "", &format!("{long}请打开 Typeless。"));
         assert_eq!(edits[0].right, "Typeless");

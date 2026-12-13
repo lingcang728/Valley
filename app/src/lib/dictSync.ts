@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import source from '@/data/starter-dictionary.json'
 import seed from '@/data/seed-aliases.json'
 import type { AliasEntry } from '@/lib/alias'
-import { triage } from '@/lib/triage'
+import { itemsFromStored, normalize, triage, type TriageItem } from '@/lib/triage'
 import { isTauri } from '@/lib/config'
 
 export interface DictionaryDecisions {
@@ -14,8 +14,14 @@ export interface DictionaryDecisions {
   sound_alike?: boolean
 }
 
+export interface StoredDictionary {
+  entries: AliasEntry[]
+  decisions: DictionaryDecisions | null
+}
+
 const key = 'valley.dictionaryDecisions'
-let base: ReturnType<typeof triage> | undefined
+let starterBase: ReturnType<typeof triage> | undefined
+let loadedItems: TriageItem[] | null = null
 let snapshot: DictionaryDecisions | null = null
 const subscribers = new Set<() => void>()
 let initializing: Promise<void> | undefined
@@ -43,21 +49,34 @@ export function useDecisions() {
 /** 常被写歪的写法（seed-aliases.json），永远生效。 */
 export const SEED_ENTRIES: AliasEntry[] = seed.entries
 
-/** 迁移和展示共用一份分拣结果。新版词典直接打开听写页时无需计算。 */
-export function dictionaryItems(canonical: DictionaryDecisions['canonical']) {
-  base ??= triage(source.entries.map(e => e.term))
-  return base.items.map(it => {
+/** 迁移和展示共用一份分拣结果。已有个人词典优先于内置示例词典。 */
+export function dictionaryItems(canonical: DictionaryDecisions['canonical']): TriageItem[] {
+  const items = loadedItems ?? (starterBase ??= triage(source.entries.map(e => e.term))).items
+  return items.map(it => {
     const c = canonical[it.id]
     if (!c || c === it.canonical) return it
-    return { ...it, canonical: c, aliases: [it.canonical, ...it.aliases].filter(a => a !== c) }
+    return { ...it, canonical: c, aliases: Array.from(new Set([it.canonical, ...it.aliases].filter(a => a !== c))) }
   })
 }
 
 export function buildActiveEntries(d: DictionaryDecisions): AliasEntry[] {
-  return dictionaryItems(d.canonical)
-    .filter((it) => (it.pile === 'review' ? d.accept[it.id] === true : true))
-    .map((it) => ({ canonical: it.canonical, aliases: it.aliases }))
-    .concat(SEED_ENTRIES)
+  const byId = new Map<string, AliasEntry>()
+  for (const it of dictionaryItems(d.canonical)) {
+    if (it.pile === 'review' && d.accept[it.id] !== true) continue
+    byId.set(it.id, { canonical: it.canonical, aliases: [...it.aliases] })
+  }
+  for (const s of SEED_ENTRIES) {
+    const id = normalize(s.canonical)
+    const existing = byId.get(id)
+    if (!existing) {
+      byId.set(id, { canonical: s.canonical, aliases: [...s.aliases] })
+    } else {
+      for (const a of s.aliases) {
+        if (a !== existing.canonical && !existing.aliases.includes(a)) existing.aliases.push(a)
+      }
+    }
+  }
+  return Array.from(byId.values())
 }
 
 async function persist(decisions: DictionaryDecisions) {
@@ -78,10 +97,17 @@ export function updateDecisions(change: (previous: DictionaryDecisions) => Dicti
 }
 
 async function initialize() {
-  const saved = isTauri() ? await invoke<DictionaryDecisions | null>('get_decisions') : null
-  if (saved) {
-    publish(saved)
-    return
+  if (isTauri()) {
+    const stored = await invoke<StoredDictionary>('get_dictionary')
+    if (stored.entries.length > 0 || stored.decisions !== null) {
+      loadedItems = itemsFromStored(stored.entries, stored.decisions?.accept)
+      if (stored.decisions) {
+        publish(stored.decisions)
+        return
+      }
+      await persist({ accept: {}, canonical: {}, sound_alike: false })
+      return
+    }
   }
   const raw = localStorage.getItem(key)
   const legacy = raw ? JSON.parse(raw) as DictionaryDecisions : { accept: {}, canonical: {} }

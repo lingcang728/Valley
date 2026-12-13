@@ -241,7 +241,6 @@ function toDevices(list: MediaDeviceInfo[]): Device[] {
     .map((d, i) => ({ id: d.deviceId, rawLabel: d.label, name: d.label.replace(/\s*\([^()]*(\([^()]*\))?[^()]*\)\s*$/, '') || `输入设备 ${i + 1}` }))
 }
 
-const isRelay = (d: Device) => /relay|cable\s+output/i.test(d.rawLabel)
 type Phase = 'idle' | 'quiet' | 'speak'
 
 function MicCard() {
@@ -282,7 +281,7 @@ function MicCard() {
       if (token !== generation.current) return
       setDevices(list)
       // 只在进卡片时按设置自动选设备；手动选过就听用户的。
-      const want = auto && (config.pin_relay ? list.find(isRelay) : list.find((d) => d.rawLabel === config.mic))
+      const want = auto && config.mic ? list.find((d) => d.rawLabel === config.mic) : undefined
       if (want && want.id !== id) {
         setDeviceId(want.id)
       }
@@ -314,12 +313,12 @@ function MicCard() {
       document.removeEventListener('visibilitychange', sync)
       stop()
     }
-  }, [centered, deviceId, config.pin_relay, config.mic])
+  }, [centered, deviceId, config.mic])
 
   const pick = (id: string) => {
     setDeviceId(id)
     const d = devices.find((x) => x.id === id)
-    void patch({ mic: d?.rawLabel ?? '', ...(!d || !isRelay(d) ? { pin_relay: false } : {}) })
+    void patch({ mic: d?.rawLabel ?? '' })
   }
 
   const runTest = async () => {
@@ -342,7 +341,6 @@ function MicCard() {
   const current = devices.find((d) => d.id === deviceId)
   const fallbackMic = config.mic ? config.mic.replace(/\s*\([^()]*(\([^()]*\))?[^()]*\)\s*$/, '') : '系统默认'
   const shownMic = current?.name ?? fallbackMic
-  const relay = devices.find(isRelay)
   const v = test && verdict(test)
 
   const triggerLabel = (
@@ -374,17 +372,6 @@ function MicCard() {
               </GlassMenuGroup>
             </GlassMenuContent>
           </GlassMenu>
-        </Row>
-        <Row label="固定用 Relay" help={relay ? `已连接「${relay.name}」。开着时插拔后也优先用它，不跳回系统默认。` : '接上名字带 Relay 的麦克风后，开着时总是优先用它，插拔后不跳回系统默认。'}>
-          <CardSwitch
-            checked={config.pin_relay}
-            onChange={(on) => {
-              void patch({ pin_relay: on })
-              if (on && relay) {
-                setDeviceId(relay.id)
-              }
-            }}
-          />
         </Row>
         <Row
           label="轻声测试"

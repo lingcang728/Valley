@@ -1,4 +1,4 @@
-import { Component, memo, useEffect, useState, type ReactNode } from 'react'
+import { Component, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { ComputerIcon, Moon02Icon, Sun03Icon } from '@hugeicons/core-free-icons'
@@ -6,10 +6,11 @@ import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
 import { GlassToaster } from '@/components/liquid-glass/glass-toast'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
 import { isTauri } from '@/lib/config'
-import { runPageTransition, useTheme, type ThemeChoice } from '@/lib/theme'
+import { runPageTransition, useResolvedTheme, useTheme, type ThemeChoice } from '@/lib/theme'
 import { DictationPage } from '@/pages/Dictation'
 import { DictionaryPage } from '@/pages/Dictionary'
 import { SettingsPage } from '@/pages/Settings'
+import { PageActiveContext } from '@/pages/ui'
 
 // 组件库的快节奏：按下、放大、落位都更干脆。
 setGlassTempo('quick')
@@ -42,7 +43,29 @@ const PageContent = memo(function PageContent({ page }: { page: Page }) {
 export function App() {
   const [page, setPage] = useState<Page>(fromHash)
   const [shown, setShown] = useState<Page>(page)
+  // 访问过的页面保持挂载并用 hidden 隐藏，避免每次切页反复销毁重建几十个 WebGL 玻璃画布造成显存/内存上涨。
+  const [mounted, setMounted] = useState<Page[]>(() => [page])
   const [theme, setTheme] = useTheme()
+  const resolvedTheme = useResolvedTheme()
+  const lastTheme = useRef(resolvedTheme)
+  const themeRev = useRef(0)
+  const seenTheme = useRef<Partial<Record<Page, number>>>({ [page]: 0 })
+
+  if (lastTheme.current !== resolvedTheme) {
+    lastTheme.current = resolvedTheme
+    themeRev.current += 1
+    seenTheme.current[shown] = themeRev.current
+  }
+
+  useEffect(() => {
+    const rev = themeRev.current
+    const prev = seenTheme.current[shown]
+    seenTheme.current[shown] = rev
+    if (prev !== undefined && prev !== rev) {
+      const frame = requestAnimationFrame(() => document.body.dispatchEvent(new Event('scroll')))
+      return () => cancelAnimationFrame(frame)
+    }
+  }, [shown])
 
   useEffect(() => {
     // 窗口打开时把已确认的词典同步给后端（后端自己也存盘，这里只是兜底）。
@@ -53,6 +76,7 @@ export function App() {
     void invoke<boolean>('model_setup_needed').then((needed) => {
       if (live && needed && !location.hash) {
         history.replaceState(null, '', '#settings')
+        setMounted((prev) => (prev.includes('settings') ? prev : [...prev, 'settings']))
         setPage('settings')
         setShown('settings')
       }
@@ -64,7 +88,10 @@ export function App() {
     if (p === page) return
     setPage(p)
     history.replaceState(null, '', '#' + p)
-    runPageTransition(() => setShown(p))
+    runPageTransition(() => {
+      setMounted((prev) => (prev.includes(p) ? prev : [...prev, p]))
+      setShown(p)
+    })
   }
 
   useEffect(() => {
@@ -83,9 +110,18 @@ export function App() {
       </header>
 
       <main className="page-stage">
-        <PageGuard key={shown}>
-          <PageContent page={shown} />
-        </PageGuard>
+        {mounted.map((p) => {
+          const active = shown === p
+          return (
+            <div key={p} className="page-pane" hidden={!active}>
+              <PageActiveContext.Provider value={active}>
+                <PageGuard>
+                  <PageContent page={p} />
+                </PageGuard>
+              </PageActiveContext.Provider>
+            </div>
+          )
+        })}
       </main>
 
       {/* 词典里「不要 / 收入」的撤销提示，从右下角弹出来（组件库的 Toast）。 */}

@@ -36,17 +36,21 @@ pub(crate) fn joined(text: &str, start: usize, end: usize) -> bool {
         || (next.is_some_and(connector) && right.next().is_some_and(word_char))
 }
 
-/// Never turn an ordinary word like "next" into Next.js. A formatting alias
-/// ("git hub" → GitHub) is not a substitution. A lone Han character is never an alias.
+/// Never turn an ordinary word like "next" or "一个" into a global substitution.
+/// A formatting alias ("git hub" → GitHub) is not a substitution. A lone Han character is never an alias.
 pub(super) fn alias_error(alias: &str, canonical: &str) -> Option<&'static str> {
-    if alias.trim().is_empty() || norm_key(alias) == norm_key(canonical) {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() || norm_key(trimmed) == norm_key(canonical) {
         return None;
     }
-    if alias.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+    if trimmed.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
         return Some("别名太短，请填写至少两个字或字母");
     }
-    if alias.chars().all(|c| c.is_ascii_alphabetic()) && stopword(alias) {
+    if trimmed.chars().all(|c| c.is_ascii_alphabetic()) && stopword(trimmed) {
         return Some("这是常用英文词，请补上前后词，避免误改普通句子");
+    }
+    if trimmed.chars().all(is_han) && HARD_HAN_STOPWORDS.contains(&trimmed) {
+        return Some("这是常用中文词，请补上前后词，避免误改普通句子");
     }
     None
 }
@@ -61,40 +65,89 @@ pub(super) fn stopword(word: &str) -> bool {
             .is_ok()
 }
 
-/// Misheard spellings are applied unconditionally once promoted. Require a
-/// plausible Latin proper name, not a translation, a number change or an edit
-/// to ordinary prose. Other short corrections can still be reviewed manually.
+fn letters_only(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Misheard spellings are applied unconditionally once promoted (after 2 separate
+/// consistent edits with no conflicts). Allow plausible Latin/alphanumeric terms
+/// and non-stopword multi-character Chinese corrections, while blocking stopwords,
+/// single-character edits, number-only changes, and unrelated prose rewrites.
 pub(super) fn may_promote(wrong: &str, right: &str) -> bool {
-    if !right.chars().any(|c| c.is_ascii_uppercase())
+    let wrong = wrong.trim();
+    let right = right.trim();
+    if alias_error(wrong, right).is_some()
         || [wrong, right].iter().any(|s| {
-            s.len() > 32
+            s.chars().count() > 32
+                || !s.chars().any(char::is_alphabetic)
                 || !s
                     .chars()
-                    .all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-'))
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '\'' | '’'))
         })
         || wrong.split_whitespace().count() > 4
         || right.split_whitespace().count() > 3
+    {
+        return false;
+    }
+    // Block pure number/version swaps like "4pm → 5pm" or "v1 → v2".
+    if (wrong.chars().any(|c| c.is_ascii_digit()) || right.chars().any(|c| c.is_ascii_digit()))
+        && letters_only(wrong) == letters_only(right)
+    {
+        return false;
+    }
+
+    let wrong_han = wrong.chars().any(is_han);
+    let right_han = right.chars().any(is_han);
+    if wrong_han {
+        if HARD_HAN_STOPWORDS.contains(&wrong) || PROMOTE_BLOCKED_HAN.contains(&wrong) {
+            return false;
+        }
+        let w_len = wrong.chars().filter(|c| !c.is_whitespace()).count();
+        let r_len = right.chars().filter(|c| !c.is_whitespace()).count();
+        if w_len < 2 {
+            return false;
+        }
+        if right_han {
+            return (2..=8).contains(&w_len)
+                && (2..=8).contains(&r_len)
+                && w_len.abs_diff(r_len) <= 1;
+        }
+        // Chinese mishearing corrected to an English/alphanumeric proper term (e.g. 克劳德代码 → Claude Code).
+        let r_alnum = right.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        return w_len <= 12 && r_alnum >= 2 && right.chars().any(|c| c.is_ascii_alphabetic());
+    }
+
+    if right_han
         || stopword(wrong)
         || wrong.split_whitespace().all(|w| {
             CLOSED_FUNCTION_WORDS
                 .binary_search(&w.to_ascii_lowercase().as_str())
                 .is_ok()
         })
+        || !right.chars().any(|c| c.is_ascii_alphabetic())
     {
         return false;
     }
+
     let (heard, term) = (ascii_compact(wrong), ascii_compact(right));
-    let len = heard.len().max(term.len());
-    if heard.len().min(term.len()) < 4 || heard.len().abs_diff(term.len()) > len / 3 {
+    let min_len = heard.len().min(term.len());
+    let max_len = heard.len().max(term.len());
+    if min_len < 3 || heard.len().abs_diff(term.len()) > (max_len / 3).max(1) {
         return false;
     }
     let distance = levenshtein_ascii(&heard, &term);
-    if distance <= len / 3 {
+    if max_len < 4 {
+        return distance <= 1 && right.chars().any(|c| c.is_ascii_uppercase());
+    }
+    if distance <= max_len / 3 {
         return true;
     }
     let a = phonetic_skeleton(&heard);
     let b = phonetic_skeleton(&term);
-    distance <= len / 2 && a.len().min(b.len()) >= 3 && levenshtein_ascii(&a, &b) <= 1
+    distance <= max_len / 2 && a.len().min(b.len()) >= 3 && levenshtein_ascii(&a, &b) <= 1
 }
 
 #[cfg(test)]
@@ -112,9 +165,16 @@ mod tests {
         }
         for (wrong, right) in [
             ("tabless", "Typeless"),
+            ("tabless", "typeless"),
+            ("zepp dock", "zeppdock"),
             ("cloud code", "Claude Code"),
             ("JetHub", "GitHub"),
             ("quadrant", "Qdrant"),
+            ("next js", "Next.js"),
+            ("Gemini for", "Gemini 4"),
+            ("精神", "轻声"),
+            ("轻生", "轻声"),
+            ("克劳德代码", "Claude Code"),
         ] {
             assert!(may_promote(wrong, right), "{wrong} → {right}");
         }
@@ -123,15 +183,32 @@ mod tests {
             ("about", "Abot"),
             ("the", "Theo"),
             ("4pm", "5pm"),
+            ("v1", "v2"),
             ("普通", "普通话"),
+            ("普通", "名词"),
+            ("一个", "一格"),
+            ("在", "再"),
             ("sender", "Folder"),
             ("some", "Same"),
-            ("tabless", "typeless"),
         ] {
             assert!(!may_promote(wrong, right), "{wrong} → {right}");
         }
     }
 }
+
+const HARD_HAN_STOPWORDS: &[&str] = &[
+    "一个", "一些", "一下", "一点", "不是", "不能", "不要", "不会",
+    "没有", "可以", "就是", "只是", "还是", "还有", "或者", "而且",
+    "但是", "因为", "所以", "如果", "虽然", "然后", "已经", "这个",
+    "那个", "这些", "那些", "这样", "那样", "这里", "那里", "什么",
+    "怎么", "为什么", "我们", "你们", "他们", "她们", "它们",
+];
+
+const PROMOTE_BLOCKED_HAN: &[&str] = &[
+    "一起", "一直", "一般", "一样", "不过", "可能", "现在", "时候",
+    "自己", "大家", "知道", "觉得", "应该", "需要", "问题", "时间",
+    "地方", "东西", "今天", "明天", "昨天", "非常", "比较", "普通", "正常",
+];
 
 const SHORT_ENGLISH_STOPWORDS: &[&str] = &[
     "a", "act", "add", "age", "ago", "aid", "aim", "air", "all", "also", "am", "an", "and", "any",

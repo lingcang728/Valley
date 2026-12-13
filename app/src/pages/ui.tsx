@@ -10,6 +10,10 @@ import { Switch } from '@/components/liquid-glass/controls/Switch'
 import { usePopup } from '@/lib/popup'
 import { useResolvedTheme } from '@/lib/theme'
 
+/** 当前顶级页面是否处于可见状态（切走时页面常驻保活，暂停麦克风、诊断与预览动画）。 */
+export const PageActiveContext = createContext(true)
+export const usePageActive = () => useContext(PageActiveContext)
+
 /** 卡叠内每张卡是否位于正中（仅用于开关麦克风采音等副效果，不再卸载控件）。 */
 export interface CardContextValue {
   centered: boolean
@@ -98,9 +102,9 @@ export function Help({ title, children }: { title?: string; children: ReactNode 
   )
 }
 
-/** 卡片内按钮：常驻真实 GlassButton，不再翻卡卸载重建。 */
-export function CardButton({ size = 'sm', className = '', ...rest }: GlassButtonProps) {
-  return <GlassButton size={size} className={`glass-fallback ${className}`} {...rest} />
+/** 卡片内按钮：常驻真实 tinted 液态玻璃，零 drawDom 重采样，避免透出后卡字影与鼠标移动卡顿。 */
+export function CardButton({ size = 'sm', material = 'tinted', className = '', ...rest }: GlassButtonProps) {
+  return <GlassButton size={size} material={material} className={`glass-fallback bg-btn-neutral text-ink border border-line ${className}`} {...rest} />
 }
 
 /** 主题由玻璃引擎观察和重绘，保持分段控件及其焦点。 */

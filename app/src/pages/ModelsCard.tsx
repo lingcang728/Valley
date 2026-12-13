@@ -72,10 +72,11 @@ function ModelRow({ id, status, error, busy, act }: ReturnType<typeof useModel>)
   const spec = catalog[id]
   const job = status?.job
   const verified = status?.weight === 'installed'
+  const ready = verified || status?.weight === 'different'
   const state = !isTauri() ? '桌面端可用' : busy || (!status && !error) ? '检查中'
     : error ? '检查失败' : job?.active ? (job.cancelling ? '取消中' : '下载中')
     : verified ? '已安装' : status?.blocked || status?.weight === 'invalid' ? '文件异常'
-    : status?.weight === 'different' ? '本地副本' : '待下载'
+    : status?.weight === 'different' ? '已安装 · 本地版' : '待下载'
   return (
     <section className="space-y-2 border-b border-line py-4 first:pt-0 last:border-0" aria-label={spec.name}>
       <div className="flex flex-wrap items-center gap-2">
@@ -86,27 +87,35 @@ function ModelRow({ id, status, error, busy, act }: ReturnType<typeof useModel>)
           <p className="break-all select-text">SHA-256：{spec.sha}</p>
           {status && <>
             <p className="break-all select-text">当前查找位置：{status.path}</p>
-            {!status.managed && <p className="break-all select-text">推荐版下载到：{status.target}</p>}
+            {!status.managed && status.target && <p className="break-all select-text">推荐版下载到：{status.target}</p>}
             {!!status.missingEngine.length && <p className="break-all select-text">缺少：{status.missingEngine.join('、')}</p>}
           </>}
           <p className="break-all select-text">国际下载地址：{spec.url}</p>
           {spec.modelscope && <p className="break-all select-text">国内下载地址：{spec.modelscope}</p>}
         </Help>
         <span className="ml-auto" role="status">
-          <Tag tone={error || status?.blocked ? 'amber' : verified ? 'green' : 'neutral'}>{state}</Tag>
+          <Tag tone={error || status?.blocked ? 'amber' : ready ? 'green' : 'neutral'}>{state}</Tag>
         </span>
       </div>
       <p className="text-hint text-muted">{id === 'asr' ? '听写必需' : '自然整理、选区改写 · 可选'} · {gb(spec.bytes)}</p>
       {status && !job?.active && !error && <>
         {verified && <p className="text-hint text-brand-strong">SHA-256 已核对 · {status.managed ? '本机模型目录' : '已有运行库'}</p>}
-        {status.weight === 'different' && <p className="text-hint text-ink-2">已发现本地副本，未匹配推荐版本。下载推荐版不会覆盖原文件。</p>}
+        {status.weight === 'different' && <p className="text-hint text-brand-strong">已检测到运行库中的本地模型，可离线使用（校验值与推荐版不同，下载推荐版不会覆盖原文件）。</p>}
         {status.weight === 'invalid' && <p className="text-hint text-danger">运行库中的文件大小或类型不符，原件已保留。</p>}
         {status.blocked && <p className="text-hint text-danger">下载目录的同名文件未通过校验。请按问号中的路径移走该文件，再重新检查。</p>}
-        {!verified && !status.blocked && <div className="flex flex-wrap items-center gap-2">
+        {!ready && !status.blocked && <div className="flex flex-wrap items-center gap-2">
           {spec.modelscope && <CardButton disabled={busy} aria-label={`从魔搭下载 ${spec.name}`} onClick={() => act('modelscope')}>下载 · 魔搭</CardButton>}
           <CardButton disabled={busy} aria-label={`从 Hugging Face 下载 ${spec.name}`} onClick={() => act('huggingface')}>下载 · Hugging Face</CardButton>
           {!spec.modelscope && <span className="text-meta text-muted">魔搭暂未核实同版</span>}
         </div>}
+        {status.weight === 'different' && !status.blocked && <details className="text-meta text-muted">
+          <summary className="cursor-pointer select-none">可选：下载校验一致的推荐版本</summary>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            {spec.modelscope && <CardButton disabled={busy} aria-label={`从魔搭下载 ${spec.name}`} onClick={() => act('modelscope')}>下载 · 魔搭</CardButton>}
+            <CardButton disabled={busy} aria-label={`从 Hugging Face 下载 ${spec.name}`} onClick={() => act('huggingface')}>下载 · Hugging Face</CardButton>
+            {!spec.modelscope && <span className="text-meta text-muted">魔搭暂未核实同版</span>}
+          </div>
+        </details>}
         {verified && status.managed && job?.source && <p className="text-meta text-muted">下次加载时生效，已运行的旧版可重启山谷切换。</p>}
       </>}
       {job?.active && <div className="flex items-center gap-3">

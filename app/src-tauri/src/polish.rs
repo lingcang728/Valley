@@ -86,7 +86,7 @@ pub struct LocalPolisher {
     inner: Arc<(Mutex<ServerInner>, Condvar)>,
 }
 
-const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+const IDLE_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// 从麦克风打开到最终交付期间不允许空闲回收，包含停顿和等待模型的时间。
 pub(crate) struct Session(Arc<LocalPolisher>);
@@ -141,8 +141,12 @@ impl LocalPolisher {
 
     pub fn sync_mode(&self, mode: &str) {
         if mode == "tidy" {
-            self.inner.0.lock().unwrap().enabled = true;
-            self.ensure_started();
+            // 按需加载：开启自然整理只标记启用，不抢占开机显存，首次说话时由 begin() 在后台并发预热。
+            let mut st = self.inner.0.lock().unwrap();
+            st.enabled = true;
+            if st.status.state == "failed" {
+                Self::set_status_locked(&mut st, "off", "");
+            }
         } else {
             self.stop();
         }

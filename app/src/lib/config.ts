@@ -14,7 +14,6 @@ export interface Config {
   shake_ball: boolean
   rewrite_selection: boolean
   mic: string
-  pin_relay: boolean
   learn: boolean
   api_base: string
   api_key: string
@@ -35,7 +34,6 @@ export const DEFAULT_CONFIG: Config = {
   shake_ball: true,
   rewrite_selection: true,
   mic: '',
-  pin_relay: true,
   learn: true,
   api_base: '',
   api_key: '',
@@ -53,12 +51,10 @@ function readLocalConfig(): Config {
     // 兼容旧版分散存储的 localStorage 字段
     const legacyMode = localStorage.getItem('valley.mode')
     const legacyEsc = localStorage.getItem('valley.escUsesRaw')
-    const legacyRelay = localStorage.getItem('valley.pinRelay')
     return {
       ...DEFAULT_CONFIG,
       mode: legacyMode ? (JSON.parse(legacyMode) as Mode) : DEFAULT_CONFIG.mode,
       esc_raw: legacyEsc ? Boolean(JSON.parse(legacyEsc)) : DEFAULT_CONFIG.esc_raw,
-      pin_relay: legacyRelay ? Boolean(JSON.parse(legacyRelay)) : DEFAULT_CONFIG.pin_relay,
     }
   } catch {
     return DEFAULT_CONFIG

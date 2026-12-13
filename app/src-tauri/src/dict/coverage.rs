@@ -168,10 +168,11 @@ fn do_not_change_code_boundaries_names_in_titles_or_acronyms() {
 }
 
 #[test]
-fn han_aliases_cannot_rewrite_single_characters_or_embedded_short_words() {
+fn han_aliases_work_in_chinese_prose_while_blocking_single_chars_and_stopwords() {
     let m = Matcher::with_sounds(
         &[
             entry("Claude Code", &["克劳德代码"]),
+            entry("轻声", &["精神"]),
             entry("扁食", &["扁肉"]),
             entry("不会替换", &["在", "一个"]),
             entry("English中文", &[]),
@@ -182,11 +183,27 @@ fn han_aliases_cannot_rewrite_single_characters_or_embedded_short_words() {
         m.apply("在一个测试里用克劳德代码写入").0,
         "在一个测试里用Claude Code写入"
     );
-    assert_eq!(m.apply("去吃扁肉吧，扁肉。").0, "去吃扁肉吧，扁食。");
+    assert_eq!(m.apply("我用精神说话测试精神模式").0, "我用轻声说话测试轻声模式");
+    assert_eq!(m.apply("去吃扁肉吧，扁肉。").0, "去吃扁食吧，扁食。");
     assert_eq!(
         m.apply("看看English和English中文").0,
         "看看English和English中文"
     );
+}
+
+#[test]
+fn second_chinese_correction_auto_promotes_and_applies_in_prose() {
+    let mut store = LearnedStore::default();
+    assert_eq!(note_correction(&mut store, "精神", "轻声", "test", true), (true, None));
+    assert!(store.learned.is_empty());
+    assert!(!store.suggestions[0].review);
+    assert_eq!(
+        note_correction(&mut store, "精神", "轻声", "test", true).1.as_deref(),
+        Some("轻声")
+    );
+    let mut state = State { learned: store, ..Default::default() };
+    state.rebuild();
+    assert_eq!(state.matcher.apply("用精神说一句").0, "用轻声说一句");
 }
 
 #[test]

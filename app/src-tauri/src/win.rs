@@ -1568,7 +1568,9 @@ pub fn field_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
 pub fn composing(el: &IUIAutomationElement) -> bool {
     unsafe {
         el.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
-            .and_then(|pattern| pattern.GetActiveComposition()).is_ok()
+            .and_then(|pattern| pattern.GetActiveComposition())
+            .and_then(|range| range.GetText(1))
+            .is_ok_and(|text| !text.is_empty())
     }
 }
 
@@ -1602,7 +1604,10 @@ impl EditWindow {
             let value = match self {
                 Self::Local(range) => range.GetText(limit as i32 + 1).ok()?,
                 Self::Editor => {
-                    if el.CurrentControlType().ok()? != UIA_EditControlTypeId { return None; }
+                    let kind = el.CurrentControlType().ok()?;
+                    if kind != UIA_EditControlTypeId && kind != UIA_DocumentControlTypeId {
+                        return None;
+                    }
                     el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                         .ok()?.DocumentRange().ok()?.GetText(limit as i32 + 1).ok()?
                 }
@@ -1611,6 +1616,21 @@ impl EditWindow {
             };
             (value.len() <= limit).then(|| value.to_string())
         }
+    }
+
+    pub fn read_or_refresh(&mut self, el: &IUIAutomationElement, length: usize, limit: usize) -> Option<String> {
+        if let Some(text) = self.read(el, limit) {
+            return Some(text);
+        }
+        if matches!(self, Self::Local(_)) {
+            if let Some(fresh) = Self::near_caret(el, length) {
+                if let Some(text) = fresh.read(el, limit) {
+                    *self = fresh;
+                    return Some(text);
+                }
+            }
+        }
+        None
     }
 }
 

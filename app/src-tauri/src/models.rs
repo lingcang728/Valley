@@ -83,22 +83,44 @@ fn plain(metadata: &fs::Metadata) -> bool {
     }
 }
 
-/// Only the two app-owned components may be created. Reject links, including dangling links.
+/// Accept real directories including valid directory junctions, while rejecting files and dangling links.
+fn usable_dir(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+                Ok(true)
+            } else {
+                Err("本地模型目录不可用，请检查权限或目录链接".into())
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("本地模型目录不可用，请检查权限或目录链接".into()),
+    }
+}
+
+/// Only the two app-owned components may be created. Reject files and dangling links.
 fn cache_path(local: &Path, artifact: &Artifact, create: bool) -> Result<PathBuf, String> {
     let dir = local.join("models");
     for path in [local, dir.as_path()] {
-        if create && !path.try_exists().map_err(|e| e.to_string())? {
+        if !usable_dir(path)? && create {
             fs::create_dir(path)
                 .or_else(|e| if e.kind() == io::ErrorKind::AlreadyExists { Ok(()) } else { Err(e) })
                 .map_err(|e| format!("无法创建模型目录：{e}"))?;
-        }
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_dir() && plain(&meta) => (),
-            Err(e) if !create && e.kind() == io::ErrorKind::NotFound => (),
-            _ => return Err("本地模型目录不可用，请检查权限或目录链接".into()),
+            if !usable_dir(path)? {
+                return Err("本地模型目录不可用，请检查权限或目录链接".into());
+            }
         }
     }
     Ok(dir.join(artifact.filename()))
+}
+
+fn looks_like_gguf(path: &Path, len: u64, expected: u64) -> bool {
+    let min_bytes = if expected >= 1024 * 1024 { 1024 * 1024 } else { 4 };
+    if len < min_bytes {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"GGUF"
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -113,14 +135,21 @@ enum Weight {
 impl Slot {
     // The first check runs on a worker. Do not repeatedly read several GiB on each view,
     // progress tick or llama-server restart. A manual recheck bypasses the in-memory memo.
-    fn inspect(&self, path: &Path, artifact: &Artifact, force: bool) -> Result<Weight, String> {
-        let metadata = match fs::symlink_metadata(path) {
+    fn inspect(&self, path: &Path, artifact: &Artifact, force: bool, allow_variant: bool) -> Result<Weight, String> {
+        let metadata = match if allow_variant { fs::metadata(path) } else { fs::symlink_metadata(path) } {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Weight::Missing),
             Err(e) => return Err(format!("无法查看模型：{e}")),
         };
-        if !metadata.is_file() || !plain(&metadata) || metadata.len() != artifact.bytes {
+        if !metadata.is_file() || (!allow_variant && !plain(&metadata)) {
             return Ok(Weight::Invalid);
+        }
+        if metadata.len() != artifact.bytes {
+            return Ok(if allow_variant && looks_like_gguf(path, metadata.len(), artifact.bytes) {
+                Weight::Different
+            } else {
+                Weight::Invalid
+            });
         }
         let modified = metadata.modified().map_err(|e| e.to_string())?;
         let mut memo = self.checked.lock().unwrap();
@@ -177,7 +206,7 @@ impl Model {
     /// original runtime/ variant solely because its quantizer/hash differs from our pin.
     pub(crate) fn path(self) -> PathBuf {
         if let Ok(path) = self.managed(false) {
-            if matches!(self.slot().inspect(&path, self.artifact(), false), Ok(Weight::Installed)) {
+            if matches!(self.slot().inspect(&path, self.artifact(), false, false), Ok(Weight::Installed)) {
                 return path;
             }
         }
@@ -198,13 +227,26 @@ impl Model {
     }
 
     fn status(self, force: bool) -> Result<Status, String> {
-        self.slot().status_at(
-            self.artifact(),
-            self.managed(false)?,
-            self.portable(),
-            self.missing_engine(&crate::config::assets_root()),
-            force,
-        )
+        let missing_engine = self.missing_engine(&crate::config::assets_root());
+        let portable = self.portable();
+        match self.managed(false) {
+            Ok(target) => self.slot().status_at(self.artifact(), target, portable, missing_engine, force),
+            Err(err) => {
+                let job = self.slot().transfer.snapshot();
+                match self.slot().inspect(&portable, self.artifact(), force, true) {
+                    Ok(weight @ (Weight::Installed | Weight::Different)) => Ok(Status {
+                        weight,
+                        path: portable,
+                        target: PathBuf::new(),
+                        managed: false,
+                        blocked: false,
+                        missing_engine,
+                        job,
+                    }),
+                    _ => Err(err),
+                }
+            }
+        }
     }
 }
 
@@ -219,10 +261,10 @@ impl Slot {
     ) -> Result<Status, String> {
         // Capture progress first: an install racing this check will get one final refresh.
         let job = self.transfer.snapshot();
-        let cached = self.inspect(&target, artifact, force)?;
+        let cached = self.inspect(&target, artifact, force, false)?;
         let managed = cached == Weight::Installed;
         let path = if managed { target.clone() } else { portable };
-        let weight = if managed { cached } else { self.inspect(&path, artifact, force)? };
+        let weight = if managed { cached } else { self.inspect(&path, artifact, force, true)? };
         Ok(Status {
             weight,
             path,
@@ -252,9 +294,14 @@ pub(crate) struct Status {
 pub(crate) async fn model_setup_needed() -> bool {
     tauri::async_runtime::spawn_blocking(|| {
         let model = Model::Asr;
-        let present = |path: PathBuf| path.metadata().is_ok_and(|m| m.is_file() && m.len() == model.artifact().bytes);
+        let expected = model.artifact().bytes;
+        let portable_ok = |path: PathBuf| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && (m.len() == expected || looks_like_gguf(&path, m.len(), expected)))
+        };
+        let managed_ok = |path: PathBuf| path.metadata().is_ok_and(|m| m.is_file() && m.len() == expected);
         !model.missing_engine(&crate::config::assets_root()).is_empty()
-            || (!present(model.portable()) && !model.managed(false).is_ok_and(present))
+            || (!portable_ok(model.portable()) && !model.managed(false).is_ok_and(managed_ok))
     })
     .await
     .unwrap_or(true)

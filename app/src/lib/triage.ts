@@ -217,3 +217,56 @@ export function triage(terms: string[]): TriageResult {
 }
 
 export { KNOWN as KNOWN_VERSION_WORDS }
+
+export interface StoredAliasEntry {
+  canonical: string
+  aliases: string[]
+}
+
+/** 从后端已保存的个人词典和分拣决定重建界面视图，绝不覆盖用户已有词条与别名。 */
+export function itemsFromStored(
+  entries: StoredAliasEntry[],
+  accept: Record<string, boolean> = {},
+): TriageItem[] {
+  const merged = new Map<string, { canonical: string; aliases: string[] }>()
+  for (const raw of entries) {
+    const canonical = raw.canonical.trim()
+    if (!canonical) continue
+    const id = normalize(canonical)
+    if (!id) continue
+    let bucket = merged.get(id)
+    if (!bucket) {
+      bucket = { canonical, aliases: [] }
+      merged.set(id, bucket)
+    } else if (bucket.canonical !== canonical && !bucket.aliases.includes(canonical)) {
+      bucket.aliases.push(canonical)
+    }
+    for (const a of raw.aliases ?? []) {
+      const alias = a.trim()
+      if (!alias || alias === bucket.canonical || bucket.aliases.includes(alias)) continue
+      bucket.aliases.push(alias)
+    }
+  }
+  const terms: string[] = []
+  for (const [id, bucket] of merged) {
+    terms.push(bucket.canonical)
+    for (const a of bucket.aliases) {
+      if (normalize(a) === id) terms.push(a)
+    }
+  }
+  for (const rawKey of Object.keys(accept)) {
+    const id = normalize(rawKey)
+    if (!id || merged.has(id)) continue
+    terms.push(rawKey)
+  }
+  const triaged = triage(terms)
+  return triaged.items.map((it) => {
+    const saved = merged.get(it.id)
+    if (!saved) {
+      return { ...it, pile: 'review' as const }
+    }
+    const aliases = Array.from(new Set([it.canonical, ...it.aliases, ...saved.aliases].filter((a) => a !== saved.canonical)))
+    const pile = it.id in accept ? ('review' as const) : it.pile === 'review' ? ('proper' as const) : it.pile
+    return { ...it, canonical: saved.canonical, aliases, pile }
+  })
+}

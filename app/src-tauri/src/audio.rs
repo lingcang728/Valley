@@ -1,5 +1,5 @@
 //! 录音与语音预处理：
-//! - 按下时打开选定输入设备（支持固定到 Relay / SoundRelay 的 VB-Cable 或按设备名匹配），松开时保留短暂尾音不切最后一字。
+//! - 按下时打开选定输入设备（按设备名匹配，未指定时使用系统默认），松开时保留短暂尾音不切最后一字。
 //! - 音频回调内增量记录 20ms 帧分贝，长口述切段检测 O(1) 零拷贝，不再每 250ms 克隆整段原始 PCM。
 //! - 缓存带限重采样核（48kHz→16kHz 走定长整数倍抽取 FIR，速度提升数十倍）。
 //! - 轻声语音增强管线（prepare_for_asr）：75 Hz 高通去低频嗡鸣 → 静音/纯风扇防幻觉闸门 → 语音感知自适应响度归一化 + 软拐点限幅 → 首尾 160ms 静音缓冲防吞首尾字。
@@ -199,7 +199,6 @@ impl CaptureState {
 enum Cmd {
     Start {
         mic: String,
-        pin_relay: bool,
         reply: Sender<Result<(String, Instant, Arc<Mutex<CaptureState>>), String>>,
     },
     /// 零拷贝检查从 `from` 起是否满足长口述停顿切段；只有真正需要切段时才返回那一段样本。
@@ -226,10 +225,10 @@ impl Recorder {
                 let mut live: Option<(cpal::Stream, Arc<Mutex<CaptureState>>, u32)> = None;
                 for cmd in rx {
                     match cmd {
-                        Cmd::Start { mic, pin_relay, reply } => {
+                        Cmd::Start { mic, reply } => {
                             live = None;
                             reset_level();
-                            match open(&mic, pin_relay) {
+                            match open(&mic) {
                                 Ok((stream, state, rate, name)) => {
                                     let opened = Instant::now();
                                     state.lock().unwrap().last_delivery = opened;
@@ -288,7 +287,6 @@ impl Recorder {
         self.tx
             .send(Cmd::Start {
                 mic: cfg.mic.clone(),
-                pin_relay: cfg.pin_relay,
                 reply: tx,
             })
             .map_err(|e| e.to_string())?;
@@ -388,34 +386,17 @@ fn match_score(target: &str, name: &str, full: &str) -> u32 {
     0
 }
 
-fn pick_device(host: &cpal::Host, mic: &str, pin_relay: bool) -> Result<(cpal::Device, String), String> {
+fn pick_device(host: &cpal::Host, mic: &str) -> Result<(cpal::Device, String), String> {
     let mut devices: Vec<(cpal::Device, String, String)> = Vec::new();
-    // 系统默认且不锁 Relay 时，直接取默认设备，不逐个访问其他驱动。
-    if pin_relay || !mic.trim().is_empty() {
+    // 系统默认时直接取默认设备，不逐个访问其他驱动。
+    if !mic.trim().is_empty() {
         if let Ok(iter) = host.input_devices() {
             for d in iter {
                 let (name, full) = device_label(&d);
-                if pin_relay && (name.to_lowercase().contains("relay") || full.to_lowercase().contains("relay")) {
-                    return Ok((d, if name.is_empty() { full } else { name }));
-                }
                 devices.push((d, name, full));
             }
         }
-    }
-
-    // 保留优先级：Relay > VB-Audio CABLE Output > 指定设备 > 默认设备。
-    if pin_relay {
-        if let Some(idx) = devices
-            .iter()
-            .position(|(_, n, f)| n.to_lowercase().contains("cable output") || f.to_lowercase().contains("cable output"))
-        {
-            let (d, n, f) = devices.swap_remove(idx);
-            return Ok((d, if n.is_empty() { f } else { n }));
-        }
-    }
-
-    // 2. 按设置里选的设备名匹配。
-    if !mic.trim().is_empty() {
+        // 按设置里选的设备名匹配。
         if let Some((idx, score)) = devices
             .iter()
             .enumerate()
@@ -429,7 +410,7 @@ fn pick_device(host: &cpal::Host, mic: &str, pin_relay: bool) -> Result<(cpal::D
         }
     }
 
-    // 3. 回退系统默认输入设备。
+    // 回退系统默认输入设备。
     let dev = host.default_input_device().ok_or("没有可用的麦克风")?;
     let (n, f) = device_label(&dev);
     let label = if !n.is_empty() {
@@ -442,9 +423,9 @@ fn pick_device(host: &cpal::Host, mic: &str, pin_relay: bool) -> Result<(cpal::D
     Ok((dev, label))
 }
 
-fn open(mic: &str, pin_relay: bool) -> Result<(cpal::Stream, Arc<Mutex<CaptureState>>, u32, String), String> {
+fn open(mic: &str) -> Result<(cpal::Stream, Arc<Mutex<CaptureState>>, u32, String), String> {
     let host = cpal::default_host();
-    let (device, chosen_name) = pick_device(&host, mic, pin_relay)?;
+    let (device, chosen_name) = pick_device(&host, mic)?;
     let config = device.default_input_config().map_err(|e| format!("读不到麦克风格式：{e}"))?;
     let rate = config.sample_rate() as u32;
     let channels = config.channels() as usize;

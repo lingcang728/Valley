@@ -71,7 +71,7 @@ fn installation_is_bounded_verified_and_never_replaces_an_existing_file() {
     assert_eq!(cache_path(dir.path(), &asset, true).unwrap(), path);
     let slot = Slot::default();
     let transfer = &slot.transfer;
-    assert_eq!(slot.inspect(&path, &asset, false).unwrap(), Weight::Missing);
+    assert_eq!(slot.inspect(&path, &asset, false, false).unwrap(), Weight::Missing);
     transfer.begin(Source::HuggingFace).unwrap();
     assert!(transfer.begin(Source::HuggingFace).is_err());
     transfer.install(DATA, &path, &asset).unwrap();
@@ -79,16 +79,16 @@ fn installation_is_bounded_verified_and_never_replaces_an_existing_file() {
     transfer.finish(Ok(()));
     assert_eq!(transfer.snapshot().received, asset.bytes);
     assert!(transfer.snapshot().error.is_none());
-    assert_eq!(slot.inspect(&path, &asset, false).unwrap(), Weight::Installed);
+    assert_eq!(slot.inspect(&path, &asset, false, false).unwrap(), Weight::Installed);
     assert!(transfer.install(DATA, &path, &asset).is_err());
     assert_eq!(fs::read(&path).unwrap(), DATA);
 
     fs::write(&path, vec![b'x'; DATA.len()]).unwrap();
-    assert_eq!(slot.inspect(&path, &asset, true).unwrap(), Weight::Different);
+    assert_eq!(slot.inspect(&path, &asset, true, false).unwrap(), Weight::Different);
     assert!(transfer.install(DATA, &path, &asset).is_err());
     assert_eq!(fs::read(&path).unwrap(), vec![b'x'; DATA.len()]);
     fs::write(&path, b"incomplete").unwrap();
-    assert_eq!(slot.inspect(&path, &asset, false).unwrap(), Weight::Invalid);
+    assert_eq!(slot.inspect(&path, &asset, false, false).unwrap(), Weight::Invalid);
 }
 
 #[test]
@@ -205,4 +205,41 @@ fn blocked_cache_path_is_not_replaced_by_a_directory() {
     fs::write(&path, b"keep").unwrap();
     assert!(cache_path(dir.path(), &fixture(), true).is_err());
     assert_eq!(fs::read(path).unwrap(), b"keep");
+}
+
+#[test]
+fn portable_gguf_variant_with_different_size_is_accepted_as_different() {
+    let dir = tempfile::tempdir().unwrap();
+    let asset = fixture();
+    let slot = Slot::default();
+    let portable = dir.path().join(asset.filename());
+    fs::write(&portable, b"GGUF another quantization build").unwrap();
+    assert_eq!(slot.inspect(&portable, &asset, true, true).unwrap(), Weight::Different);
+    fs::write(&portable, b"not a gguf file").unwrap();
+    assert_eq!(slot.inspect(&portable, &asset, true, true).unwrap(), Weight::Invalid);
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_junction_local_data_works_and_dangling_junction_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real-local");
+    fs::create_dir(&real).unwrap();
+    let link = dir.path().join("local-junction");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&real)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let asset = fixture();
+    let target = cache_path(&link, &asset, false).unwrap();
+    assert_eq!(target, link.join("models").join(asset.filename()));
+    assert_eq!(cache_path(&link, &asset, true).unwrap(), target);
+    assert!(real.join("models").is_dir());
+
+    fs::remove_dir_all(&real).unwrap();
+    assert!(cache_path(&link, &asset, false).is_err());
+    assert!(cache_path(&link, &asset, true).is_err());
 }

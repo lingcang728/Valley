@@ -28,6 +28,8 @@ export interface CapsuleViewProps {
   level?: number
   /** 隐藏时停止波纹订阅和定时器。 */
   active?: boolean
+  /** 设置页预览默认静止省电，悬停时再播放演示波形；实时录音胶囊保持 true。 */
+  animate?: boolean
   /** 报错文案 / 提示文案 / 结果卡片正文。 */
   text?: string
   /** 处理中的副文案（如「自然整理中」）/ 结果卡片底部提示。 */
@@ -66,6 +68,7 @@ export function CapsuleView({
   levelRef,
   level,
   active = true,
+  animate = true,
   text = '',
   note = '',
   onCancel,
@@ -118,7 +121,7 @@ export function CapsuleView({
         state={renderState}
         levelRef={levelRef}
         level={level}
-        running={visible && isListening}
+        running={visible && isListening && animate}
         text={text}
         note={note}
         nothing={nothing}

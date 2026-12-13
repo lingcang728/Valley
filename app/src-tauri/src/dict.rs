@@ -67,7 +67,6 @@ struct Pattern {
     head_word: bool,
     tail_word: bool,
     standard: bool,
-    short_han: bool,
     canonical: String,
 }
 
@@ -130,8 +129,6 @@ fn compile_pattern(form: &str, canonical: &str) -> Option<Pattern> {
         head_word: safety::word_char(chars[0]),
         tail_word: safety::word_char(*chars.last().unwrap()),
         standard,
-        short_han: !standard && chars.iter().all(|&c| is_han(c) || is_sep(c))
-            && chars.iter().filter(|&&c| is_han(c)).count() <= 2,
         tokens,
         canonical: canonical.to_string(),
     })
@@ -139,8 +136,7 @@ fn compile_pattern(form: &str, canonical: &str) -> Option<Pattern> {
 
 impl Pattern {
     fn match_at(&self, chars: &[char], start: usize) -> Option<usize> {
-        if start > 0 && ((self.head_word && safety::word_char(chars[start - 1]))
-            || (self.short_han && is_han(chars[start - 1]))) {
+        if start > 0 && self.head_word && safety::word_char(chars[start - 1]) {
             return None;
         }
         let mut pos = start;
@@ -168,8 +164,7 @@ impl Pattern {
         if len == 0 {
             return None;
         }
-        if pos < chars.len() && ((self.tail_word && safety::word_char(chars[pos]))
-            || (self.short_han && is_han(chars[pos]))) {
+        if pos < chars.len() && self.tail_word && safety::word_char(chars[pos]) {
             return None;
         }
         Some(len)
@@ -729,10 +724,25 @@ impl State {
     }
 }
 
+#[derive(Serialize)]
+pub struct StoredDictionary {
+    pub entries: Vec<AliasEntry>,
+    pub decisions: Option<Decisions>,
+}
+
 pub fn get_decisions() -> Result<Option<Decisions>, String> {
     let st = cell().read().unwrap();
     st.ensure_loaded()?;
     Ok(st.decisions.clone())
+}
+
+pub fn get_dictionary() -> Result<StoredDictionary, String> {
+    let st = cell().read().unwrap();
+    st.ensure_loaded()?;
+    Ok(StoredDictionary {
+        entries: st.base.clone(),
+        decisions: st.decisions.clone(),
+    })
 }
 
 pub fn set_dictionary(entries: Vec<AliasEntry>, decisions: Decisions) -> Result<(), String> {

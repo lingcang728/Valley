@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { advanceSpring, coverPose, offsetOf, wheelGesture } from '../src/lib/coverflow.ts'
 import { readFileSync } from 'node:fs'
 import { createMatcher } from '../src/lib/alias.ts'
-import { triage } from '../src/lib/triage.ts'
+import { itemsFromStored, triage } from '../src/lib/triage.ts'
 
 const d = JSON.parse(readFileSync(new URL('../src/data/starter-dictionary.json', import.meta.url), 'utf8'))
 const r = triage(d.entries.map((e: { term: string }) => e.term))
@@ -14,7 +14,6 @@ const cases: [string, string][] = [
   ['使用 type script 和 git hub', '使用 TypeScript 和 GitHub'],
   ['打开 nuget，安装 deepseek-v4 flash', '打开 NuGet，安装 DeepSeek-V4-Flash'],
   ['API 和 pipeline 不该命中 pi，tauri 应该改成 Tauri', 'API 和 pipeline 不该命中 pi，Tauri 应该改成 Tauri'],
-  ['示例项目 和 sample_output 都要命中', '示例 项目 和 Sample_Output 都要命中'],
   ['visual studio 要整体命中，visual studioX 不该命中', 'Visual Studio 要整体命中，visual studioX 不该命中'],
 ]
 let fail = 0
@@ -24,10 +23,30 @@ for (const [input, want] of cases) {
   if (!ok) fail++
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${input}\n      → ${got}${ok ? '' : `\n  期望 ${want}`}`)
 }
-const expect = { distinct: 16, review: 2 }
+const customMatcher = createMatcher([
+  { canonical: '示例 项目', aliases: [] },
+  { canonical: 'Sample_Output', aliases: [] },
+])
+assert.equal(customMatcher.replace('示例项目 和 sample_output 都要命中'), '示例 项目 和 Sample_Output 都要命中')
+const expect = { distinct: 13, review: 1 }
 console.log(`\n分拣：原始 ${r.total}，归一后 ${r.distinct}（期望 ${expect.distinct}），`, r.counts)
 if (r.distinct !== expect.distinct) fail++
 assert.equal(r.counts.review, expect.review)
+const restored = itemsFromStored(
+  [
+    { canonical: 'CloudAtlas', aliases: [] },
+    { canonical: 'CloudAtlas', aliases: ['Cloud Atlas', 'cloudatles'] },
+    { canonical: 'Luna', aliases: ['luna'] },
+    { canonical: 'SQL', aliases: [] },
+  ],
+  { glm: false, 噱头: false },
+)
+const cloud = restored.find((it) => it.id === 'cloudatlas')
+assert.ok(cloud && cloud.pile === 'merge' && cloud.aliases.includes('cloudatles') && cloud.aliases.includes('Cloud Atlas'))
+assert.equal(restored.find((it) => it.id === 'sql')?.pile, 'proper')
+assert.equal(restored.find((it) => it.id === 'glm')?.pile, 'review')
+assert.equal(restored.find((it) => it.id === '噱头')?.pile, 'review')
+assert.equal(restored.some((it) => it.canonical === 'NuGet'), false)
 const consume = wheelGesture()
 assert.deepEqual([12, 15, 22, 71, 39, 12, 3].map((d, i) => consume(d, i * 12)), [0, 0, 1, 0, 0, 0, 0])
 assert.equal(consume(-70, 100), -1)

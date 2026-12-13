@@ -254,6 +254,15 @@
 [data-theme='dark'] .page-stage {
   background-image: none;
 }
+.page-pane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.page-pane[hidden] {
+  display: none;
+}
 
 .card {
   border-radius: 22px;
@@ -563,15 +572,14 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
   );
 }
 
-/* 录音胶囊波形条与加载点：纯 GPU 合成变换，零布局回流。 */
+/* 录音胶囊波形条与加载点：纯 transform 合成，避免 21 根细条各自升格独立 GPU 图层。 */
 .capsule-wave-bar {
   transform: scaleY(0.12);
-  transition: transform 64ms linear;
+  transition: transform 85ms linear;
   width: 3px;
   height: 100%;
   border-radius: 9999px;
   transform-origin: center;
-  will-change: transform;
 }
 @keyframes capsule-dot-pulse {
   0%, 100% {

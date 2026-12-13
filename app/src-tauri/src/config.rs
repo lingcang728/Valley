@@ -28,8 +28,6 @@ pub struct Config {
     pub rewrite_selection: bool,
     /// 麦克风名字，空 = 系统默认。
     pub mic: String,
-    /// 有名字带 Relay 的输入设备时总是用它。
-    pub pin_relay: bool,
     /// 纠错学习：上屏后观察输入框里的改动。
     pub learn: bool,
     /// 深度润色用的 OpenAI 兼容端点。
@@ -49,7 +47,6 @@ impl Default for Config {
             shake_ball: true,
             rewrite_selection: true,
             mic: String::new(),
-            pin_relay: true,
             learn: true,
             api_base: String::new(),
             api_key: String::new(),

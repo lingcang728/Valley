@@ -41,11 +41,10 @@ function releaseGlassWait() {
   delete document.documentElement.dataset.waitGlass
 }
 
-// 只在过渡开始时刷新一次清玻璃，沿用现有淡变延迟。检查未画出的可见控件，
-// 避免隐藏侧卡、滚动区外的按钮或不可用的 WebGL 令换页一直等待。
+// 只在换主题时触发整页清玻璃重采样；常驻保活页切换无需重复对整棵 DOM 做 drawDom。
 function refreshGlass(theme: boolean, seq: number) {
   if (seq !== sequence || !active) return
-  document.body.dispatchEvent(new Event('scroll'))
+  if (theme) document.body.dispatchEvent(new Event('scroll'))
   const scope = theme ? document.body : document.querySelector('.page-stage')
   if (!scope) return
   const deadline = performance.now() + 80

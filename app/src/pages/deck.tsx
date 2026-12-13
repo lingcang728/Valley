@@ -11,7 +11,7 @@ import { ArrowLeft01Icon, ArrowRight01Icon } from '@hugeicons/core-free-icons'
 import { GlassButtonGroup, GlassButtonGroupItem, GlassButtonGroupText } from '@/components/liquid-glass'
 import { advanceSpring, coverPose, offsetOf, pxPerCard, wheelGesture, wrapIndex } from '@/lib/coverflow'
 import { lessMotion } from '@/lib/motion'
-import { CardContext } from './ui'
+import { CardContext, usePageActive } from './ui'
 import { closePopup } from '@/lib/popup'
 
 export interface DeckCard {
@@ -48,6 +48,7 @@ interface Gesture {
 }
 
 export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
+  const pageActive = usePageActive()
   const n = cards.length
   const contents = useMemo(() => cards.map(card => card.render()), [cards])
   const initial = wrapIndex(remembered.get(id) ?? 0, n)
@@ -77,16 +78,24 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
       const d = offsetOf(i, s.pos, n)
       const p = coverPose(d, s.w, n)
       const last = previous.current[i]
-      // 隐藏区不用逐帧改 transform。保留上次真正写入的姿态，露出时再一次更新。
-      if (!p.visible && last?.visible === false) continue
-      if (!last || p.x !== last.x || p.z !== last.z || p.rotate !== last.rotate || p.scale !== last.scale) {
+      if (!p.visible) {
+        if (last?.visible === false) continue
+        // 把背面隐藏卡移出视口，让 liquid-glass 的 IntersectionObserver 暂停其 WebGL 视图。
+        el.style.transform = 'translate3d(-9999px, 0, 0)'
+        el.style.opacity = '0'
+        el.style.visibility = 'hidden'
+        el.style.zIndex = String(p.zIndex)
+        previous.current[i] = p
+        continue
+      }
+      if (!last || !last.visible || p.x !== last.x || p.z !== last.z || p.rotate !== last.rotate || p.scale !== last.scale) {
         el.style.transform = `translate3d(${p.x}px, 0, ${p.z}px) rotateY(${p.rotate}deg) scale(${p.scale})`
       }
-      if (p.opacity !== last?.opacity) el.style.opacity = String(p.opacity)
-      if (p.visible !== last?.visible) el.style.visibility = p.visible ? 'visible' : 'hidden'
-      if (p.zIndex !== last?.zIndex) el.style.zIndex = String(p.zIndex)
-      if (p.veil !== last?.veil) el.lastElementChild?.setAttribute('style', 'opacity:' + p.veil)
-      if (!last || (p.x < 0) !== (last.x < 0)) el.classList.toggle('is-left', p.x < 0)
+      if (!last || !last.visible || p.opacity !== last.opacity) el.style.opacity = String(p.opacity)
+      if (!last || p.visible !== last.visible) el.style.visibility = 'visible'
+      if (!last || p.zIndex !== last.zIndex) el.style.zIndex = String(p.zIndex)
+      if (!last || !last.visible || p.veil !== last.veil) el.lastElementChild?.setAttribute('style', 'opacity:' + p.veil)
+      if (!last || !last.visible || (p.x < 0) !== (last.x < 0)) el.classList.toggle('is-left', p.x < 0)
       previous.current[i] = p
     }
   }, [n])
@@ -166,10 +175,11 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
   // 尺寸：所有卡采用同一宽高，在舞台内垂直居中，顶边与底边完全齐平。
   useLayoutEffect(() => {
     const el = stage.current
-    if (!el) return
+    if (!el || !pageActive) return
     const measure = () => {
       const W = el.clientWidth
       const H = el.clientHeight
+      if (W === 0 || H === 0) return
       const w = Math.round(Math.min(640, Math.max(380, W * 0.52)))
       const h = Math.round(Math.max(320, Math.min(464, H - 32)))
       const left = Math.round((W - w) / 2)
@@ -182,7 +192,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [paint])
+  }, [paint, pageActive])
 
   useEffect(() => {
     const s = m.current
@@ -348,6 +358,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
 
   // 键盘 ← / → 在整页都能翻（焦点不在输入框、控件或弹层里时）。
   useEffect(() => {
+    if (!pageActive) return
     const on = (e: KeyboardEvent) => {
       if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
       if (e.defaultPrevented || document.querySelector('[role=dialog], [data-glass-popup][data-open]')) return
@@ -358,7 +369,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
     }
     addEventListener('keydown', on)
     return () => removeEventListener('keydown', on)
-  }, [step])
+  }, [step, pageActive])
 
   const cap = cards[centered]
 
@@ -397,7 +408,7 @@ export function Deck({ id, cards }: { id: string; cards: DeckCard[] }) {
                 top: size.top,
               }}
             >
-              <CardContext.Provider value={isCentered ? centerState : sideState}>{contents[i]}</CardContext.Provider>
+              <CardContext.Provider value={pageActive && isCentered ? centerState : sideState}>{contents[i]}</CardContext.Provider>
               <span className="cover-veil" data-glass-skip="" aria-hidden />
             </article>
           )

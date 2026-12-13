@@ -1485,6 +1485,11 @@ fn get_decisions() -> Result<Option<dict::Decisions>, String> {
 }
 
 #[tauri::command]
+fn get_dictionary() -> Result<dict::StoredDictionary, String> {
+    dict::get_dictionary()
+}
+
+#[tauri::command]
 async fn set_dictionary(entries: Vec<dict::AliasEntry>, decisions: dict::Decisions) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || dict::set_dictionary(entries, decisions))
         .await.map_err(|e| e.to_string())?
@@ -1619,6 +1624,7 @@ pub fn run() {
             get_polish_status,
             test_polish_api,
             get_decisions,
+            get_dictionary,
             preview_dictionary,
             set_dictionary,
             get_learned,

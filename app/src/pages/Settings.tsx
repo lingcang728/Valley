@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { version } from '../../src-tauri/tauri.conf.json'
 import { CapsuleView, type CapsuleState } from '@/capsule/CapsuleView'
-import { Card, CardButton, CardTabs, Row } from './ui'
+import { Card, CardButton, CardTabs, Row, usePageActive } from './ui'
 import { ModelsCard } from './ModelsCard'
 
 type Preview = 'recording' | 'processing' | 'nothing' | 'toast' | 'error'
@@ -44,12 +44,25 @@ export function SettingsPage() {
 
 /** 胶囊各状态的样子。背景是一块假桌面，好看清玻璃在别的窗口上的效果。 */
 function CapsulePreview({ onAbout }: { onAbout: () => void }) {
+  const pageActive = usePageActive()
+  const [docHidden, setDocHidden] = useState(() => document.hidden)
+  const [hover, setHover] = useState(false)
   const [state, setState] = useState<Preview>('recording')
   const v = VIEW[state]
+  useEffect(() => {
+    const on = () => setDocHidden(document.hidden)
+    document.addEventListener('visibilitychange', on)
+    return () => document.removeEventListener('visibilitychange', on)
+  }, [])
   return (
     <Card title="胶囊" aside={<CardButton onClick={onAbout}>关于山谷</CardButton>}>
       <CardTabs aria-label="胶囊状态" options={STATES} value={state} onValueChange={(x) => setState(x as Preview)} />
-      <div data-theme="light" className={`relative mt-4 min-h-[300px] flex-1 overflow-hidden rounded-[18px] ${DESK}`}>
+      <div
+        data-theme="light"
+        className={`relative mt-4 min-h-[300px] flex-1 overflow-hidden rounded-[18px] ${DESK}`}
+        onPointerEnter={() => setHover(true)}
+        onPointerLeave={() => setHover(false)}
+      >
         <div className="absolute top-7 left-7 w-[56%] rounded-2xl bg-white/95 p-5 text-body text-neutral-700 shadow-xl">
           <div className="mb-3 flex gap-1.5">
             <span className="size-2.5 rounded-full bg-rose-300" />
@@ -66,7 +79,7 @@ function CapsulePreview({ onAbout }: { onAbout: () => void }) {
           <br />● deploy · queued
         </div>
         <div inert className="absolute inset-x-0 bottom-7 flex justify-center">
-          <CapsuleView state={v.state} text={v.text} note={v.note} />
+          <CapsuleView active={pageActive && !docHidden} animate={hover} state={v.state} text={v.text} note={v.note} />
         </div>
       </div>
     </Card>
