@@ -157,7 +157,7 @@ fn marks(out: &mut String, s: &str) {
             let next = chars.clone().find(|&ch| ch != ' ');
             // A single English word can end a Chinese clause. Don't change a
             // longer English clause (e.g. "先看，let's check the trace first.").
-            let chinese_tail = matches!(c, '.' | '!' | '?')
+            let chinese_tail = matches!(c, '.' | '!' | '?' | ',')
                 && prev.is_some_and(|ch| ch.is_ascii_alphanumeric())
                 && out
                     .trim_end_matches(|ch: char| {
@@ -185,6 +185,10 @@ mod tests {
             ("用Claude Code跑个test!", "用 Claude Code 跑个 test！"),
             ("帮我把这个PR merge一下", "帮我把这个 PR merge 一下"),
             ("先看PR, 再发版.", "先看 PR，再发版。"),
+            (
+                "这个bug, let's check the trace first.",
+                "这个 bug，let's check the trace first.",
+            ),
             ("用C++和C#完成第3次检查", "用 C++ 和 C# 完成第3次检查"),
             ("2026年12月3日降了15%", "2026年12月3日降了 15%"),
             ("大约 3,000 人", "大约 3,000 人"),
