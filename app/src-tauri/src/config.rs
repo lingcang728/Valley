@@ -114,8 +114,47 @@ pub fn assets_root() -> PathBuf {
         let p = PathBuf::from(p);
         return if p.ends_with("transcribe.cpp") { p.parent().map(PathBuf::from).unwrap_or(p) } else { p };
     }
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|p| p.join("runtime"))) {
-        if dir.is_dir() { return dir; }
+    // Never look up DLLs on the build machine's path in a distributed executable.
+    let exe = std::env::current_exe().expect("cannot locate Valley executable");
+    runtime_for_exe(&exe)
+}
+
+fn runtime_for_exe(exe: &std::path::Path) -> PathBuf {
+    let dir = exe.parent().expect("executable has no parent");
+    let sibling = dir.join("runtime");
+    if !sibling.is_dir() {
+        // A source build normally lives at app/src-tauri/target/{debug,release}/valley.exe.
+        if let Some(target) = dir.parent() {
+            if target.ends_with("app/src-tauri/target") {
+                if let Some(repo) = target.ancestors().nth(3) {
+                    if repo.join("app/src-tauri/Cargo.toml").is_file() {
+                        return repo.join("runtime");
+                    }
+                }
+            }
+        }
     }
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("runtime")
+    sibling
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runtime_for_exe;
+    use std::fs;
+
+    #[test]
+    fn setup_and_source_builds_resolve_their_own_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let install = root.join("Valley");
+        let source = root.join("app/src-tauri");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("Cargo.toml"), "").unwrap();
+        assert_eq!(runtime_for_exe(&install.join("valley.exe")), install.join("runtime"));
+        let release = source.join("target/release");
+        let exe = release.join("valley.exe");
+        assert_eq!(runtime_for_exe(&exe), root.join("runtime"));
+        fs::create_dir_all(release.join("runtime")).unwrap();
+        assert_eq!(runtime_for_exe(&exe), release.join("runtime"));
+    }
 }

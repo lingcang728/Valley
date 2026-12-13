@@ -1,0 +1,70 @@
+name: Windows preview validation
+on:
+  push:
+    branches: [release/valley-preview-20261213]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.15.0'
+          package-manager-cache: false
+      - name: Install locked build dependencies
+        working-directory: app
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm install --global pnpm@11.1.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm install --frozen-lockfile
+      - name: Run UI self-checks
+        working-directory: app
+        run: pnpm run check
+      - name: Build unsigned x64 NSIS installer
+        working-directory: app
+        run: .\node_modules\.bin\tauri.cmd build --bundles nsis -- --locked
+      - name: Run native library tests
+        working-directory: app/src-tauri
+        run: cargo test --locked --release --lib
+      - name: Verify package without installing or launching it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = 'Valley_0.1.0-preview.1_x64-setup.exe'
+          $build = 'app/src-tauri/target/release'
+          $setup = "$build/bundle/nsis/$exe"
+          $listing = 7z l -slt $setup
+          if ($LASTEXITCODE -or $listing -notcontains 'Type = Nsis') { throw 'Missing NSIS header' }
+          7z x $setup -oinspect -y
+          if ($LASTEXITCODE) { throw 'Failed to extract installer' }
+          $files = @(Get-ChildItem inspect -File -Recurse)
+          $files | Format-Table Name,Length
+          if ($files.Name -match '\.(gguf|pdb|wav|mp[34]|sqlite|db)$|^(transcribe|ggml.*|cublas.*|cudart.*|llama.*)\.(dll|exe)$') { throw 'Unexpected payload' }
+          $payload = @($files | Where-Object Name -eq 'valley.exe')
+          if ($payload.Count -ne 1 -or (Get-FileHash -LiteralPath $payload[0].FullName).Hash -ne (Get-FileHash "$build/valley.exe").Hash) { throw 'Application hash mismatch' }
+          $bytes = [IO.File]::ReadAllBytes($payload[0].FullName)
+          $pe = [BitConverter]::ToInt32($bytes,60)
+          if ([BitConverter]::ToUInt16($bytes,0) -ne 0x5a4d -or [BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,($pe+4)) -ne 0x8664) { throw 'Application is not x64 PE' }
+          foreach ($license in 'Valley-GPL-3.0.txt','liquid-glass-MIT.txt','hex-quality.md','hex-vocab.md','hex-runtime.md') {
+            if ($license -notin $files.Name) { throw "Missing: $license" }
+          }
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          Copy-Item -LiteralPath $setup -Destination artifacts
+          $hash = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
+          "$hash  $exe" | Tee-Object -FilePath artifacts/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Valley-windows-x64-preview
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
