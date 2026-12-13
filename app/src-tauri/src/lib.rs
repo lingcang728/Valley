@@ -1523,6 +1523,13 @@ fn accept_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dic
 }
 
 #[tauri::command]
+fn edit_learned_alias(app: AppHandle, previous: String, wrong: String, right: String) -> Result<dict::LearnedStore, String> {
+    let store = dict::save_alias(&wrong, &right, Some(&previous))?;
+    let _ = app.emit("learned-updated", store.clone());
+    Ok(store)
+}
+
+#[tauri::command]
 fn dismiss_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dict::LearnedStore, String> {
     let store = dict::dismiss_suggestion(&wrong, &right)?;
     let _ = app.emit("learned-updated", store.clone());
@@ -1630,6 +1637,7 @@ pub fn run() {
             set_dictionary,
             get_learned,
             accept_suggestion,
+            edit_learned_alias,
             dismiss_suggestion,
             remove_learned,
             capsule_copy,

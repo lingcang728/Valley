@@ -1,6 +1,6 @@
 //! 纠错学习：
 //! 粘贴成功且设置开启时观察输入框 60 秒（读不到文字的控件会立刻放弃）。
-//! 读到的输入框文字只在内存里，观察结束即丢弃；同一条更正第 1 次进建议，第 2 次自动入词典。
+//! 读到的输入框文字只在内存里，观察结束即丢弃；可信英文专名更正第 2 次才自动收录，其余需确认。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -124,7 +124,8 @@ pub fn start_watch(
                 }
                 // 回车也可能是输入法确认或插入换行，继续等真实的发送、失焦或下一次口述。
             }
-            if pending.waiting && permitted() { record(&pending.text); }
+            // Never promote a transient IME fragment when focus or generation changes.
+            // Only the observations that passed the stability check above are evidence.
         })
         .ok();
 }
@@ -283,6 +284,14 @@ struct Edit {
     auto: bool,
 }
 
+// Include the surrounding field in protection checks: the inserted words
+// themselves may be plain Latin, but sit inside an address, literal or path.
+fn safe_span(text: &str, protected: &[std::ops::Range<usize>], offsets: &[usize], a: usize, b: usize) -> bool {
+    let (start, end) = (offsets[a], offsets[b]);
+    !protected.iter().any(|r| r.start < end && start < r.end)
+        && !crate::dict::joined_literal(text, start, end)
+}
+
 fn corrections(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Vec<Edit> {
     let Some(revised) = after.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else {
         return Vec::new();
@@ -342,7 +351,16 @@ fn corrections(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Vec<Edi
     let replaced: usize = merged.iter().map(|s| s.p1 - s.p0).sum();
     let rewrite = replaced * 10 > original.len() * 8;
     if merged.len() > 6 || (rewrite && merged.len() > 1) { return Vec::new(); }
-    merged.into_iter().filter_map(|mut sp| {
+    let before = format!("{prefix}{pasted}{suffix}");
+    let before_protected = crate::text::protected_ranges(&before);
+    let after_protected = crate::text::protected_ranges(after);
+    let offsets = |s: &str| {
+        s.char_indices().map(|(i, _)| i).chain(std::iter::once(s.len()))
+            .skip(left).map(|i| prefix.len() + i).collect::<Vec<_>>()
+    };
+    let before_offsets = offsets(pasted);
+    let after_offsets = offsets(revised);
+    let mut edits: Vec<Edit> = merged.into_iter().filter_map(|mut sp| {
         if sp.p0 == sp.p1 || sp.r0 == sp.r1 { return None; }
         let mut auto = !rewrite;
         let x = &p[sp.p0..sp.p1];
@@ -363,16 +381,32 @@ fn corrections(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Vec<Edi
                 sp.r1 += 1;
             } else { return None; }
         }
+        if !safe_span(&before, &before_protected, &before_offsets, sp.p0, sp.p1)
+            || !safe_span(after, &after_protected, &after_offsets, sp.r0, sp.r1) { return None; }
         let wrong = p[sp.p0..sp.p1].iter().collect::<String>().trim().to_owned();
         let right = r[sp.r0..sp.r1].iter().collect::<String>().trim().to_owned();
         if wrong == right || (is_num_or_time_only(&wrong) && is_num_or_time_only(&right)) { return None; }
         for word in [&wrong, &right] {
-            if word.chars().count() > 32 || !word.chars().any(char::is_alphanumeric)
-                || word.contains(['\n', '。', '，', '！', '？', ',', '!', '?']) { return None; }
+            if word.chars().count() > 32 || !word.chars().any(char::is_alphabetic)
+                || word.split_whitespace().count() > 4
+                || !word.chars().all(|c| c.is_alphanumeric() || " -_’'".contains(c)) { return None; }
+            if word.chars().any(is_han) { auto = false; }
         }
         if wrong.chars().count() == 1 || right.chars().count() == 1 { auto = false; }
         Some(Edit { wrong, right, auto })
-    }).collect()
+    }).collect();
+    // Conflicting corrections in one insertion must not promote the first
+    // spelling simply because it was encountered earlier in the snapshot.
+    for i in 0..edits.len() {
+        for j in i+1..edits.len() {
+            if crate::dict::norm_key(&edits[i].wrong) == crate::dict::norm_key(&edits[j].wrong)
+                && crate::dict::norm_key(&edits[i].right) != crate::dict::norm_key(&edits[j].right) {
+                edits[i].auto = false;
+                edits[j].auto = false;
+            }
+        }
+    }
+    edits
 }
 
 #[cfg(test)]
@@ -399,6 +433,27 @@ mod tests {
         p.clear();
         assert!(!p.observe("拼音和山谷".into(), ms(3100)));
         assert!(p.observe("拼音和山谷".into(), ms(4010)));
+    }
+
+    #[test]
+    fn technical_edits_stay_out_of_learning_and_han_needs_review() {
+        for (original, revised) in [
+            ("打开 https://example.org/tabless", "打开 https://example.org/Typeless"),
+            ("发给 tabless@example.org", "发给 Typeless@example.org"),
+            ("打开 C:\\docs\\tabless.txt", "打开 C:\\docs\\Typeless.txt"),
+            ("运行 \x60tabless run\x60", "运行 \x60Typeless run\x60"),
+            ("检查 tabless.method", "检查 Typeless.method"),
+            ("测试 --tabless", "测试 --Typeless"),
+        ] {
+            assert!(super::corrections(original, "", "", revised).is_empty(), "{original}");
+        }
+        assert!(super::corrections("tabless", "https://example.com/", "", "https://example.com/Typeless").is_empty());
+        let mixed = super::corrections("先把克劳德代码打开看看", "", "", "先把Claude Code打开看看");
+        assert_eq!(mixed.len(), 1);
+        assert!(!mixed[0].auto);
+        let competing = super::corrections("打开 tabless 和 tabless", "", "", "打开 Typeless 和 Tablets");
+        assert_eq!(competing.len(), 2);
+        assert!(competing.iter().all(|x| !x.auto));
     }
 
     #[test]

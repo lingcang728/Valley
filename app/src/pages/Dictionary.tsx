@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -9,7 +9,7 @@ import { toast } from '@/components/liquid-glass/glass-toast'
 import { createMatcher, type Segment } from '@/lib/alias'
 import { isTauri, useConfig } from '@/lib/config'
 import { dictionaryItems, updateDecisions, useDecisions, SEED_ENTRIES, type DictionaryDecisions } from '@/lib/dictSync'
-import { PILE_LABEL, type Pile, type TriageItem } from '@/lib/triage'
+import { normalize, PILE_LABEL, type Pile, type TriageItem } from '@/lib/triage'
 import { Card, CardButton, CardSwitch, CardTabs, Empty, Row, Tag } from './ui'
 import { Deck } from './deck'
 
@@ -22,6 +22,7 @@ interface Suggestion {
   count: number
   last: string
   app: string
+  review?: boolean
 }
 interface LearnedEntry {
   canonical: string
@@ -35,7 +36,7 @@ interface LearnedStore {
 
 const call = async (cmd: string, args: Record<string, string>) => (isTauri() ? invoke<LearnedStore>(cmd, args).catch(error => { toast(String(error)); return null }) : null)
 
-const SAMPLE = '打开 zap bridge 看看，再用 tabless 和 liquid class 对比一下'
+const SAMPLE = '用 git hub 对比 type skript 和 mark down'
 
 export function DictionaryPage() {
   const decisions = useDecisions()
@@ -48,9 +49,16 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
 
   useEffect(() => {
     if (!isTauri()) return
-    void invoke<LearnedStore>('get_learned').then(setStore).catch(() => {})
-    const un = listen<LearnedStore>('learned-updated', ({ payload }) => setStore(payload))
-    return () => void un.then((f) => f())
+    let alive = true
+    let changed = false
+    const un = listen<LearnedStore>('learned-updated', ({ payload }) => {
+      changed = true
+      if (alive) setStore(payload)
+    })
+    void un.then(() => invoke<LearnedStore>('get_learned')).then(initial => {
+      if (alive && !changed) setStore(initial)
+    }).catch(() => { if (alive) toast('学词记录读取失败，请重新打开词典') })
+    return () => { alive = false; void un.then(f => f()).catch(() => {}) }
   }, [])
 
   const items = useMemo(() => dictionaryItems(d.canonical), [d.canonical])
@@ -66,7 +74,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
     [active, store.learned],
   )
 
-  const total = active.length + SEED_ENTRIES.length + store.learned.length
+  const total = useMemo(() => new Set([...active, ...SEED_ENTRIES, ...store.learned].map(e => normalize(e.canonical))).size, [active, store.learned])
 
   const decide = (list: TriageItem[], value: boolean | undefined) => {
     if (!list.length) return
@@ -100,7 +108,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
     <Deck
       id="dictionary"
       cards={[
-        { id: 'learn', title: '学词', render: () => <LearnCard store={store} setStore={setStore} total={total} /> },
+        { id: 'learn', title: '学词', render: () => <LearnCard store={store} setStore={setStore} total={total} sounds={d.sound_alike === true} /> },
         { id: 'review', title: '待分拣', render: () => <ReviewCard items={items} d={d} decide={decide} /> },
         { id: 'terms', title: '词条', render: () => <TermsCard items={items} setD={setD} /> },
         { id: 'try', title: '试一句', render: () => <TryCard matcher={matcher} revision={[d, store]} /> },
@@ -111,24 +119,57 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
 
 // ------------------------------------------------------------------ 学词
 
-function LearnCard({ store, setStore, total }: { store: LearnedStore; setStore: (s: LearnedStore) => void; total: number }) {
+function LearnCard({ store, setStore, total, sounds }: { store: LearnedStore; setStore: (s: LearnedStore) => void; total: number; sounds: boolean }) {
   const [config, patch] = useConfig()
   const [adding, setAdding] = useState(false)
+  const [previous, setPrevious] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [toggling, setToggling] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
   const [right, setRight] = useState('')
   const [wrong, setWrong] = useState('')
+  const edit = (canonical = '', alias: string | null = null) => {
+    setRight(canonical)
+    setWrong(alias ?? '')
+    setPrevious(alias)
+    setAdding(true)
+    requestAnimationFrame(() => {
+      input.current?.focus()
+      input.current?.select()
+    })
+  }
   const act = async (cmd: string, args: Record<string, string>) => {
     const next = await call(cmd, args)
     if (next) setStore(next)
     return next
   }
+  const save = async (remove = false) => {
+    if (saving || !right.trim() || (!remove && previous !== null && !wrong.trim())) return
+    if (!isTauri()) return toast('请在桌面版保存个人词条')
+    setSaving(true)
+    try {
+      const result = previous === null
+        ? await act('accept_suggestion', { wrong, right })
+        : await act('edit_learned_alias', { previous, right, wrong: remove ? '' : wrong })
+      if (result) setAdding(false)
+    } finally { setSaving(false) }
+  }
+  const toggle = async (on: boolean) => {
+    if (toggling) return
+    setToggling(true)
+    try {
+      await updateDecisions(current => ({ ...current, sound_alike: on }))
+    } finally { setToggling(false) }
+  }
   return (
-    <Card title="学词" aside={<CardButton size="sm" onClick={() => setAdding(!adding)}>{adding ? '取消' : '添加词条'}</CardButton>}>
+    <Card title="学词" aside={<CardButton size="sm" disabled={saving} onClick={() => adding ? setAdding(false) : edit()}>{adding ? '取消' : '添加词条'}</CardButton>}>
       <Row
         label="改过的词自动记住"
         help={`写入后 60 秒内，在同一个输入框里把听错的词改对，停顿约一秒后，山谷会记下 **错 → 对**。可以接着改下一个词。
 
-- 在不同听写中重复同一更正，第二次收进词典。单字、整词重写和已有词冲突需要手动确认。输入框无法读取时，可以点「添加词条」
-- 读到的文字只在内存里比对，不存盘
+- 不同听写里两次改成同一个、读音或拼写接近的英文专名，才自动收入。中文和有歧义的改动由你确认
+- 只保存短词对、应用名、次数和时间，不保存整段输入框文字
+- 点已收入的别名可以修改或单独移除。两字中文别名只在不紧邻其他汉字时生效，单字不能做别名
 - 密码框不读`}
       >
         <div className="flex items-center gap-3">
@@ -137,18 +178,14 @@ function LearnCard({ store, setStore, total }: { store: LearnedStore; setStore: 
         </div>
       </Row>
 
-      {adding && <form className="mb-3 flex flex-wrap items-center gap-2" onSubmit={async e => {
-        e.preventDefault()
-        if (!right.trim()) return
-        if (await act('accept_suggestion', { wrong, right })) {
-          setRight('')
-          setWrong('')
-          setAdding(false)
-        }
-      }}>
-        <input className="well h-10 min-w-32 flex-1 px-3 text-label" aria-label="标准写法" placeholder="标准写法" value={right} maxLength={80} onChange={e => setRight(e.target.value)} />
-        <input className="well h-10 min-w-32 flex-1 px-3 text-label" aria-label="听成了什么" placeholder="听成了什么（可选）" value={wrong} maxLength={80} onChange={e => setWrong(e.target.value)} />
-        <CardButton type="submit" disabled={!right.trim()} size="sm">保存</CardButton>
+      <Row label="英文近音纠正" help="默认关闭，不影响已确认的别名。开启后，山谷会在本机尝试纠正词典里的英文专名和被拆开的复合词，例如 type skript → TypeScript。遇到并列候选保留原文，不猜中文读音。可以先在「试一句」里看效果。">
+        {isTauri() ? <CardSwitch checked={sounds} onChange={v => void toggle(v)} /> : <Tag>仅桌面端</Tag>}
+      </Row>
+      {adding && <form className="mt-2 mb-3 flex flex-wrap items-center gap-2" onSubmit={e => { e.preventDefault(); void save() }}>
+        <input ref={previous === null ? input : undefined} className="well h-10 min-w-32 flex-1 px-3 text-label" aria-label="标准写法" placeholder="标准写法" value={right} maxLength={80} readOnly={previous !== null} onChange={e => setRight(e.target.value)} />
+        <input ref={previous !== null ? input : undefined} className="well h-10 min-w-32 flex-1 px-3 text-label" aria-label="听成了什么" placeholder={previous === null ? '听成了什么（可选）' : '修改别名'} value={wrong} maxLength={80} onChange={e => setWrong(e.target.value)} />
+        {previous !== null && <CardButton type="button" disabled={saving} onClick={() => void save(true)}>移除此别名</CardButton>}
+        <CardButton type="submit" disabled={saving || !right.trim() || (previous !== null && !wrong.trim())} size="sm">保存</CardButton>
       </form>}
       {store.suggestions.length > 0 && (
         <List>
@@ -158,7 +195,7 @@ function LearnCard({ store, setStore, total }: { store: LearnedStore; setStore: 
                 <span className="text-muted line-through">{s.wrong}</span>
                 <span className="text-faint">→</span>
                 <span className="font-semibold">{s.right}</span>
-                <Tag tone="amber">改过 {s.count} 次</Tag>
+                <Tag tone="amber">{s.review ? '需确认 · ' : ''}改过 {s.count} 次</Tag>
               </div>
               <Decide onNo={() => void act('dismiss_suggestion', { wrong: s.wrong, right: s.right })} onYes={() => void act('accept_suggestion', { wrong: s.wrong, right: s.right })} no="忽略" />
             </li>
@@ -173,7 +210,7 @@ function LearnCard({ store, setStore, total }: { store: LearnedStore; setStore: 
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <span className="text-label font-semibold">{l.canonical}</span>
                 {l.aliases.map((a) => (
-                  <Tag key={a}>{a}</Tag>
+                  <CardButton key={a} disabled={saving} size="sm" title="修改或移除此别名" onClick={() => edit(l.canonical, a)}>{a}</CardButton>
                 ))}
               </div>
               <CardButton size="sm" onClick={() => void act('remove_learned', { canonical: l.canonical })}>
@@ -384,10 +421,15 @@ function TryCard({ matcher, revision }: { matcher: ReturnType<typeof createMatch
     return () => { stale = true; clearTimeout(timer) }
   }, [matcher, text, revision])
   const changed = parts.filter(s => s.hit && s.hit !== s.text).length
+  const near = parts.filter(s => s.sound && s.hit !== s.text).length
   return (
-    <Card title="试一句" aside={text && <Tag tone={changed ? 'green' : 'neutral'}>{changed ? `改了 ${changed} 处` : '没有要改的'}</Tag>}>
+    <Card title="试一句" help="这里只预览词典，不运行识别或润色。绿色是词典写法和明确别名，琥珀色是可选的英文近音纠正。悬停可看原词。" aside={text && !error && <>
+      {near > 0 && <Tag tone="amber">近音 {near} 处</Tag>}
+      <Tag tone={changed ? 'green' : 'neutral'}>{changed ? `共改 ${changed} 处` : '没有要改的'}</Tag>
+    </>}>
       <input
         value={text}
+        aria-label="试一句听写原文"
         onChange={(e) => setText(e.target.value)}
         placeholder="写一句识别出来的原话"
         className="h-11 w-full rounded-xl bg-surface px-4 text-label text-ink shadow-[inset_0_0_0_1px_var(--color-line-strong)] outline-none placeholder:text-faint focus:shadow-[inset_0_0_0_1.5px_var(--color-brand)]"
@@ -396,7 +438,8 @@ function TryCard({ matcher, revision }: { matcher: ReturnType<typeof createMatch
         {text ? (
           <p className="m-0 cursor-text text-label leading-8 select-text">
                           {error ? '读取词典失败' : parts.map((s, i) => s.hit && s.hit !== s.text ?
-                <mark key={i} title={'原来是「' + s.text + '」'} className="rounded-md bg-brand-soft px-1 py-0.5 font-medium text-brand-strong">{s.hit}</mark>
+                <mark key={i} title={(s.sound ? '近音纠正' : '词典写法') + '：' + s.text + ' → ' + s.hit}
+                  className={'rounded-md px-1 py-0.5 font-medium ' + (s.sound ? 'bg-amber-500/15 text-amber-900 dark:text-amber-200' : 'bg-brand-soft text-brand-strong')}>{s.hit}</mark>
                 : <span key={i}>{s.hit ?? s.text}</span>)}
           </p>
         ) : (

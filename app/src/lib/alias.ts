@@ -11,6 +11,8 @@ export interface Segment {
   text: string
   /** 命中时：替换成的标准写法。 */
   hit?: string
+  /** Desktop-only: opt-in sound-alike patch rather than exact spelling. */
+  sound?: boolean
 }
 
 interface Pattern {

@@ -1,7 +1,7 @@
 //! 个人词典与纠错学习存储：
 //! - dict.json：前端分拣页确认的词条，由前端同步过来。
 //! - learned.json：纠错学习产生的建议（出现 1 次）和已学到的词（出现 2 次或手动收入）。
-//! - 别名匹配器：按首字符建哈希索引（O(N) 而非 O(N×M)），拉丁整词不分大小写、空格/连字符/下划线可有可无、中文按子串、同位置取最长。
+//! - 精确别名与可选的英文近音纠正：按首字符检索，统一在原文上选不重叠的片段。见 docs/licenses/hex-vocab.md。
 //! - 读音/音近候选检索（candidates_for）：为没有词表提示的 Cohere 识别原文召回词典中读音/拼写相近的术语，交给本地 Qwen3.5-4B 或深度润色模型结合上下文纠正。
 
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,12 @@ use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+mod safety;
+mod sound_alike;
+#[cfg(test)]
+mod coverage;
+pub(crate) use safety::joined as joined_literal;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AliasEntry {
@@ -25,6 +31,8 @@ pub struct Suggestion {
     pub last: String,
     #[serde(default)]
     pub app: String,
+    #[serde(default)]
+    pub review: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -48,8 +56,8 @@ pub struct LearnedStore {
 #[derive(Clone, Debug)]
 enum Token {
     Char(char),
-    OptSep,   // [\s\-_]*
-    OptSpace, // \s*
+    OptSep,
+    OptSpace,
 }
 
 #[derive(Clone, Debug)]
@@ -58,21 +66,25 @@ struct Pattern {
     tokens: Vec<Token>,
     head_word: bool,
     tail_word: bool,
+    standard: bool,
+    short_han: bool,
     canonical: String,
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
+struct Patch<'a> {
+    range: std::ops::Range<usize>,
+    canonical: &'a str,
+    sound: bool,
 }
 
 fn is_sep(c: char) -> bool {
-    c.is_whitespace() || c == '-' || c == '_'
+    matches!(c, ' ' | '\t' | '-' | '_')
 }
 
 fn is_han(c: char) -> bool {
     matches!(
         c as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F | 0x30000..=0x323AF
     )
 }
 
@@ -85,14 +97,17 @@ fn fold_char(c: char) -> char {
 }
 
 fn compile_pattern(form: &str, canonical: &str) -> Option<Pattern> {
+    let form = form.trim();
+    let standard = form == canonical;
+    if !standard && safety::alias_error(form, canonical).is_some() { return None; }
     let chars: Vec<char> = form.trim().chars().collect();
-    if chars.is_empty() {
+    if chars.is_empty() || form.contains(['\r', '\n']) || canonical.contains(['\r', '\n']) {
         return None;
     }
     let mut tokens = Vec::with_capacity(chars.len() * 2);
     let mut first_char: Option<char> = None;
     for (i, &c) in chars.iter().enumerate() {
-        if is_sep(c) {
+        if is_sep(c) && i > 0 && i + 1 < chars.len() {
             if !matches!(tokens.last(), Some(Token::OptSep)) {
                 tokens.push(Token::OptSep);
             }
@@ -112,8 +127,11 @@ fn compile_pattern(form: &str, canonical: &str) -> Option<Pattern> {
     let first = first_char?;
     Some(Pattern {
         first,
-        head_word: is_word_char(chars[0]),
-        tail_word: is_word_char(*chars.last().unwrap()),
+        head_word: safety::word_char(chars[0]),
+        tail_word: safety::word_char(*chars.last().unwrap()),
+        standard,
+        short_han: !standard && chars.iter().all(|&c| is_han(c) || is_sep(c))
+            && chars.iter().filter(|&&c| is_han(c)).count() <= 2,
         tokens,
         canonical: canonical.to_string(),
     })
@@ -121,7 +139,8 @@ fn compile_pattern(form: &str, canonical: &str) -> Option<Pattern> {
 
 impl Pattern {
     fn match_at(&self, chars: &[char], start: usize) -> Option<usize> {
-        if self.head_word && start > 0 && is_word_char(chars[start - 1]) {
+        if start > 0 && ((self.head_word && safety::word_char(chars[start - 1]))
+            || (self.short_han && is_han(chars[start - 1]))) {
             return None;
         }
         let mut pos = start;
@@ -139,7 +158,7 @@ impl Pattern {
                     }
                 }
                 Token::OptSpace => {
-                    while pos < chars.len() && chars[pos].is_whitespace() {
+                    while pos < chars.len() && matches!(chars[pos], ' ' | '\t') {
                         pos += 1;
                     }
                 }
@@ -149,7 +168,8 @@ impl Pattern {
         if len == 0 {
             return None;
         }
-        if self.tail_word && pos < chars.len() && is_word_char(chars[pos]) {
+        if pos < chars.len() && ((self.tail_word && safety::word_char(chars[pos]))
+            || (self.short_han && is_han(chars[pos]))) {
             return None;
         }
         Some(len)
@@ -278,30 +298,34 @@ impl<'a> AsciiProbe<'a> {
 }
 
 fn extract_latin_probes(text: &str) -> Vec<String> {
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            cur.push(ch.to_ascii_lowercase());
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
-    let mut probes = Vec::with_capacity(words.len() * 2);
+    // Never let a URL, file, or two words separated by Han prose manufacture
+    // a fake "nearby" term for the optional language-model prompt.
+    static WORDS: OnceLock<regex::Regex> = OnceLock::new();
+    let words = WORDS.get_or_init(|| regex::Regex::new("[A-Za-z0-9]+").unwrap());
+    let mut protected = crate::text::protected_ranges(text).into_iter().peekable();
+    let mut probes = Vec::new();
     let mut seen = HashSet::new();
-    for i in 0..words.len() {
-        if words[i].len() >= 3 && seen.insert(words[i].clone()) {
-            probes.push(words[i].clone());
-        }
-        if i + 1 < words.len() {
-            let pair = format!("{}{}", words[i], words[i + 1]);
-            if pair.len() >= 4 && pair.len() <= 24 && seen.insert(pair.clone()) {
-                probes.push(pair);
+    let mut previous: Option<(usize, String)> = None;
+    for word in words.find_iter(text) {
+        let (start, end) = (word.start(), word.end());
+        while protected.next_if(|r| r.end <= start).is_some() {}
+        if protected.peek().is_some_and(|r| r.start < end)
+            || safety::joined(text, start, end)
+            || text[..start].chars().next_back().is_some_and(safety::word_char)
+            || text[end..].chars().next().is_some_and(safety::word_char)
+        { previous = None; continue; }
+        let part = word.as_str().to_ascii_lowercase();
+        if let Some((prev_end, prev)) = previous {
+            if text[prev_end..start].chars().all(|c| matches!(c, ' ' | '\t'))
+                && (4..=24).contains(&(part.len() + prev.len())) {
+                let pair = prev + &part;
+                if seen.insert(pair.clone()) { probes.push(pair); }
             }
         }
+        if part.len() >= 3 && seen.insert(part.clone()) {
+            probes.push(part.clone());
+        }
+        previous = Some((end, part));
     }
     probes
 }
@@ -312,10 +336,15 @@ pub struct Matcher {
     by_first: HashMap<char, Vec<usize>>,
     canonicals: HashSet<String>,
     phonetic_terms: Vec<PhoneticTerm>,
+    sounds: sound_alike::Index,
 }
 
 impl Matcher {
     pub fn build(entries: &[AliasEntry]) -> Self {
+        Self::with_sounds(entries, false)
+    }
+
+    fn with_sounds(entries: &[AliasEntry], enabled: bool) -> Self {
         let mut patterns = Vec::new();
         let mut by_first: HashMap<char, Vec<usize>> = HashMap::new();
         let mut canonicals = HashSet::new();
@@ -359,45 +388,96 @@ impl Matcher {
             by_first,
             canonicals,
             phonetic_terms,
+            sounds: if enabled { sound_alike::Index::build(entries) } else { Default::default() },
         }
     }
 
-    fn best_at<'a>(&'a self, chars: &[char], i: usize) -> Option<(usize, &'a str)> {
-        let mut best = None;
-        for &idx in self.by_first.get(&fold_char(chars[i]))? {
-            let pattern = &self.patterns[idx];
-            if let Some(len) = pattern.match_at(chars, i) {
-                if len > 0 && best.is_none_or(|(old_len, _)| len > old_len) {
-                    best = Some((len, pattern.canonical.as_str()));
-                }
+    // Select against the immutable original. Canonicals protect themselves
+    // first, then the longest exact alias wins. An equal-rank collision reserves
+    // its source bytes so a shorter match or the optional pass cannot guess.
+    fn patches<'a>(&'a self, text: &str) -> Vec<Patch<'a>> {
+        if self.patterns.is_empty() || text.is_empty() { return Vec::new(); }
+        let chars: Vec<_> = text.chars().collect();
+        let offsets: Vec<_> = text.char_indices().map(|(i, _)| i)
+            .chain(std::iter::once(text.len())).collect();
+        let mut locked = vec![false; text.len()];
+        for range in crate::text::protected_ranges(text) {
+            locked[range].fill(true);
+        }
+        let mut candidates = Vec::new();
+        for (i, &c) in chars.iter().enumerate() {
+            let Some(indices) = self.by_first.get(&fold_char(c)) else { continue; };
+            let start = offsets[i];
+            if locked[start] { continue; }
+            for &idx in indices {
+                let pattern = &self.patterns[idx];
+                let Some(len) = pattern.match_at(&chars, i) else { continue; };
+                let end = offsets[i+len];
+                let raw = &text[start..end];
+                if locked[start..end].contains(&true)
+                    || safety::joined(text, start, end)
+                    || (raw.contains('_') && !raw.eq_ignore_ascii_case(&pattern.canonical))
+                { continue; }
+                candidates.push((!pattern.standard, std::cmp::Reverse(len), start, end, pattern.canonical.as_str()));
             }
         }
-        best
+
+        candidates.sort_unstable();
+        let mut chosen = Vec::new();
+        let mut iter = candidates.into_iter().peekable();
+        while let Some((rank, len, start, end, target)) = iter.next() {
+            let mut canonical = Some(target);
+            while let Some(other) = iter.next_if(|c| (c.0, c.1, c.2) == (rank, len, start)) {
+                if other.4 != target { canonical = None; }
+            }
+            if locked[start..end].contains(&true) { continue; }
+            locked[start..end].fill(true);
+            if let Some(canonical) = canonical {
+                chosen.push(Patch { range: start..end, canonical, sound: false });
+            }
+        }
+        self.sounds.append(text, &locked, &mut chosen);
+        chosen.sort_unstable_by_key(|p| p.range.start);
+        chosen
     }
 
-    /// 返回（替换后的文本，命中的标准写法去重列表）。按首字符哈希检索，复杂度 O(text_len)。
+    /// Returns the corrected text and unique terms in their first-use order.
     pub fn apply(&self, text: &str) -> (String, Vec<String>) {
-        if self.patterns.is_empty() || text.is_empty() {
-            return (text.to_string(), Vec::new());
-        }
-        let chars: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());
         let mut hits = Vec::new();
         let mut seen = HashSet::new();
-        let mut i = 0;
-        while i < chars.len() {
-            if let Some((len, can)) = self.best_at(&chars, i) {
-                out.push_str(can);
-                if seen.insert(can) {
-                    hits.push(can.to_string());
-                }
-                i += len;
-            } else {
-                out.push(chars[i]);
-                i += 1;
-            }
+        let mut cursor = 0;
+        for patch in self.patches(text) {
+            let can = patch.canonical;
+            out.push_str(&text[cursor..patch.range.start]);
+            out.push_str(can);
+            if seen.insert(can) { hits.push(can.to_owned()); }
+            cursor = patch.range.end;
         }
+        out.push_str(&text[cursor..]);
         (out, hits)
+    }
+
+    fn preview(&self, text: &str) -> Vec<PreviewPart> {
+        let mut parts = Vec::new();
+        let mut cursor = 0;
+        for patch in self.patches(text) {
+            if cursor < patch.range.start {
+                parts.push(PreviewPart {
+                    text: text[cursor..patch.range.start].to_owned(), hit: None, sound: false,
+                });
+            }
+            cursor = patch.range.end;
+            parts.push(PreviewPart {
+                text: text[patch.range].to_owned(),
+                hit: Some(patch.canonical.to_owned()),
+                sound: patch.sound,
+            });
+        }
+        if cursor < text.len() {
+            parts.push(PreviewPart { text: text[cursor..].to_owned(), hit: None, sound: false });
+        }
+        parts
     }
 
     /// 为润色模型召回本段可能被 Cohere 写歪的词典候选术语（最多 max_terms 条）。
@@ -455,6 +535,18 @@ impl Matcher {
     pub fn is_canonical(&self, s: &str) -> bool {
         self.canonicals.contains(&norm_key(s))
     }
+
+    // Never steal an existing alias or teach over a canonical. Test the same
+    // separator and case variants as the live matcher, not just string equality.
+    fn conflicts(&self, wrong: &str, right: &str) -> bool {
+        let chars: Vec<_> = wrong.chars().collect();
+        let Some(&first) = chars.first() else { return false; };
+        let target = norm_key(right);
+        self.by_first.get(&fold_char(first)).into_iter().flatten().any(|&idx| {
+            let p = &self.patterns[idx];
+            p.match_at(&chars, 0) == Some(chars.len()) && norm_key(&p.canonical) != target
+        })
+    }
 }
 
 // ------------------------------------------------------------------ 全局状态与持久化
@@ -493,6 +585,8 @@ fn now_iso() -> String {
 pub struct Decisions {
     accept: HashMap<String, bool>,
     canonical: HashMap<String, String>,
+    #[serde(default)]
+    sound_alike: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -506,29 +600,11 @@ pub struct PreviewPart {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     hit: Option<String>,
+    sound: bool,
 }
 
 pub fn preview(text: &str) -> Vec<PreviewPart> {
-    let st = cell().read().unwrap();
-    let chars: Vec<char> = text.chars().collect();
-    let mut parts = Vec::new();
-    let (mut i, mut start) = (0, 0);
-    while i < chars.len() {
-        if let Some((len, canonical)) = st.matcher.best_at(&chars, i) {
-            if start < i {
-                parts.push(PreviewPart { text: chars[start..i].iter().collect(), hit: None });
-            }
-            parts.push(PreviewPart { text: chars[i..i+len].iter().collect(), hit: Some(canonical.to_owned()) });
-            i += len;
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start < i {
-        parts.push(PreviewPart { text: chars[start..].iter().collect(), hit: None });
-    }
-    parts
+    cell().read().unwrap().matcher.preview(text)
 }
 
 #[derive(Default)]
@@ -541,6 +617,19 @@ struct State {
 }
 
 impl State {
+    fn snapshot(&self, entries: Vec<AliasEntry>, decisions: Decisions) -> DictionaryFile {
+        // Older snapshots may contain enabled terms that do not ship with
+        // today's starter list. A sound-only switch must not replace them.
+        let toggle_only = self.decisions.as_ref().is_some_and(|old| {
+            old.sound_alike != decisions.sound_alike
+                && old.accept == decisions.accept && old.canonical == decisions.canonical
+        });
+        DictionaryFile {
+            entries: if toggle_only { self.base.clone() } else { entries },
+            decisions,
+        }
+    }
+
     fn rebuild(&mut self) {
         let mut all = self.learned.learned.iter().map(|l| AliasEntry {
             canonical: l.canonical.clone(), aliases: l.aliases.clone(),
@@ -558,7 +647,20 @@ impl State {
                 all.push(entry);
             }
         }
-        self.matcher = Matcher::build(&all);
+        // Starter aliases are also present in older snapshots. Reusing the
+        // user's chosen spelling must not create a competing canonical.
+        if let Some(decisions) = &self.decisions {
+            for e in &mut all {
+                let key = norm_key(&e.canonical).replace(['-', '_'], "");
+                if let Some(preferred) = decisions.canonical.get(&key) {
+                    if !preferred.is_empty() && norm_key(preferred).replace(['-', '_'], "") == key && e.canonical != *preferred {
+                        e.aliases.push(std::mem::replace(&mut e.canonical, preferred.clone()));
+                    }
+                }
+            }
+        }
+        let sounds = self.decisions.as_ref().is_some_and(|d| d.sound_alike);
+        self.matcher = Matcher::with_sounds(&all, sounds);
     }
 }
 
@@ -636,11 +738,14 @@ pub fn get_decisions() -> Result<Option<Decisions>, String> {
 pub fn set_dictionary(entries: Vec<AliasEntry>, decisions: Decisions) -> Result<(), String> {
     let mut st = cell().write().unwrap();
     st.ensure_loaded()?;
-    let file = DictionaryFile { entries, decisions };
+    let file = st.snapshot(entries, decisions);
     replace_json("dictionary-v2.json", &file)?;
+    let rebuild = st.decisions.as_ref().is_none_or(|old| {
+        old.sound_alike != file.decisions.sound_alike || old.canonical != file.decisions.canonical
+    });
     st.decisions = Some(file.decisions);
     // 忽略一个原本就未启用的待分拣词时，只保存决定，不重建索引。
-    if st.base != file.entries {
+    if st.base != file.entries || rebuild {
         st.base = file.entries;
         st.rebuild();
     }
@@ -666,7 +771,7 @@ pub fn get_learned() -> LearnedStore {
 pub fn record_correction(wrong: &str, right: &str, app: &str, auto: bool) -> Result<(bool, Option<String>), String> {
     let mut st = cell().write().unwrap();
     let mut next = st.learned.clone();
-    let eligible = auto && !st.matcher.is_canonical(wrong);
+    let eligible = auto && !st.matcher.is_canonical(wrong) && !st.matcher.conflicts(wrong, right);
     let changed = note_correction(&mut next, wrong, right, app, eligible);
     if changed.0 {
         st.commit_learned(next)?;
@@ -679,7 +784,7 @@ fn note_correction(next: &mut LearnedStore, wrong: &str, right: &str, app: &str,
     let right = right.trim();
     let wk = norm_key(wrong);
     let rk = norm_key(right);
-    if wk.is_empty() || rk.is_empty() || wrong == right {
+    if wk.is_empty() || rk.is_empty() || wrong == right || safety::alias_error(wrong, right).is_some() {
         return (false, None);
     }
     if next.learned.iter().any(|l| l.canonical == right &&
@@ -688,13 +793,21 @@ fn note_correction(next: &mut LearnedStore, wrong: &str, right: &str, app: &str,
     }
     let ts = now_iso();
     let pos = next.suggestions.iter().position(|s| norm_key(&s.wrong) == wk && norm_key(&s.right) == rk);
-    let count = pos.map(|i| next.suggestions.remove(i).count.saturating_add(1)).unwrap_or(1);
-    if auto && count >= 2 {
+    let previous = pos.map(|i| next.suggestions.remove(i));
+    let count = previous.as_ref().map_or(1, |s| s.count.saturating_add(1));
+    let mut review = !auto || !safety::may_promote(wrong, right) || previous.is_some_and(|s| s.review);
+    for other in &mut next.suggestions {
+        if norm_key(&other.wrong) == wk {
+            other.review = true;
+            review = true;
+        }
+    }
+    if !review && count >= 2 {
         promote_into_learned(&mut next.learned, right, wrong, &ts);
         return (true, Some(right.to_owned()));
     }
     next.suggestions.insert(0, Suggestion {
-        wrong: wrong.to_owned(), right: right.to_owned(), count, last: ts, app: app.to_owned(),
+        wrong: wrong.to_owned(), right: right.to_owned(), count, last: ts, app: app.to_owned(), review,
     });
     next.suggestions.truncate(200);
     (true, None)
@@ -702,14 +815,17 @@ fn note_correction(next: &mut LearnedStore, wrong: &str, right: &str, app: &str,
 
 fn promote_into_learned(list: &mut Vec<LearnedEntry>, canonical: &str, alias: &str, added: &str) {
     let ck = norm_key(canonical);
-    let ak = norm_key(alias);
+    // A split spelling ("open code") is useful even though its whitespace-
+    // insensitive key equals "OpenCode". Do not discard it on save.
+    let ak = alias.to_lowercase();
+    let same = ak == canonical.to_lowercase();
     if let Some(existing) = list.iter_mut().find(|l| norm_key(&l.canonical) == ck) {
-        if !ak.is_empty() && !existing.aliases.iter().any(|a| norm_key(a) == ak) && ak != ck {
+        if !ak.is_empty() && !existing.aliases.iter().any(|a| a.to_lowercase() == ak) && !same {
             existing.aliases.push(alias.to_string());
         }
         return;
     }
-    let aliases = if ak.is_empty() || ak == ck { Vec::new() } else { vec![alias.to_string()] };
+    let aliases = if ak.is_empty() || same { Vec::new() } else { vec![alias.to_string()] };
     list.insert(
         0,
         LearnedEntry {
@@ -721,25 +837,39 @@ fn promote_into_learned(list: &mut Vec<LearnedEntry>, canonical: &str, alias: &s
 }
 
 pub fn accept_suggestion(wrong: &str, right: &str) -> Result<LearnedStore, String> {
+    save_alias(wrong, right, None)
+}
+
+pub fn save_alias(wrong: &str, right: &str, previous: Option<&str>) -> Result<LearnedStore, String> {
+    let mut st = cell().write().unwrap();
+    let next = edited_store(&st, wrong, right, previous)?;
+    st.commit_learned(next)?;
+    Ok(st.learned.clone())
+}
+
+fn edited_store(st: &State, wrong: &str, right: &str, previous: Option<&str>) -> Result<LearnedStore, String> {
     let wrong = wrong.trim();
     let right = right.trim();
     if right.is_empty() || right.chars().count() > 80 || wrong.chars().count() > 80
         || right.contains(['\n', '\r']) || wrong.contains(['\n', '\r']) {
         return Err("请填写 1–80 字的标准写法，限一行".into());
     }
-    let wk = norm_key(wrong);
-    let rk = norm_key(right);
-    let mut st = cell().write().unwrap();
-    let mut next = st.learned.clone();
-    next.suggestions.retain(|s| norm_key(&s.wrong) != wk || norm_key(&s.right) != rk);
-    if !wk.is_empty() && wk != rk {
-        for word in &mut next.learned {
-            word.aliases.retain(|alias| norm_key(alias) != wk);
-        }
+    if let Some(message) = safety::alias_error(wrong, right) {
+        return Err(message.into());
     }
+    if st.matcher.conflicts(wrong, right) {
+        return Err("这个写法已有对应词条，换一个更完整的别名或先编辑原词条".into());
+    }
+    let mut next = st.learned.clone();
+    if let Some(old) = previous {
+        let word = next.learned.iter_mut().find(|w| w.canonical == right && w.aliases.iter().any(|a| a == old))
+            .ok_or("原别名已变化，请重新选择")?;
+        word.aliases.retain(|alias| alias != old);
+    }
+    let wk = norm_key(wrong);
+    next.suggestions.retain(|s| norm_key(&s.wrong) != wk);
     promote_into_learned(&mut next.learned, right, wrong, &now_iso());
-    st.commit_learned(next)?;
-    Ok(st.learned.clone())
+    Ok(next)
 }
 
 pub fn dismiss_suggestion(wrong: &str, right: &str) -> Result<LearnedStore, String> {

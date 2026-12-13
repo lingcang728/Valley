@@ -10,6 +10,8 @@ import { isTauri } from '@/lib/config'
 export interface DictionaryDecisions {
   accept: Record<string, boolean>
   canonical: Record<string, string>
+  /** Independent opt-in. Missing on existing dictionary-v2 snapshots. */
+  sound_alike?: boolean
 }
 
 const key = 'valley.dictionaryDecisions'
@@ -86,7 +88,7 @@ async function initialize() {
   if (!legacy.accept || !legacy.canonical || Object.values(legacy.accept).some(v => typeof v !== 'boolean')) {
     throw new Error('旧词典格式异常')
   }
-  await persist(legacy)
+  await persist({ ...legacy, sound_alike: legacy.sound_alike === true })
 }
 
 export function syncStoredDictionaryToBackend() {
