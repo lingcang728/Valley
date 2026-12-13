@@ -21,15 +21,10 @@ fn drop_fillers(s: &str, at_start: bool) -> String {
     let t = re(&LEAD, r"(^|[，。！？、；：,.!?;:\s])[嗯呃唔]+[，、,\s]*").replace_all(s, "$1");
     let t = re(&INLINE, r"[嗯呃]+").replace_all(&t, "");
     let t = re(&DANGLE, r"[，、,]+([。！？.!?])").replace_all(&t, "$1");
-    let t = if at_start {
+    if at_start {
         re(&HEAD, r"^[，、,。\s]+").replace(&t, "").into_owned()
     } else {
         t.into_owned()
-    };
-    if t.trim().is_empty() {
-        s.to_string()
-    } else {
-        t
     }
 }
 
@@ -117,7 +112,10 @@ pub fn normalize(s: &str) -> String {
     let s = s.trim();
     let ranges = protected_ranges(s);
     if ranges.is_empty() {
-        return normalize_prose(s, true);
+        // Keep a standalone "嗯", but never put it back just because an adjacent
+        // technical literal split the utterance into multiple slices.
+        let cleaned = normalize_prose(s, true);
+        return if cleaned.trim().is_empty() { s.to_owned() } else { cleaned };
     }
     let mut out = String::with_capacity(s.len());
     let mut cursor = 0;
@@ -190,6 +188,9 @@ mod tests {
         assert_eq!(normalize("把那段呃那段文字读完"), "把那段文字读完");
         assert_eq!(normalize("好的，嗯。"), "好的。");
         assert_eq!(normalize("嗯"), "嗯");
+        assert_eq!(normalize("  嗯，v2.1.3  "), "v2.1.3");
+        assert_eq!(normalize("  早上好, 我们开始  "), "早上好，我们开始");
+        assert_eq!(normalize("用 v2.1.3 和 v3.0.0"), "用 v2.1.3 和 v3.0.0");
         assert_eq!(normalize("记得明天记得明天带上伞"), "记得明天带上伞");
         assert_eq!(normalize("今天很想很想出门"), "今天很想出门");
         assert_eq!(normalize("在在在会议开始前"), "在会议开始前");

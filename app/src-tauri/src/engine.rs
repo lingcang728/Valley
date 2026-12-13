@@ -248,7 +248,7 @@ impl Asr {
             let raw = if t.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr(t).to_string_lossy().trim().to_string()
+                CStr::from_ptr(t).to_string_lossy().into_owned()
             };
             // Keep the model output intact for one-shot comparison. The ordinary
             // text pass collapses loops outside URLs, code and identifiers.
