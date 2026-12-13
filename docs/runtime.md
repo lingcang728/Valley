@@ -1,28 +1,52 @@
 # 运行库与模型
 
-下列命令在仓库根目录运行，使用 Node.js 24 和 Windows 自带的 curl、tar。脚本只向项目的 `runtime/` 写入文件，不安装系统服务，也不修改 PATH。
+第一次使用先按[从源码安装](../README.md#从源码安装)编译程序。山谷需要两类文件：**引擎**是运行推理的 EXE 和 DLL，**权重**是模型的 GGUF 文件。应用内的下载按钮只负责权重，不安装引擎、驱动或系统服务。
 
-| 命令 | 作用 |
-| --- | --- |
-| `node scripts/runtime.mjs --list --polish` | 列出全部上游文件的 SHA-256 和下载地址，不联网。 |
-| `node scripts/runtime.mjs --download` | 准备本地识别需要的 DLL 和 Cohere 权重。 |
-| `node scripts/runtime.mjs --download --polish` | 同时准备自然整理和选区改写。 |
-| `node scripts/runtime.mjs --check` | 检查识别所需的关键文件和权重哈希。 |
-| `node scripts/runtime.mjs --check --polish` | 也检查可选模型和服务程序。 |
+## 两种准备方式
 
-新下载的压缩包先校验哈希，再解压。脚本复用已存在的 DLL 和 EXE，不逐一校验它们，也不会自动覆盖其他版本的模型。请从干净目录开始。如果已有不同版本，请先备份再替换，避免混用不同版本的 DLL。
+在 Windows x64 上使用 Node.js 24 和系统自带的 `curl.exe`、`tar.exe`。下面的 PowerShell 命令都在仓库根目录运行。
 
-## 手动准备
+**先装引擎，再在应用里选模型。** 只用忠实听写和深度润色时，用下面两条命令即可。需要自然整理或选区改写，在每条命令末尾都加 `--polish`。
 
-可以用浏览器从以下来源下载文件，再按下方目录放置。解压时保留相关许可证。两个引擎各自使用独立目录，不要合并同名 DLL。
+```powershell
+node scripts/runtime.mjs --download --engines-only
+node scripts/runtime.mjs --check --engines-only
+```
 
-| 用途 | 来源和所需文件 |
-| --- | --- |
-| 识别引擎 | [transcribe.cpp v0.6.0](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0) 的 `transcribe-native-0.6.0-windows-x86_64-cuda.tar.gz`。将含 `transcribe.dll` 的目录中的所有 DLL 放入识别引擎目录。 |
-| CUDA 依赖 | [NVIDIA CUDA Runtime 12.8.90](https://pypi.org/project/nvidia-cuda-runtime-cu12/12.8.90/#files) 和 [cuBLAS 12.8.4.1](https://pypi.org/project/nvidia-cublas-cu12/12.8.4.1/#files) 的 `win_amd64.whl`。按 ZIP 解压，把两个包中 `bin/` 下的 DLL 放在 `transcribe.dll` 旁。无需安装 Python。 |
-| 中文识别模型 | [Cohere Transcribe 2.0 混合量化](https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/tree/6116912e38eeb11eca8382fa44f57417b4bddfa2) 的 `cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf`，对应[原始模型](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)。 |
-| 可选文字引擎 | [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) 中的 `llama-b13171-bin-win-cuda-12.4-x64.zip` 和 `cudart-llama-bin-win-cuda-12.4-x64.zip`。把两个压缩包里的 EXE 和 DLL 放入同一个 `llama.cpp/bin/` 目录。 |
-| 可选文字模型 | [Unsloth Qwen3.5-4B GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523) 的 `Qwen3.5-4B-Q4_K_M.gguf`，对应[原始模型](https://huggingface.co/Qwen/Qwen3.5-4B)。 |
+打开山谷，在「设置 → 本地模型」选择下载源。缺少识别引擎或权重时，首次打开会引导到设置页。点击问号可查看所需文件、下载地址、路径和 SHA-256。下载可取消，完成后核对大小和 SHA-256，校验通过才安装。模型下次加载时生效。若旧模型正在运行，从托盘退出并重启山谷。
+
+**直接准备一份可移动的 `runtime/`。** 去掉 `--engines-only`，脚本会把引擎和权重都下载到源码根目录的 `runtime/`。下面是完整配置，若只需要听写，去掉 `--polish`。脚本使用上游地址，权重来自 Hugging Face。
+
+```powershell
+node scripts/runtime.mjs --download --polish
+node scripts/runtime.mjs --check --polish
+```
+
+`--check` 只检查源码目录内的文件，不检查通过 GUI 下载到用户目录的权重。`--list --polish` 可离线列出全部上游文件的 SHA-256 和地址。脚本校验新下载的压缩包再解压，复用已有 EXE 和 DLL，**不会逐一校验旧二进制文件**。从干净目录开始，避免混用运行库。
+
+## 用的是哪两个模型
+
+### 识别模型
+
+[Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) 是 2.15B 的标准版，山谷用 `transcribe.cpp` 指定中文识别。选用 [devopsfortunato 的选择性混合量化](https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/blob/6116912e38eeb11eca8382fa44f57417b4bddfa2/README.md)：只把编码器前馈网络（FFN）的投影权重压到 `Q4_K`，注意力和解码器的主要权重使用 `Q8_0`，对齐头等保留 `F32`。这是对同一个模型分层压缩，不是 Nano 版或中文微调版。
+
+- 文件：[`cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf`](https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/tree/6116912e38eeb11eca8382fa44f57417b4bddfa2)，1.64 GB（1.53 GiB）。
+- 下载源：Hugging Face。魔搭尚未核实相同版本的文件，不会用其他量化版代替。
+
+### 文字模型
+
+[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) 负责自然整理和选区改写，按需通过本机 `llama-server.exe` 运行。忠实听写不依赖它，深度润色使用另行配置的文本 API。
+
+- 文件：[`Qwen3.5-4B-Q4_K_M.gguf`](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/tree/e87f176479d0855a907a41277aca2f8ee7a09523)，Unsloth 量化，2.74 GB（2.55 GiB）。
+- 应用内可选[魔搭 ModelScope](https://modelscope.cn/models/unsloth/Qwen3.5-4B-GGUF)或 Hugging Face。两条下载路径使用相同的文件大小和 SHA-256 校验，失败不会自动换源。
+
+以上数字只是模型文件大小，不是显存需求。另需为运行库、解压和构建留出空间。两份权重的准确字节数、固定版本地址和校验值见[模型清单](../scripts/models.json)。
+
+## 已经有文件，应该放在哪里？
+
+应用内下载的 GGUF 放在 `%LOCALAPPDATA%\local.valley.voice\models\`。两个模型分别查找，优先使用这个目录中通过校验的推荐版本，否则查找 `runtime/` 下的对应文件。**下载不会改写 `runtime/` 里的同名文件。** 如果用户目录存在未通过校验的同名文件，先核对路径，备份并移走冲突文件，再点「重新检查」。
+
+运行库根目录依次取 `VALLEY_ASSETS` 指定的目录、`valley.exe` 旁的 `runtime/`、编译时仓库根目录下的 `runtime/`。程序选定一个根目录后不会跨目录拼接 DLL。只有运行库跟着程序移动，用户目录下的下载不会一起移动。
 
 ```text
 runtime/
@@ -41,15 +65,24 @@ runtime/
     └── Qwen3.5-4B-Q4_K_M.gguf
 ```
 
-程序依次查找 `VALLEY_ASSETS` 指定的目录、可执行文件旁的 `runtime/`、编译时仓库根目录下的 `runtime/`。环境变量如需设置，应指向完整的运行库根目录。下载脚本始终在当前源码仓库内准备文件。
+如果使用应用内下载，图中的对应 GGUF 可以省略。只使用忠实听写、不启用改写时，可以省略整个 `llama.cpp/` 和 `polish/`。手动准备引擎时，解压后保留对应许可，不要混用两个引擎的同名 DLL。
+
+| 组件 | 来源与文件 |
+| --- | --- |
+| 识别引擎 | [transcribe.cpp v0.6.0](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0) 的 `transcribe-native-0.6.0-windows-x86_64-cuda.tar.gz`。将含 `transcribe.dll` 的目录中的 DLL 放入上图的识别引擎目录。 |
+| CUDA 依赖 | [NVIDIA CUDA Runtime 12.8.90](https://pypi.org/project/nvidia-cuda-runtime-cu12/12.8.90/#files) 和 [cuBLAS 12.8.4.1](https://pypi.org/project/nvidia-cublas-cu12/12.8.4.1/#files) 的 `win_amd64.whl`。按 ZIP 解压，把两个包中 `bin/` 下的 DLL 放到 `transcribe.dll` 旁。无需安装 Python。 |
+| 文字引擎 | [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) 的 `llama-b13171-bin-win-cuda-12.4-x64.zip` 和 `cudart-llama-bin-win-cuda-12.4-x64.zip`。将两个包的 EXE 和 DLL 放在同一个 `llama.cpp/bin/` 目录。 |
 
 ## 排查
 
-- **找不到识别引擎**　检查是否多解压了一层目录。将模型文件改名不能转换它的格式。
-- **无法加载 DLL 或 CUDA**　核对 NVIDIA 驱动、Windows x64 架构、Microsoft Visual C++ 运行库和上述 DLL 是否齐全。该版本没有自动 CPU 回退。
-- **自然整理未启动**　检查可选文件及可用显存。只装基本识别组件时仍可使用忠实听写。
-- **下载中断**　重新运行相同命令，或使用 `--list` 中的地址手动下载。可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对文件。
+- **下载中断**：重新选择下载源或手动放置文件。用 `Get-FileHash -Algorithm SHA256 -LiteralPath '文件路径'` 和清单比对。改名不会转换模型格式。
+- **模型已安装，仍然不能听写**：「已安装」指权重通过校验。展开缺少引擎的提示，核对目录层级、所有 DLL、Microsoft Visual C++ 运行库、NVIDIA 驱动和显卡。此版本不自动切换 CPU。
+- **自然整理未启动**：核对文字引擎、Qwen 权重和剩余显存。可以先切回忠实听写。
+- **录音提示中断**：如果设备掉线，或约 5 秒没有收到驱动送来的音频数据，山谷只在本机尝试保留已经识别的部分，不会自动回填或润色。正常安静几秒和驱动中断是两回事。
+- **能识别，不能自动写入**：在记事本空白文档重试，保持原窗口和输入框不变。剪贴板格式不支持或无法验证输入框时，改用结果条的「复制」。不要为排查而公开原音或整个配置目录。
 
 ## 第三方许可
 
-仓库中的 [liquid-glass](https://github.com/bilalgursen/liquid-glass) 保留[上游 MIT 许可](../app/src/components/liquid-glass/LICENSE)。应用依赖版本由 [pnpm 锁文件](../app/pnpm-lock.yaml) 和 [Cargo 锁文件](../app/src-tauri/Cargo.lock) 记录。模型、推理引擎和 NVIDIA 组件从各自的上游获取，使用和再分发请遵循相应条款。
+- [liquid-glass](https://github.com/bilalgursen/liquid-glass) 保留[上游 MIT 许可](../app/src/components/liquid-glass/LICENSE)。
+- 部分代码改编自 [Hex](https://github.com/anomalyco/hex/tree/48df8ee66f84a9aff86f8dfecb386b3daf4fd06c)，见[录音与回填](licenses/hex-runtime.md)、[词典](licenses/hex-vocab.md)、[文本处理与评测](licenses/hex-quality.md)的 MIT 声明。
+- 应用依赖版本见 [pnpm 锁文件](../app/pnpm-lock.yaml) 和 [Cargo 锁文件](../app/src-tauri/Cargo.lock)。两份 GGUF 的上游模型卡标注 Apache-2.0，模型、推理引擎和 NVIDIA 组件的使用和再分发仍需遵循各自条款。
