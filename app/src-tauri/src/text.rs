@@ -184,3 +184,52 @@ pub fn join_parts(parts: &[String]) -> String {
     }
     result
 }
+
+/// 后一段开头多识别了前一段末尾约 1.2 秒（见 `audio::OVERLAP_FRAMES`），去掉这段重复。
+/// 只看字母数字：在前一段最后 10 个字里、后一段前 6 个字起，找至少 3 个字的公共片段，
+/// 删到后一段里这个片段的末尾。找不到就原样保留，宁可多一点重复（整理会折叠），也不误删。
+pub fn drop_overlap<'a>(prev: &str, next: &'a str) -> &'a str {
+    const TAIL: usize = 10;
+    const HEAD_START: usize = 6;
+    const HEAD: usize = 40;
+    const MIN_RUN: usize = 3;
+    let key = |c: char| c.is_alphanumeric().then(|| c.to_lowercase().next().unwrap_or(c));
+    let tail: Vec<char> = prev.chars().filter_map(key).collect();
+    let tail = &tail[tail.len().saturating_sub(TAIL + HEAD)..];
+    let head: Vec<(usize, char)> = next
+        .char_indices()
+        .filter_map(|(i, c)| key(c).map(|k| (i + c.len_utf8(), k)))
+        .take(HEAD)
+        .collect();
+    let mut best: Option<(usize, usize)> = None; // (长度, 后一段里片段末尾的序号)
+    for start in 0..head.len().min(HEAD_START) {
+        for t0 in 0..tail.len() {
+            let run = (0..)
+                .take_while(|&k| start + k < head.len() && t0 + k < tail.len() && head[start + k].1 == tail[t0 + k])
+                .count();
+            let ends_near_tail = t0 + run + TAIL >= tail.len();
+            if run >= MIN_RUN && ends_near_tail && best.is_none_or(|(len, _)| run > len) {
+                best = Some((run, start + run - 1));
+            }
+        }
+    }
+    let Some((_, last)) = best else { return next };
+    next[head[last].0..].trim_start_matches(|c: char| !c.is_alphanumeric())
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::drop_overlap;
+
+    #[test]
+    fn drops_only_clear_overlap() {
+        assert_eq!(drop_overlap("我们要用最快的思", "最快的思维，去说出来。"), "维，去说出来。");
+        assert_eq!(drop_overlap("不是读。技术", "不是读出来，而是用最快的思维"), "出来，而是用最快的思维");
+        assert_eq!(drop_overlap("然后打开 Typeless 看", "Typeless 看一下效果"), "一下效果");
+        // 没有公共片段：原样保留。
+        assert_eq!(drop_overlap("今天天气很好。", "我们出去走走吧"), "我们出去走走吧");
+        // 公共片段不在前一段末尾：不是重叠，保留。
+        assert_eq!(drop_overlap("最快的思维很重要，然后我们继续往下说别的事情了", "最快的思维要练"), "最快的思维要练");
+        assert_eq!(drop_overlap("", "你好世界"), "你好世界");
+    }
+}

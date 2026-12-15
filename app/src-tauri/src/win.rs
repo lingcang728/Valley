@@ -7,7 +7,6 @@
 //! - 胶囊窗口：不抢焦点、多屏真 DPI 定位、无焦点/桌面/全屏置顶显示。
 //! - 作业对象：子进程随山谷一起退出，不留孤儿显存占用。
 
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
@@ -41,11 +40,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, PostMessageW,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, PostMessageW,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    RI_MOUSE_WHEEL, RI_MOUSE_HWHEEL,
     RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, GWL_EXSTYLE, HC_ACTION, HHOOK, HWND_MESSAGE,
     HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
@@ -57,6 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
+    Shake,
+    Selected(isize),
+    SelectionCleared,
     /// 说话键的组合刚好凑齐。
     TalkDown,
     /// 说话键组合里松开了一个。
@@ -88,6 +92,7 @@ const VK_RWIN_U32: u32 = 0x5C;
 const RI_BREAK: u16 = 0x0001;
 const RI_E0: u16 = 0x0002;
 
+const WM_APP_MOUSE: u32 = WM_APP + 4;
 const WM_APP_REBIND: u32 = WM_APP + 1;
 const WM_APP_SUPPRESS_ALT: u32 = WM_APP + 2;
 const WM_APP_CAPTURE_STATE: u32 = WM_APP + 3;
@@ -111,6 +116,7 @@ static RAW_DOWN: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU
 static SWALLOWED: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// 两组绑定，每个键码占一个字节打包进 u64（最多 8 个键）。
 static TALK: AtomicU64 = AtomicU64::new(0);
+static SHARED_TALK: AtomicBool = AtomicBool::new(false);
 static PASTE: AtomicU64 = AtomicU64::new(0);
 static TALK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TALK_OTHER: AtomicBool = AtomicBool::new(false);
@@ -322,7 +328,8 @@ fn post_msg(msg: u32, wp: usize) {
 }
 
 /// 换绑定。设置窗口改了快捷键之后调用，立刻生效并更新内核级 RegisterHotKey。
-pub fn set_bindings(talk: &[u32], paste: &[u32]) {
+pub fn set_bindings(talk: &[u32], paste: &[u32], shared: bool) {
+    SHARED_TALK.store(shared, Ordering::Relaxed);
     TALK.store(pack(talk), Ordering::Relaxed);
     PASTE.store(pack(paste), Ordering::Relaxed);
     TALK_ACTIVE.store(false, Ordering::Relaxed);
@@ -380,8 +387,10 @@ unsafe fn sync_reg_hotkeys(hwnd: HWND) {
     if CAPTURING.load(Ordering::Relaxed) {
         return;
     }
-    if let Some((mods, vk)) = packed_to_reg_hotkey(TALK.load(Ordering::Relaxed)) {
-        let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_TALK, mods, vk);
+    if !SHARED_TALK.load(Ordering::Relaxed) {
+        if let Some((mods, vk)) = packed_to_reg_hotkey(TALK.load(Ordering::Relaxed)) {
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_TALK, mods, vk);
+        }
     }
     if let Some((mods, vk)) = packed_to_reg_hotkey(PASTE.load(Ordering::Relaxed)) {
         let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_PASTE, mods, vk);
@@ -442,31 +451,101 @@ unsafe fn resolve_raw_vk(vkey: u16, make_code: u16, flags: u16) -> Option<u32> {
     Some(vk)
 }
 
-unsafe fn handle_raw_input(lparam: LPARAM) {
-    let mut size = 0u32;
-    let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-    if GetRawInputData(HRAWINPUT(lparam.0 as _), RID_INPUT, None, &mut size, hdr_size) != 0 || size == 0 {
-        return;
-    }
-    let mut buf = [0u8; 64];
-    let mut heap_buf: Vec<u8>;
-    let ptr = if (size as usize) <= buf.len() {
-        buf.as_mut_ptr()
-    } else {
-        heap_buf = vec![0u8; size as usize];
-        heap_buf.as_mut_ptr()
+static SHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
+static RECENT_SELECTION: AtomicBool = AtomicBool::new(false);
+static SELECTION_ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) static ORB_HWND: AtomicIsize = AtomicIsize::new(0);
+pub(crate) static ORB: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_mouse(shake: bool, selection: bool) {
+    SHAKE_ENABLED.store(shake, Ordering::Release);
+    SELECTION_ENABLED.store(selection, Ordering::Release);
+    post_msg(WM_APP_MOUSE, 0);
+}
+
+unsafe fn sync_mouse(hwnd: HWND) {
+    let enabled = SHAKE_ENABLED.load(Ordering::Acquire) || SELECTION_ENABLED.load(Ordering::Acquire);
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 1, usUsage: 2,
+        dwFlags: if enabled { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if enabled { hwnd } else { HWND::default() },
     };
-    let read = GetRawInputData(
-        HRAWINPUT(lparam.0 as _),
-        RID_INPUT,
-        Some(ptr as *mut c_void),
-        &mut size,
-        hdr_size,
-    );
-    if read == u32::MAX || (read as usize) < std::mem::size_of::<RAWINPUTHEADER>() {
+    let _ = RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+}
+
+fn forget_gesture() {
+    if RECENT_SELECTION.swap(false, Ordering::Relaxed) { send(Key::SelectionCleared); }
+}
+
+unsafe fn mouse_motion(buttons: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+    thread_local! {
+        static SHAKE: std::cell::RefCell<crate::shake::Shake> = Default::default();
+        static DOWN_AT: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
+    }
+    if buttons & (RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0 {
+        DOWN_AT.with(|start| start.set(None));
+        forget_gesture();
+    }
+    if buttons & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP) != 0 {
+        DOWN_AT.with(|start| {
+            let mut pt = POINT::default();
+            if !SELECTION_ENABLED.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed)
+                || GetCursorPos(&mut pt).is_err() {
+                start.set(None);
+            } else if buttons & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
+                let root = GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize;
+                if root == ORB_HWND.load(Ordering::Relaxed) {
+                    start.set(None);
+                    return;
+                }
+                forget_gesture();
+                start.set(Some(pt));
+            } else if start.take().is_some_and(|p| (pt.x - p.x).abs().max((pt.y - p.y).abs()) >= 8) {
+                RECENT_SELECTION.store(true, Ordering::Relaxed);
+                send(Key::Selected(foreground()));
+            }
+        });
+    }
+    if !SHAKE_ENABLED.load(Ordering::Relaxed) || ORB.load(Ordering::Relaxed) != 0 { return; }
+    SHAKE.with(|state| {
+        let mut state = state.borrow_mut();
+        let now = now_ms();
+        if buttons != 0 { state.reset(); return; }
+        if !state.ready(now) { return; }
+        if BUSY.load(Ordering::Relaxed) || CAPTURING.load(Ordering::Relaxed)
+            || !SHAKE_ENABLED.load(Ordering::Acquire)
+            || [1, 2, 4].iter().any(|&vk| GetAsyncKeyState(vk) < 0)
+        {
+            state.reset();
+            return;
+        }
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_err() { return; }
+        // 每轮手势固定一个比例，避免在高回报率鼠标的每个包里查显示器。
+        if state.sample(now, [point.x, point.y], || {
+            let mut x = 96;
+            let mut y = 96;
+            let _ = GetDpiForMonitor(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y);
+            x
+        }) {
+            send(Key::Shake);
+        }
+    });
+}
+
+unsafe fn handle_raw_input(lparam: LPARAM) {
+    // 键鼠包定长。直接写入对齐的结构体，避免高回报率鼠标每个包两次系统调用。
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let read = GetRawInputData(HRAWINPUT(lparam.0 as _), RID_INPUT,
+        Some((&mut raw as *mut RAWINPUT).cast()), &mut size, hdr_size);
+    if read == u32::MAX || read < hdr_size { return; }
+    if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        mouse_motion(raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32);
         return;
     }
-    let raw = &*(ptr as *const RAWINPUT);
     if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
     }
@@ -624,6 +703,10 @@ unsafe extern "system" fn msg_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             let _ = std::panic::catch_unwind(|| handle_wm_hotkey(wparam.0 as i32));
             LRESULT(0)
         }
+        WM_APP_MOUSE => {
+            sync_mouse(hwnd);
+            LRESULT(0)
+        }
         WM_APP_REBIND | WM_APP_CAPTURE_STATE => {
             sync_reg_hotkeys(hwnd);
             LRESULT(0)
@@ -680,6 +763,7 @@ pub fn start_hotkey(sink: impl Fn(Key) + Send + Sync + 'static) {
                     eprintln!("Raw Input 键盘监控注册失败：{e}");
                 }
                 sync_reg_hotkeys(h);
+                if SHAKE_ENABLED.load(Ordering::Acquire) || SELECTION_ENABLED.load(Ordering::Acquire) { sync_mouse(h); }
             }
 
             let hook = install_ll_hook();
@@ -759,6 +843,12 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     let paste = PASTE.load(Ordering::Relaxed);
 
     if !down {
+        if SELECTION_ENABLED.load(Ordering::Relaxed) && !BUSY.load(Ordering::Relaxed)
+            && ((vk == 0x41 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0)
+                || ((0x21..=0x28).contains(&vk) && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0)) {
+            RECENT_SELECTION.store(true, Ordering::Relaxed);
+            send(Key::Selected(foreground()));
+        }
         set_bit(&DOWN, vk, false);
         if TALK_ACTIVE.load(Ordering::Relaxed) && packed_contains(talk, vk) {
             TALK_ACTIVE.store(false, Ordering::Relaxed);
@@ -771,6 +861,9 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         return false;
     }
 
+    if !is_modifier(vk) && !packed_contains(talk, vk) && !BUSY.load(Ordering::Relaxed) {
+        forget_gesture();
+    }
     if bit(&DOWN, vk) {
         return bit(&SWALLOWED, vk);
     }
@@ -806,6 +899,10 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
         TALK_ACTIVE.store(true, Ordering::Relaxed);
         TALK_OTHER.store(false, Ordering::Relaxed);
+        if SHARED_TALK.load(Ordering::Relaxed) {
+            send(Key::TalkDown);
+            return false;
+        }
         return fire(Key::TalkDown, packed_has_alt(talk));
     }
     if packed_complete(paste, vk, &DOWN) {
@@ -849,6 +946,14 @@ pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// 只在本应用的浮层意外成为前台时归还焦点。绝不抢回用户主动切换的窗口。
+pub(crate) fn return_overlay_focus(target: isize) {
+    let overlay = ORB_HWND.load(Ordering::Acquire);
+    if overlay != 0 && target != 0 && target != overlay && foreground() == overlay {
+        unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(HWND(target as _)); }
+    }
+}
+
 /// 系统剪贴板变更序号（O(1) 无锁），用于判断粘贴后用户是否又复制了新内容。
 pub fn clipboard_seq() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
@@ -871,21 +976,30 @@ pub fn wait_modifiers_released() -> bool {
     true
 }
 
-pub fn send_paste() {
+pub fn send_paste() -> bool {
     unsafe {
         SendInput(
             &[key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)],
             std::mem::size_of::<INPUT>() as i32,
-        );
+        ) == 4
     }
 }
 
 // ------------------------------------------------------------------ 窗口和进程
 
 /// 胶囊窗口：不抢焦点、不进 Alt+Tab、始终置顶。
+// WebView 的子窗口也会把 WM_MOUSEACTIVATE 转给顶层。吃掉激活请求，保留鼠标事件。
+unsafe extern "system" fn capsule_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{MA_NOACTIVATE, WM_MOUSEACTIVATE};
+    if msg == WM_MOUSEACTIVATE { return LRESULT(MA_NOACTIVATE as isize); }
+    windows::Win32::UI::Shell::DefSubclassProc(h, msg, w, l)
+}
+
 pub fn make_capsule(hwnd: isize) {
+    ORB_HWND.store(hwnd, Ordering::Relaxed);
     unsafe {
         let h = HWND(hwnd as _);
+        let _ = windows::Win32::UI::Shell::SetWindowSubclass(h, Some(capsule_proc), 1, 0);
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         SetWindowLongPtrW(
             h,
@@ -895,15 +1009,54 @@ pub fn make_capsule(hwnd: isize) {
     }
 }
 
-/// 把胶囊放到目标窗口（或无焦点时鼠标）所在屏幕的底部居中，按该屏幕真实 DPI 计算物理尺寸，显示但不抢焦点。
-pub fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: f64, fallback_scale: f64) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Placement {
+    Bottom,
+    History,
+    Center,
+    Resize,
+    Stay,
+    NearOverlay,
+    Drag(f64, f64),
+}
+
+fn midpoint(low: i32, high: i32) -> i32 {
+    low + (high - low) / 2
+}
+
+fn axis_position(center: i32, size: i32, low: i32, high: i32) -> i32 {
+    (center - size / 2).clamp(low, (high - size).max(low))
+}
+
+// 250% 实图中 Typeless 录音条约 116×34 逻辑像素，中心距工作区底边约 25。
+// 为半条预留 60，再留 8 的间距和球半径 16。按工作区定位，不读取另一个应用的窗口。
+fn history_position(wa: windows::Win32::Foundation::RECT, w: i32, h: i32, scale: f64) -> (i32, i32) {
+    let x = midpoint(wa.left, wa.right) + (84. * scale).round() as i32;
+    let y = wa.bottom - (25. * scale).round() as i32;
+    (axis_position(x, w, wa.left, wa.right), axis_position(y, h, wa.top, wa.bottom))
+}
+
+pub(crate) fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: f64, fallback_scale: f64, place: Placement) {
+    if place == Placement::Stay { return; }
     unsafe {
         let h = HWND(hwnd as _);
-        let mon = if near != 0 {
+        let mut pt = POINT::default();
+        // 保留收起前的实际中心，靠屏幕边缘展开产生的钳位不累计到下一次收起。
+        thread_local! { static CENTER: std::cell::Cell<POINT> = const { std::cell::Cell::new(POINT { x: 0, y: 0 }) }; }
+        if place == Placement::Resize {
+            pt = CENTER.with(|p| p.get());
+        } else if place == Placement::NearOverlay {
+            let mut rect = Default::default();
+            if GetWindowRect(h, &mut rect).is_err() { return; }
+            pt.x = (rect.left + rect.right) / 2;
+            pt.y = (rect.top + rect.bottom) / 2;
+        } else if matches!(place, Placement::Drag(..)) {
+            // 鼠标松开后收到的延迟帧不能再把浮层带到新指针位置。
+            if GetAsyncKeyState(1) >= 0 || GetCursorPos(&mut pt).is_err() { return; }
+        }
+        let mon = if matches!(place, Placement::Bottom | Placement::History | Placement::Center) && near != 0 {
             MonitorFromWindow(HWND(near as _), MONITOR_DEFAULTTONEAREST)
         } else {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
             MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
         };
         let mut dpi_x = 0u32;
@@ -919,11 +1072,31 @@ pub fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: f64, fa
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let _ = GetMonitorInfoW(mon, &mut mi);
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() { return; }
         let wa = mi.rcWork;
-        let x = (wa.left + wa.right) / 2 - w / 2;
-        let margin = (2.0 * scale).round() as i32;
-        let y = wa.bottom - ht - margin;
+        // 首次呼出按前台窗口所在屏幕的屏幕矩形居中，只有用户拖动才读取鼠标。
+        if place == Placement::Center {
+            let r = mi.rcMonitor;
+            pt.x = midpoint(r.left, r.right);
+            pt.y = midpoint(r.top, r.bottom);
+        } else if let Placement::Drag(dx, dy) = place {
+            pt.x -= (dx * scale).round() as i32;
+            pt.y -= (dy * scale).round() as i32;
+        }
+        let (x, y) = if place == Placement::History {
+            history_position(wa, w, ht, scale)
+        } else if place == Placement::Bottom {
+            (midpoint(wa.left, wa.right) - w / 2, wa.bottom - ht - (2.0 * scale).round() as i32)
+        } else {
+            (axis_position(pt.x, w, wa.left, wa.right), axis_position(pt.y, ht, wa.top, wa.bottom))
+        };
+        if place != Placement::Resize {
+            CENTER.with(|p| p.set(POINT { x: x + w / 2, y: y + ht / 2 }));
+        }
+        if matches!(place, Placement::Drag(..) | Placement::Resize) {
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), x, y, w, ht, SWP_NOACTIVATE);
+            return;
+        }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
         let want = ex | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) as isize;
         if ex != want {
@@ -1010,14 +1183,155 @@ impl Uia {
     pub fn new() -> Option<Self> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .ok()
-                .map(Uia)
+            let uia = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)).ok()?;
+            if let Ok(options) = uia.cast::<IUIAutomation2>() {
+                let _ = options.SetConnectionTimeout(300);
+                let _ = options.SetTransactionTimeout(350);
+            }
+            Some(Uia(uia))
         }
     }
 
     pub fn focused(&self) -> Option<IUIAutomationElement> {
         unsafe { self.0.GetFocusedElement().ok() }
+    }
+
+    /// 同一个快照规则用于提示、启动、提交。网页根 Document 不能证明用户在编辑。
+    pub(crate) fn selection(&self, window: isize) -> Result<Option<Selection>, &'static str> {
+        if window == 0 { return Ok(None); }
+        if foreground() != window { return Err("焦点已变化"); }
+        let Some(focused) = self.focused() else { return Ok(None) };
+        let Some(field) = field_id(&focused) else { return Ok(None) };
+        unsafe {
+            let kind = focused.CurrentControlType().unwrap_or_default();
+            let edit = kind == UIA_EditControlTypeId;
+            let document = kind == UIA_DocumentControlTypeId;
+            if (!edit && !document) || !focused.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+                || !focused.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) { return Ok(None); }
+            let web = class_name(window).starts_with("Chrome_WidgetWin") ||
+                focused.CurrentFrameworkId().is_ok_and(|id| id.to_string().eq_ignore_ascii_case("chrome"));
+            if document && web { return Ok(None); }
+            let value_writable = focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok().map(|v| v.CurrentIsReadOnly().is_ok_and(|b| !b.as_bool()));
+            if value_writable == Some(false) { return Ok(None); }
+            let mut element = focused.clone();
+            let walker = self.0.RawViewWalker().ok();
+            let start = Instant::now();
+            for depth in 0..=8 {
+                if foreground() != window { return Err("焦点已变化"); }
+                if depth != 0 {
+                    if !edit || start.elapsed() >= Duration::from_millis(160) { break; }
+                    let Some(parent) = walker.as_ref().and_then(|w| w.GetParentElement(&element).ok()) else { break };
+                    element = parent;
+                    let kind = element.CurrentControlType().unwrap_or_default();
+                    if kind == UIA_WindowControlTypeId { break; }
+                    if kind != UIA_DocumentControlTypeId && kind != UIA_EditControlTypeId { continue; }
+                }
+                let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else { continue };
+                let Ok(ranges) = pattern.GetSelection() else { continue };
+                match ranges.Length().unwrap_or(0) {
+                    0 => continue,
+                    1 => (),
+                    _ => return Err("请只选中一段文字"),
+                }
+                let Ok(range) = ranges.GetElement(0) else { continue };
+                // Chromium 有时只在上级文档提供选区，必须证明两端均在焦点输入框内。
+                if depth != 0 {
+                    let Ok(bounds) = pattern.RangeFromChild(&focused) else { continue };
+                    let (a, b) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+                    if !range.CompareEndpoints(a, &bounds, a).is_ok_and(|x| x >= 0)
+                        || !range.CompareEndpoints(b, &bounds, b).is_ok_and(|x| x <= 0) { continue; }
+                }
+                let range_writable = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()
+                    .and_then(|v| bool::try_from(&v).ok()).map(|ro| !ro);
+                if !can_rewrite(edit, document && !web, value_writable, range_writable) { continue; }
+                let Ok(value) = range.GetText(4097) else { continue };
+                if value.len() > 4096 { return Err("选区过长，请分段改写"); }
+                let text = value.to_string();
+                if text.trim().is_empty() { continue; }
+                if foreground() != window || self.field_id().as_ref() != Some(&field) { return Err("焦点已变化"); }
+                return Ok(Some(Selection { window, field, range, text }));
+            }
+            Ok(None)
+        }
+    }
+
+    /// 只从按键时的窗口向下走。编辑器只取可见范围，不读 Value 和整个 DocumentRange。
+    pub(crate) fn visible_text(&self, window: isize, deadline: Instant) -> Option<String> {
+        if window == 0 || foreground() != window
+            || matches!(class_name(window).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        { return None; }
+        unsafe {
+            let focused = self.focused()?;
+            if focused.CurrentIsPassword().ok()?.as_bool() { return None; }
+            let root = self.0.ElementFromHandle(HWND(window as _)).ok()?;
+            if root.CurrentIsOffscreen().ok()?.as_bool() || root.CurrentIsPassword().ok()?.as_bool() {
+                return None;
+            }
+            let bounds = root.CurrentBoundingRectangle().ok()?;
+            let mut text: String = root.CurrentName().ok()?.to_string().chars().take(200).collect();
+            // 先看光标所在编辑器及最近的文档。大型 Electron 窗口遍历到时限时保留已取得的可见内容。
+            if let Ok(walker) = self.0.RawViewWalker() {
+                let mut el = focused;
+                for _ in 0..9 {
+                    if Instant::now() >= deadline || text.len() >= 12000 { break; }
+                    if foreground() != window { return None; }
+                    let kind = el.CurrentControlType().unwrap_or_default();
+                    if kind == UIA_WindowControlTypeId { break; }
+                    if (kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId)
+                        && el.CurrentIsPassword().is_ok_and(|b| !b.as_bool())
+                        && el.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool()) {
+                        append_visible_ranges(&el, &mut text, deadline);
+                    }
+                    let Ok(parent) = walker.GetParentElement(&el) else { break };
+                    el = parent;
+                }
+            }
+            if foreground() != window { return None; }
+            if text.len() >= 12000 || Instant::now() >= deadline { return Some(text); }
+            let walker = self.0.ControlViewWalker().ok()?;
+            let cache = self.0.CreateCacheRequest().ok()?;
+            for id in [UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ControlTypePropertyId,
+                       UIA_BoundingRectanglePropertyId] {
+                cache.AddProperty(id).ok()?;
+            }
+            let mut stack = vec![root];
+            let mut remaining = 180;
+            while let Some(parent) = stack.pop() {
+                if remaining == 0 || Instant::now() >= deadline || text.len() >= 12000 { break; }
+                let mut child = walker.GetFirstChildElementBuildCache(&parent, &cache);
+                while let Ok(el) = child {
+                    if remaining == 0 || Instant::now() >= deadline || text.len() >= 12000 { break; }
+                    if foreground() != window { return None; }
+                    remaining -= 1;
+                    child = walker.GetNextSiblingElementBuildCache(&el, &cache);
+                    if !el.CachedIsPassword().is_ok_and(|b| !b.as_bool())
+                        || !el.CachedIsOffscreen().is_ok_and(|b| !b.as_bool()) { continue; }
+                    let Ok(kind) = el.CachedControlType() else { continue };
+                    let visible = el.CachedBoundingRectangle().is_ok_and(|r| {
+                        r.left.max(bounds.left) < r.right.min(bounds.right)
+                            && r.top.max(bounds.top) < r.bottom.min(bounds.bottom)
+                    });
+                    if kind == UIA_TextControlTypeId {
+                        if visible {
+                            if let Ok(name) = el.CurrentName() {
+                                text.push('\n');
+                                text.extend(name.to_string().chars().take(512));
+                            }
+                        }
+                        continue;
+                    }
+                    if visible && (kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId) {
+                        let before = text.len();
+                        append_visible_ranges(&el, &mut text, deadline);
+                        if text.len() > before || kind == UIA_EditControlTypeId { continue; }
+                    }
+                    stack.push(el);
+                }
+            }
+            (foreground() == window && !self.focused()?.CurrentIsPassword().ok()?.as_bool()).then_some(text)
+        }
     }
 
     /// 判断前台窗口里有焦点的控件能不能打字。第二个返回值写进日志，方便以后按应用调规则。
@@ -1032,7 +1346,49 @@ impl Uia {
         let Some(el) = self.focused() else {
             return (Focus::Unknown, "no-focus".into());
         };
+        // Chrome 的整页 Document 可能暴露 TextPattern，不能据此把网页当输入框。
+        if cls.starts_with("Chrome_WidgetWin")
+            && unsafe { el.CurrentControlType().ok() } == Some(UIA_DocumentControlTypeId) {
+            return (Focus::NotEditable, "web-document".into());
+        }
         classify(&el)
+    }
+}
+
+unsafe fn append_visible_ranges(el: &IUIAutomationElement, text: &mut String, deadline: Instant) {
+    let Ok(ranges) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+        .and_then(|p| p.GetVisibleRanges()) else { return };
+    for i in 0..ranges.Length().unwrap_or(0).min(8) {
+        if Instant::now() >= deadline || text.len() >= 12000 { break; }
+        if let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(2048)) {
+            let part = part.to_string();
+            if !part.trim().is_empty() && !text.contains(&part) {
+                text.push('\n');
+                text.push_str(&part);
+            }
+        }
+    }
+}
+
+fn can_rewrite(edit: bool, native_document: bool, value: Option<bool>, range: Option<bool>) -> bool {
+    (edit || native_document) && value != Some(false) && range != Some(false)
+        && (range == Some(true) || (edit && value == Some(true)))
+}
+
+pub(crate) struct Selection {
+    pub text: String,
+    window: isize,
+    field: Vec<i32>,
+    range: IUIAutomationTextRange,
+}
+
+impl Selection {
+    pub fn valid_target(&self, uia: &Uia) -> bool {
+        if foreground() != self.window { return false; }
+        let Ok(Some(now)) = uia.selection(self.window) else { return false };
+        now.field == self.field && now.text == self.text
+            && unsafe { self.range.Compare(&now.range).is_ok_and(|b| b.as_bool()) }
+            && foreground() == self.window
     }
 }
 
@@ -1158,15 +1514,20 @@ pub fn field_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
     }
 }
 
+/// 输入法正在组字。Chromium / Electron 的输入框（Claude、ChatGPT）没在组字时也返回一个空范围，
+/// 只认「组字范围里真有字」，否则会把整段观察都当成组字中而一次改动也看不到（2026-12-15 实机：177 次全被跳过）。
 pub fn composing(el: &IUIAutomationElement) -> bool {
     unsafe {
         el.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
-            .and_then(|pattern| pattern.GetActiveComposition()).is_ok()
+            .and_then(|pattern| pattern.GetActiveComposition())
+            .and_then(|range| range.GetText(8))
+            .is_ok_and(|text| !text.is_empty())
     }
 }
 
 pub enum EditWindow {
     Local(IUIAutomationTextRange),
+    Editor,
     Value,
 }
 
@@ -1192,12 +1553,30 @@ impl EditWindow {
         unsafe {
             if el.CurrentIsPassword().ok()?.as_bool() { return None; }
             let value = match self {
-                Self::Local(range) => range.GetText(limit as i32).ok()?,
+                Self::Local(range) => range.GetText(limit as i32 + 1).ok()?,
+                Self::Editor => {
+                    if el.CurrentControlType().ok()? != UIA_EditControlTypeId { return None; }
+                    el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        .ok()?.DocumentRange().ok()?.GetText(limit as i32 + 1).ok()?
+                }
                 Self::Value => el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .ok()?.CurrentValue().ok()?,
             };
             (value.len() <= limit).then(|| value.to_string())
         }
+    }
+}
+
+/// 整个输入框的文字（值模式优先，其次整篇文本），超过 limit 个 UTF-16 单元就不读。影子双录比对粘贴前后用。
+pub fn field_text(el: &IUIAutomationElement, limit: usize) -> Option<String> {
+    unsafe {
+        if el.CurrentIsPassword().ok()?.as_bool() { return None; }
+        let value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok().and_then(|p| p.CurrentValue().ok())
+            .filter(|v| !v.is_empty())
+            .or_else(|| el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()?.DocumentRange().ok()?.GetText(limit as i32 + 1).ok())?;
+        (value.len() <= limit).then(|| value.to_string())
     }
 }
 
@@ -1234,6 +1613,42 @@ fn runtime_id(sa: *mut windows::Win32::System::Com::SAFEARRAY) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_ball_keeps_clear_of_the_center_strip_at_multiple_dpi() {
+        use windows::Win32::Foundation::RECT;
+        for scale in [1.0_f64, 1.25, 1.5, 2., 2.5, 3.] {
+            for left in [-3840, 0] {
+                let wa = RECT { left, right: left + 3840, top: -240, bottom: 1740 };
+                let size = (40. * scale).round() as i32;
+                let (x,y) = history_position(wa,size,size,scale);
+                assert!(x >= left + 1920 + (60. * scale).ceil() as i32);
+                assert!(x + size <= wa.right && y >= wa.top && y + size <= wa.bottom);
+            }
+        }
+    }
+
+    #[test]
+    fn ball_center_is_stable_and_clamped_on_negative_monitors() {
+        assert_eq!(midpoint(0, 3840), 1920);
+        assert_eq!(midpoint(-3840, 0), -1920);
+        assert_eq!(axis_position(midpoint(-3840, 0), 120, -3840, 0), -1980);
+        assert_eq!(axis_position(600, 80, 0, 1920), 560);
+        assert_eq!(axis_position(-600, 120, -1920, 0), -660);
+        assert_eq!(axis_position(-2, 120, -1920, 0), -120);
+        assert_eq!(axis_position(1, 80, 0, 1920), 0);
+    }
+
+    #[test]
+    fn rewrite_requires_positive_editability_and_no_readonly_evidence() {
+        assert!(can_rewrite(true, false, Some(true), None));
+        assert!(can_rewrite(false, true, None, Some(true)));
+        assert!(!can_rewrite(false, false, Some(true), Some(true)));
+        assert!(!can_rewrite(false, true, Some(true), None));
+        assert!(!can_rewrite(true, false, Some(true), Some(false)));
+        assert!(!can_rewrite(true, false, Some(false), Some(true)));
+        assert!(!can_rewrite(true, false, None, None));
+    }
 
     #[test]
     fn packed_hotkey_helpers() {

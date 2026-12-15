@@ -1,20 +1,69 @@
 {
-  "_说明": "常被识别写歪的写法，和 Typeless 迁出的词典合在一起生效。来源：2026-12-10 与 2026-12-11 真实口述与日志中反复出现的写歪写法。新加的写歪写法放这里，不要改 typeless-dictionary.json。",
+  "_说明": "常被识别写歪的写法与个人高频专名，和 Typeless 迁出的词典合在一起生效。新加词放这里，不要改 typeless-dictionary.json。",
   "entries": [
     {
       "canonical": "Typeless",
       "aliases": [
         "Tabless",
+        "Tablas",
+        "Tablets",
+        "TabSquare",
         "Typless",
         "Typress",
         "Typpress",
-        "Type less"
+        "Type less",
+        "Type List",
+        "type lens",
+        "tablist",
+        "TypeS"
+      ]
+    },
+    {
+      "canonical": "山谷Valley",
+      "aliases": [
+        "山谷文类",
+        "山格文类",
+        "三口文类",
+        "闪过文类",
+        "山谷文五",
+        "三个文类",
+        "山谷歌类",
+        "上过文类",
+        "删款文类",
+        "闪谷",
+        "HashiCorp overlay"
+      ]
+    },
+    {
+      "canonical": "Cohere Transcribe",
+      "aliases": [
+        "Cookie Transcribe"
+      ]
+    },
+    {
+      "canonical": "深度润色",
+      "aliases": [
+        "深度认色",
+        "深度认测",
+        "深度认证",
+        "深度认识"
+      ]
+    },
+    {
+      "canonical": "润色模式",
+      "aliases": [
+        "认测模式",
+        "润测模式"
       ]
     },
     {
       "canonical": "ZeppBridge",
       "aliases": [
         "Zap Bridge",
+        "ZapBridge",
+        "在Bridge",
+        "在bridge",
+        "Zap Zap Bridge",
         "Zebra Bridge",
         "Zep Bridge",
         "Zapp Bridge",
@@ -29,14 +78,32 @@
         "VioRealy",
         "Viorely",
         "Vio Relay",
-        "BioRelay"
+        "BioRelay",
+        "File Relay",
+        "Fire Relay"
+      ]
+    },
+    {
+      "canonical": "OurRoots",
+      "aliases": [
+        "R One Roots",
+        "Hour Roots"
+      ]
+    },
+    {
+      "canonical": "华米",
+      "aliases": [
+        "华码",
+        "华民"
       ]
     },
     {
       "canonical": "Liquid Glass",
       "aliases": [
         "Liquid Class",
-        "Liquid Grass"
+        "Liquid Grass",
+        "利盖glass",
+        "利盖 glass"
       ]
     },
     {
@@ -54,6 +121,319 @@
     {
       "canonical": "Open Design",
       "aliases": []
+    },
+    {
+      "canonical": "GitHub",
+      "aliases": []
+    },
+    {
+      "canonical": "ChatGPT",
+      "aliases": []
+    },
+    {
+      "canonical": "OpenAI",
+      "aliases": []
+    },
+    {
+      "canonical": "Kimi",
+      "aliases": []
+    },
+    {
+      "canonical": "Kimi K3",
+      "aliases": []
+    },
+    {
+      "canonical": "Cloudflare",
+      "aliases": []
+    },
+    {
+      "canonical": "MCP",
+      "aliases": []
+    },
+    {
+      "canonical": "macOS",
+      "aliases": []
+    },
+    {
+      "canonical": "iOS",
+      "aliases": []
+    },
+    {
+      "canonical": "OPPO",
+      "aliases": []
+    },
+    {
+      "canonical": "OPPO Find",
+      "aliases": []
+    },
+    {
+      "canonical": "CC Switch",
+      "aliases": []
+    },
+    {
+      "canonical": "Zepp App",
+      "aliases": []
+    },
+    {
+      "canonical": "Luna Max",
+      "aliases": []
+    },
+    {
+      "canonical": "Claude Opus",
+      "aliases": []
+    },
+    {
+      "canonical": "Apple Health",
+      "aliases": []
+    },
+    {
+      "canonical": "AntiGravity CLI",
+      "aliases": []
+    },
+    {
+      "canonical": "Gemini CLI",
+      "aliases": []
+    },
+    {
+      "canonical": "SparkyFitness",
+      "aliases": [
+        "Sparky Fitness"
+      ]
+    },
+    {
+      "canonical": "DeepSeek V4",
+      "aliases": []
+    },
+    {
+      "canonical": "Amazfit",
+      "aliases": []
+    },
+    {
+      "canonical": "Subagent",
+      "aliases": [
+        "Sub Agent",
+        "Sub Agents",
+        "subagents",
+        "sub-agent"
+      ]
+    },
+    {
+      "canonical": "OpenCode",
+      "aliases": [
+        "Open Code"
+      ]
+    },
+    {
+      "canonical": "Codex CLI",
+      "aliases": [
+        "Codec CLI"
+      ]
+    },
+    {
+      "canonical": "Shizuku",
+      "aliases": []
+    },
+    {
+      "canonical": "TokScale",
+      "aliases": [
+        "TokeScale",
+        "ToScale",
+        "TalkScale"
+      ]
+    },
+    {
+      "canonical": "AltStore",
+      "aliases": []
+    },
+    {
+      "canonical": "REMUX",
+      "aliases": []
+    },
+    {
+      "canonical": "7-Zip",
+      "aliases": []
+    },
+    {
+      "canonical": "README",
+      "aliases": []
+    },
+    {
+      "canonical": "Qwen3.5-4B",
+      "aliases": [
+        "千万三点五杠四B",
+        "千问三点五杠四B"
+      ]
+    },
+    {
+      "canonical": "ReadMaster",
+      "aliases": []
+    },
+    {
+      "canonical": "慢读",
+      "aliases": [
+        "曼读"
+      ]
+    },
+    {
+      "canonical": "Zepp Health",
+      "aliases": [
+        "ZapHealth"
+      ]
+    },
+    {
+      "canonical": "ZeppDock",
+      "aliases": [
+        "Zapdoc"
+      ]
+    },
+    {
+      "canonical": "WorkoutSync",
+      "aliases": [
+        "WorkoutThink"
+      ]
+    },
+    {
+      "canonical": "Vercel",
+      "aliases": [
+        "Versal"
+      ]
+    },
+    {
+      "canonical": "Opus",
+      "aliases": [
+        "Oppus"
+      ]
+    },
+    {
+      "canonical": "Haiku",
+      "aliases": [
+        "Hi库"
+      ]
+    },
+    {
+      "canonical": "ByteCat",
+      "aliases": [
+        "BytesCat"
+      ]
+    },
+    {
+      "canonical": "qBittorrent",
+      "aliases": [
+        "QBTorrent",
+        "QB Torrent"
+      ]
+    },
+    {
+      "canonical": "valley.exe",
+      "aliases": [
+        "vlay.exe"
+      ]
+    },
+    {
+      "canonical": "余额",
+      "aliases": [
+        "银额"
+      ]
+    },
+    {
+      "canonical": "只读",
+      "aliases": [
+        "止读"
+      ]
+    },
+    {
+      "canonical": "浮层",
+      "aliases": [
+        "浮存"
+      ]
+    },
+    {
+      "canonical": "抽检",
+      "aliases": [
+        "抽减"
+      ]
+    },
+    {
+      "canonical": "魔改",
+      "aliases": [
+        "抹改"
+      ]
+    },
+    {
+      "canonical": "benchmark",
+      "aliases": [
+        "编织码"
+      ]
+    },
+    {
+      "canonical": "水波纹",
+      "aliases": [
+        "水波文"
+      ]
+    },
+    {
+      "canonical": "温度墙",
+      "aliases": [
+        "温度强"
+      ]
+    },
+    {
+      "canonical": "缩略图",
+      "aliases": [
+        "缩影图"
+      ]
+    },
+    {
+      "canonical": "人机交互",
+      "aliases": [
+        "人际交互"
+      ]
+    },
+    {
+      "canonical": "反编译",
+      "aliases": [
+        "反偏移"
+      ]
+    },
+    {
+      "canonical": "DeepSeek",
+      "aliases": []
+    },
+    {
+      "canonical": "LoRA",
+      "aliases": []
+    },
+    {
+      "canonical": "llama-server",
+      "aliases": [
+        "Lama Server",
+        "Llama Server",
+        "llama.server"
+      ]
+    },
+    {
+      "canonical": "tidy-rag",
+      "aliases": [
+        "Tidy Rack",
+        "TinyRAG"
+      ]
+    },
+    {
+      "canonical": "自然整理",
+      "aliases": [
+        "自然界定",
+        "自然这里"
+      ]
+    },
+    {
+      "canonical": "Clash Verge",
+      "aliases": []
+    },
+    {
+      "canonical": "护栏退回",
+      "aliases": [
+        "忽然退回"
+      ]
     }
   ]
 }

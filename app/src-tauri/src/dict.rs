@@ -214,7 +214,7 @@ pub fn phonetic_skeleton(s: &str) -> String {
     out
 }
 
-fn levenshtein_ascii(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein_ascii(a: &str, b: &str) -> usize {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let n = ab.len();
@@ -412,6 +412,7 @@ impl Matcher {
         let mut scores = vec![0.0f32; self.phonetic_terms.len()];
         for probe in &probes {
             let psk = phonetic_skeleton(probe);
+            let probe_has_digit = probe.bytes().any(|b| b.is_ascii_digit());
             let spelling = AsciiProbe::new(probe);
             let sound = AsciiProbe::new(&psk);
             for (term, best) in self.phonetic_terms.iter().zip(&mut scores) {
@@ -420,16 +421,25 @@ impl Matcher {
                 if *best >= 1.0 || (len_diff > 4 && len_diff as f32 / len_max > 0.45) {
                     continue;
                 }
-                let sim = 1.0 - spelling.distance(&term.compact) as f32 / len_max;
-                // 字面相似度不足时，只有长度至少 3 且相差至多 1 的发音骨架可能入选。
-                if sim < 0.45 || (sim < 0.62 && (term.skeleton.len() < 3 || psk.len() < 3
-                    || psk.len().abs_diff(term.skeleton.len()) > 1)) {
+                // 纯英文探针（如 tablet）不召回带数字版本号的型号词（如 Fable 5 / DeepSeek V4）。
+                let term_has_digit = term.compact.bytes().any(|b| b.is_ascii_digit());
+                if term_has_digit && !probe_has_digit {
                     continue;
                 }
+                let sim = 1.0 - spelling.distance(&term.compact) as f32 / len_max;
                 let sk_edit = sound.distance(&term.skeleton);
-                if sim >= 0.62 || sk_edit <= 1 {
-                    let sk_max = psk.len().max(term.skeleton.len()).max(1) as f32;
-                    let sk_sim = 1.0 - sk_edit as f32 / sk_max;
+                let sk_max = psk.len().max(term.skeleton.len()).max(1) as f32;
+                let sk_sim = 1.0 - sk_edit as f32 / sk_max;
+                let same_head = probe.as_bytes().first() == term.compact.as_bytes().first();
+                let same_sk_head = psk.as_bytes().first() == term.skeleton.as_bytes().first();
+                let strong_spelling = sim >= 0.62 && (sk_edit <= 1 || (sk_sim >= 0.50 && same_sk_head));
+                let strong_sound = term.skeleton.len() >= 3
+                    && psk.len() >= 3
+                    && psk.len().abs_diff(term.skeleton.len()) <= 1
+                    && sk_edit <= 1
+                    && (sim >= 0.45
+                        || (term.skeleton.len() >= 4 && psk.len() >= 4 && same_head && sim >= 0.25));
+                if strong_spelling || strong_sound {
                     *best = best.max(sim * 0.55 + sk_sim * 0.45);
                 }
             }
@@ -531,12 +541,27 @@ pub fn preview(text: &str) -> Vec<PreviewPart> {
     parts
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConfusionPair {
+    pub wrong: String,
+    pub right: String,
+    #[serde(default)]
+    pub count: u32,
+}
+
+#[derive(Default, Deserialize)]
+struct MistakeMemoryFile {
+    #[serde(default)]
+    confusions: Vec<ConfusionPair>,
+}
+
 #[derive(Default)]
 struct State {
     decisions: Option<Decisions>,
     load_error: Option<String>,
     base: Vec<AliasEntry>,
     learned: LearnedStore,
+    mistake_memory: Vec<ConfusionPair>,
     matcher: Matcher,
 }
 
@@ -546,6 +571,18 @@ impl State {
             canonical: l.canonical.clone(), aliases: l.aliases.clone(),
         }).collect::<Vec<_>>();
         all.extend(self.base.iter().cloned());
+        // 已保存的词典是旧版快照，启动时不会重新分拣。只在内存中补齐新版别名，
+        // 保留学词和用户指定写法的优先级，不重写分拣记录。
+        #[derive(Deserialize)]
+        struct Seed { entries: Vec<AliasEntry> }
+        let seed: Seed = serde_json::from_str(include_str!("../../src/data/seed-aliases.json"))
+            .expect("内置别名格式错误");
+        for mut entry in seed.entries {
+            entry.aliases.retain(|alias| !all.iter().any(|e| e.aliases.contains(alias)));
+            if !entry.aliases.is_empty() || !all.iter().any(|e| e.canonical == entry.canonical) {
+                all.push(entry);
+            }
+        }
         self.matcher = Matcher::build(&all);
     }
 }
@@ -574,6 +611,12 @@ pub fn init() {
             st.base = read_json("dict.json")?.unwrap_or_default();
         }
         st.learned = read_json("learned.json")?.unwrap_or_default();
+        // 本地动态错音记忆库（可选文件，缺省为空，不阻塞词典加载）
+        st.mistake_memory = read_json::<MistakeMemoryFile>("mistake-memory.json")
+            .ok()
+            .flatten()
+            .map(|f| f.confusions)
+            .unwrap_or_default();
         Ok(())
     })();
     st.load_error = loaded.err();
@@ -639,8 +682,153 @@ pub fn apply(text: &str) -> (String, Vec<String>) {
     cell().read().unwrap().matcher.apply(text)
 }
 
+/// 中文语境高频易错词候选召回（零显存外挂）：补齐拉丁音近召回对中文同音误听（认测/转落/夜角/聚中/像素度/互联回退）的盲区。
+const CONTEXT_GROUPS: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "录音", "听写", "转写", "转录", "转落", "专入", "转入", "双录", "认测", "润色",
+            "山谷", "山格", "闪谷", "三口", "typescript", "tablet", "tabular", "tablist",
+            "type list", "typelist", "template",
+        ],
+        &["Typeless", "山谷Valley", "深度润色", "自然整理", "转录"],
+    ),
+    (&["回退", "退回", "护栏", "互联回退", "相似", "像素度", "覆盖", "延迟", "分段"], &["护栏", "相似度", "覆盖率"]),
+    (&["千万三点五", "千问", "qwen"], &["Qwen3.5-4B"]),
+    (&["慢读", "曼读", "readmaster"], &["慢读", "ReadMaster"]),
+    (&["页脚", "夜角", "页眉", "居中", "聚中", "字号", "排版", "标题", "表格"], &["页脚", "居中", "排版"]),
+    (&["轻声", "精神", "增益", "正义", "底噪", "缔造", "分贝", "db", "麦克风"], &["轻声", "增益", "底噪"]),
+];
+
+fn context_terms_for(text: &str) -> Vec<String> {
+    let low = text.to_lowercase();
+    let mut out = Vec::new();
+    for (triggers, terms) in CONTEXT_GROUPS {
+        if triggers.iter().any(|t| low.contains(t)) {
+            for &term in *terms {
+                if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(term)) {
+                    out.push(term.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 检查文本是否命中错词（纯 ASCII 词要求词边界，避免 zap 误中 pizza；中文/混合词直接子串匹配）。
+fn contains_trigger(text_low: &str, needle_low: &str) -> bool {
+    if needle_low.is_empty() {
+        return false;
+    }
+    let ascii_word = needle_low.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-');
+    if !ascii_word {
+        return text_low.contains(needle_low);
+    }
+    let bytes = text_low.as_bytes();
+    let nb = needle_low.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = text_low[start..].find(needle_low) {
+        let abs = start + pos;
+        let end = abs + nb.len();
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// 本地动态错音记忆检索（零显存 RAG）：
+/// 1. 最高优先级：实时学词队列 `learned.suggestions`（昨天在输入框手动改过一次，今天立刻动态提醒模型）
+/// 2. 次优先级：离线从本人历史录音挖掘的 `mistake-memory.json`（语境敏感同音混淆对）
+fn mistake_hints_for(
+    text: &str,
+    suggestions: &[Suggestion],
+    memory: &[ConfusionPair],
+    max_hints: usize,
+) -> Vec<String> {
+    if text.is_empty() || max_hints == 0 {
+        return Vec::new();
+    }
+    let low = text.to_lowercase();
+    let mut out = Vec::with_capacity(max_hints);
+    let mut seen_wrong: HashSet<String> = HashSet::new();
+    let mut push_pair = |wrong: &str, right: &str| {
+        if out.len() >= max_hints {
+            return;
+        }
+        let w = wrong.trim();
+        let r = right.trim();
+        if w.chars().count() < 2 || r.is_empty() || w.eq_ignore_ascii_case(r) {
+            return;
+        }
+        let wl = w.to_lowercase();
+        let rl = r.to_lowercase();
+        if seen_wrong.contains(&wl) {
+            return;
+        }
+        if contains_trigger(&low, &wl) && !contains_trigger(&low, &rl) {
+            seen_wrong.insert(wl);
+            out.push(format!("{w}→{r}"));
+        }
+    };
+    for s in suggestions {
+        push_pair(&s.wrong, &s.right);
+    }
+    for m in memory {
+        push_pair(&m.wrong, &m.right);
+    }
+    out
+}
+
 pub fn candidates_for(text: &str, max_terms: usize) -> Vec<String> {
-    cell().read().unwrap().matcher.candidates_for(text, max_terms)
+    if text.is_empty() || max_terms == 0 {
+        return Vec::new();
+    }
+    let st = cell().read().unwrap();
+    let rag = mistake_hints_for(text, &st.learned.suggestions, &st.mistake_memory, 4);
+    let ctx = context_terms_for(text);
+    // 为命中的动态错音 RAG 提示和中文语境高频词预留名额，避免被低分拉丁近音候选挤出截断线。
+    let reserved = (rag.len() + ctx.len()).min(max_terms.min(8));
+    let latin_budget = max_terms.saturating_sub(reserved);
+    let mut out: Vec<String> = Vec::with_capacity(max_terms);
+    for hint in rag {
+        if out.len() >= max_terms {
+            break;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&hint)) {
+            out.push(hint);
+        }
+    }
+    let latin_all = st.matcher.candidates_for(text, max_terms);
+    for term in latin_all.iter().take(latin_budget) {
+        if out.len() >= max_terms {
+            break;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(term)) {
+            out.push(term.clone());
+        }
+    }
+    for term in ctx {
+        if out.len() >= max_terms {
+            break;
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&term)) {
+            out.push(term);
+        }
+    }
+    if out.len() < max_terms {
+        for term in latin_all {
+            if out.len() >= max_terms {
+                break;
+            }
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(&term)) {
+                out.push(term);
+            }
+        }
+    }
+    out
 }
 
 pub fn is_canonical(word: &str) -> bool {
@@ -677,7 +865,8 @@ fn note_correction(next: &mut LearnedStore, wrong: &str, right: &str, app: &str,
     let ts = now_iso();
     let pos = next.suggestions.iter().position(|s| norm_key(&s.wrong) == wk && norm_key(&s.right) == rk);
     let count = pos.map(|i| next.suggestions.remove(i).count.saturating_add(1)).unwrap_or(1);
-    if auto && count >= 2 {
+    // 用户 2026-12-15 定：多字词第一次改就生效（带撤销提示）。单字、虚词等 learn.rs 判为不自动的，仍只进建议。
+    if auto {
         promote_into_learned(&mut next.learned, right, wrong, &ts);
         return (true, Some(right.to_owned()));
     }
@@ -739,6 +928,19 @@ pub fn dismiss_suggestion(wrong: &str, right: &str) -> Result<LearnedStore, Stri
     Ok(st.learned.clone())
 }
 
+/// 撤销刚学会的一条：从「正词」的别名里去掉「错词」，正词没有别名了就整条删掉。
+pub fn undo_correction(wrong: &str, right: &str) -> Result<LearnedStore, String> {
+    let mut st = cell().write().unwrap();
+    let mut next = st.learned.clone();
+    let (wk, rk) = (norm_key(wrong), norm_key(right));
+    for entry in next.learned.iter_mut().filter(|l| norm_key(&l.canonical) == rk) {
+        entry.aliases.retain(|a| norm_key(a) != wk);
+    }
+    next.learned.retain(|l| norm_key(&l.canonical) != rk || !l.aliases.is_empty());
+    st.commit_learned(next)?;
+    Ok(st.learned.clone())
+}
+
 pub fn remove_learned(canonical: &str) -> Result<LearnedStore, String> {
     let mut st = cell().write().unwrap();
     let mut next = st.learned.clone();
@@ -751,6 +953,27 @@ pub fn remove_learned(canonical: &str) -> Result<LearnedStore, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_updates_reach_existing_dictionaries() {
+        let mut state = State::default();
+        state.base.push(AliasEntry { canonical: "VioRelay".into(), aliases: vec!["BioRelay".into()] });
+        state.rebuild();
+        assert_eq!(state.matcher.apply("那个file relay的听写模式").0, "那个VioRelay的听写模式");
+        assert_eq!(state.matcher.apply("Fire Relay 听写").0, "VioRelay 听写");
+        assert_eq!(state.base[0].aliases, ["BioRelay"]);
+        assert_eq!(state.matcher.apply("type this, Tablet, 精神和正义").0, "type this, Tablet, 精神和正义");
+        assert!(state.matcher.candidates_for("我用 type this", 12).contains(&"Typeless".to_owned()));
+        // 真实翻车回归：tablet 必须召回 Typeless，绝不能误召回 Fable 5 或 Fable
+        state.base.push(AliasEntry { canonical: "Fable 5".into(), aliases: vec![] });
+        state.base.push(AliasEntry { canonical: "Fable".into(), aliases: vec![] });
+        state.rebuild();
+        let cand = state.matcher.candidates_for("它转录的真的是跟tablet差不多了吗", 12);
+        assert!(cand.contains(&"Typeless".to_owned()), "cand={cand:?}");
+        assert!(!cand.contains(&"Fable 5".to_owned()), "cand={cand:?}");
+        assert!(!cand.contains(&"Fable".to_owned()), "cand={cand:?}");
+        assert_eq!(state.matcher.apply("type list 和 tablist 都改对").0, "Typeless 和 Typeless 都改对");
+    }
 
     #[test]
     fn alias_matches_selfcheck_cases() {
@@ -833,16 +1056,52 @@ mod tests {
     }
 
     #[test]
-    fn second_correction_survives_serialization_and_replaces_next_dictation() {
+    fn context_terms_recall_guard_and_model_terms() {
+        let ctx = super::context_terms_for("看看山谷软件更新后的互联回退和润色，本地模型千万三点五，曼读独立于Readmaster");
+        for want in ["山谷Valley", "深度润色", "护栏", "Qwen3.5-4B", "慢读", "ReadMaster"] {
+            assert!(ctx.iter().any(|x| x == want), "missing {want} in {ctx:?}");
+        }
+    }
+
+    #[test]
+    fn mistake_memory_and_live_suggestions_recall_dynamic_hints() {
+        let live = vec![Suggestion {
+            wrong: "白板".into(),
+            right: "排版".into(),
+            count: 1,
+            last: String::new(),
+            app: "test".into(),
+        }];
+        let mem = vec![
+            super::ConfusionPair { wrong: "绘画".into(), right: "会话".into(), count: 12 },
+            super::ConfusionPair { wrong: "zap".into(), right: "Zepp".into(), count: 17 },
+        ];
+        // 昨天手动改过一次的白板→排版，以及离线记忆的绘画→会话都立刻命中；pizza 不该误触发 zap
+        let hints = super::mistake_hints_for("这个绘画里的白板样式像 pizza 一样乱", &live, &mem, 4);
+        assert_eq!(hints, vec!["白板→排版", "绘画→会话"]);
+        // 若原文已经出现正确词，则不重复提示
+        let no_dup = super::mistake_hints_for("这个会话里讨论绘画", &live, &mem, 4);
+        assert!(no_dup.is_empty(), "no_dup={no_dup:?}");
+        // 纯英文词边界精确命中
+        let en = super::mistake_hints_for("打开 zap 应用", &live, &mem, 4);
+        assert_eq!(en, vec!["zap→Zepp"]);
+    }
+
+    #[test]
+    fn first_correction_is_learned_and_survives_serialization() {
         let mut store = LearnedStore::default();
-        assert_eq!(note_correction(&mut store, "tabless", "Typeless", "test", true), (true, None));
-        assert!(store.learned.is_empty());
-        let mut restored: LearnedStore = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
-        assert_eq!(note_correction(&mut restored, "TABLess", "Typeless", "test", true).1.as_deref(), Some("Typeless"));
+        assert_eq!(note_correction(&mut store, "tabless", "Typeless", "test", true).1.as_deref(), Some("Typeless"));
+        let restored: LearnedStore = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        // 同一条再改一次不重复入库。
+        let mut again = restored.clone();
+        assert_eq!(note_correction(&mut again, "TABLess", "Typeless", "test", true), (false, None));
         let mut state = State { learned: restored, ..Default::default() };
         state.rebuild();
         assert_eq!(state.matcher.apply("试一下 tabless").0, "试一下 Typeless");
+        // 不自动的（单字、虚词）改多少次都只进建议。
+        let mut store = LearnedStore::default();
         for _ in 0..3 { note_correction(&mut store, "扁肉", "扁食", "test", false); }
         assert!(store.learned.is_empty());
+        assert_eq!(store.suggestions[0].count, 3);
     }
 }

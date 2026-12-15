@@ -23,6 +23,7 @@ arboard = "3"
 libloading = "0.8"
 ureq = { version = "3", features = ["json"] }
 regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 unicode-normalization = "0.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -43,6 +44,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
 ] }
 
 # 自己的代码在 debug 下也开一点优化：重采样和音频回调在 opt-level 0 下太慢。

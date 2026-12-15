@@ -1,5 +1,6 @@
 /.claude/
 /runtime/
+/data/
 /eval/data/
 /eval/results/
 /app/node_modules/

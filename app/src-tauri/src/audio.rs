@@ -14,35 +14,39 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 /// 最近一小段的电平（0..1），给胶囊画波形条。
 pub static LEVEL: AtomicU32 = AtomicU32::new(0);
 
-/// 本次录音估出来的底噪（dBFS），开始录音时重置。
-static FLOOR: AtomicU32 = AtomicU32::new(0);
-
 pub fn level() -> f32 {
-    f32::from_bits(LEVEL.load(Ordering::Relaxed))
+    // 取两次界面刷新之间最响的一帧。驱动暂停时不会永远留下最后的峰值。
+    f32::from_bits(LEVEL.swap(0, Ordering::Relaxed))
 }
 
 fn reset_level() {
-    LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
-    FLOOR.store(f32::NAN.to_bits(), Ordering::Relaxed);
+    LEVEL.store(0, Ordering::Relaxed);
 }
 
-/// 分贝换成胶囊波形的高度：底噪 +4 dB 起，再往上 22 dB 就满，开平方让轻声也清晰可见起伏。
+/// 固定 dBFS 标尺，数字静音不会再把下一分钟的满格阈值拉低到 -64 dB。
 fn level_of(db: f32) -> f32 {
-    let mut floor = f32::from_bits(FLOOR.load(Ordering::Relaxed));
-    floor = if floor.is_nan() || db < floor {
-        db.max(-90.0)
-    } else {
-        (floor + 0.005).min(-30.0)
-    };
-    FLOOR.store(floor.to_bits(), Ordering::Relaxed);
-    ((db - (floor + 4.0)) / 22.0).clamp(0.0, 1.0).sqrt()
+    if !db.is_finite() { return 0.0; }
+    ((db + 68.0) / 60.0).clamp(0.0, 1.0)
+}
+
+fn publish(sink: &Mutex<CaptureState>, mono: &[f32]) {
+    if mono.is_empty() {
+        return;
+    }
+    let mut capture = sink.lock().unwrap();
+    let first = capture.frame_dbs.len();
+    capture.push_mono(mono);
+    // 复用分段已有的 20ms RMS，无需按驱动回调长度再扫一遍音频。
+    for &db in &capture.frame_dbs[first..] {
+        LEVEL.fetch_max(level_of(db).to_bits(), Ordering::Relaxed);
+    }
 }
 
 struct CaptureState {
     samples: Vec<f32>,
     /// samples[0] 对应的绝对采样序号。只移除已提交的完整帧。
     base: usize,
-    /// 增量记录的每 20ms 帧 dBFS，用于 O(1) 切段判定，避免轮询期拷贝大数组。
+    /// 增量记录每 20ms 帧的 dBFS，切段时只检查最近 35 秒。
     frame_dbs: Vec<f32>,
     frame_len: usize,
     /// 当前尚未凑满 20ms 的能量累加器。
@@ -78,7 +82,8 @@ impl CaptureState {
             self.acc_n += 1;
             if self.acc_n >= self.frame_len {
                 let rms = (self.acc_sq / self.acc_n as f64).sqrt() as f32;
-                self.frame_dbs.push(20.0 * rms.max(1e-6).log10());
+                let db = 20.0 * rms.max(1e-6).log10();
+                self.frame_dbs.push(db);
                 self.acc_sq = 0.0;
                 self.acc_n = 0;
             }
@@ -106,7 +111,8 @@ pub(crate) enum Cut {
     Wait,
     Resume,
     Seal,
-    Audio { samples: Vec<f32>, rate: u32, trial: bool },
+    /// `lead`：开头这么多样本上一段已经识别过，只给这一段当上文，拼接时去掉重复（见 `text::drop_overlap`）。
+    Audio { samples: Vec<f32>, rate: u32, trial: bool, lead: usize },
 }
 
 impl CaptureState {
@@ -122,7 +128,7 @@ impl CaptureState {
         if let Early::Trial(end) = early {
             if self.last_signal > end { return Cut::Resume; }
             // 已经进入长口述区间且试算已成功。剩余静音归入下一段，避免无限保留首段。
-            return if from == end && self.frame_dbs.len() >= 350 { Cut::Seal } else { Cut::Wait };
+            return if from == end && self.frame_dbs.len() > SEGMENT_FRAMES { Cut::Seal } else { Cut::Wait };
         }
         let Some(from) = from.checked_sub(self.base) else { return Cut::Wait };
         let start = from / self.frame_len;
@@ -133,12 +139,15 @@ impl CaptureState {
             && dbs.iter().filter(|&&db| db > -54.0).take(15).count() == 15
         {
             let end = dbs.len() * self.frame_len;
-            return Cut::Audio { samples: self.samples[..end].to_vec(), rate, trial: true };
+            return Cut::Audio { samples: self.samples[..end].to_vec(), rate, trial: true, lead: 0 };
         }
         if let Some(frames) = should_cut_frames(dbs) {
             let end = ((start + frames) * self.frame_len).min(self.samples.len());
             if end > from {
-                return Cut::Audio { samples: self.samples[from..end].to_vec(), rate, trial: false };
+                // 切点附近快语速、轻声时容易吞字。缓冲里还留着上一段最后一小截（见 TakeSegment），
+                // 一起送去识别，让切点两边的字都有完整的上下文。
+                let lead = from.min(OVERLAP_FRAMES * self.frame_len);
+                return Cut::Audio { samples: self.samples[from - lead..end].to_vec(), rate, trial: false, lead };
             }
         }
         Cut::Wait
@@ -155,9 +164,10 @@ enum Cmd {
     TakeSegment {
         from: usize,
         early: Early,
+        archive: bool,
         reply: Sender<Cut>,
     },
-    Stop(Sender<(Vec<f32>, u32, usize)>),
+    Stop(Sender<(Vec<f32>, u32, usize, Vec<f32>)>),
 }
 
 pub struct Recorder {
@@ -171,10 +181,12 @@ impl Recorder {
             .name("recorder".into())
             .spawn(move || {
                 let mut live: Option<(cpal::Stream, Arc<Mutex<CaptureState>>, u32)> = None;
+                let mut prefix = Vec::new();
                 for cmd in rx {
                     match cmd {
                         Cmd::Start { mic, pin_relay, reply } => {
                             live = None;
+                            prefix.clear();
                             reset_level();
                             match open(&mic, pin_relay) {
                                 Ok((stream, state, rate, name)) => {
@@ -186,14 +198,24 @@ impl Recorder {
                                 }
                             }
                         }
-                        Cmd::TakeSegment { from, early, reply } => {
+                        Cmd::TakeSegment { from, early, archive, reply } => {
                             let result = live.as_ref().map_or(Cut::Wait, |(_, state, rate)| {
                                 let mut state = state.lock().unwrap();
-                                // 只有正式段成功后 from 才推进。调试版需要完整原音供 dump_wav 使用。
-                                if !cfg!(debug_assertions) && early == Early::Off {
-                                    state.release_before(from);
+                                // 只归档已提交且即将释放的部分。试算、重试和 Stop 留在原采样缓冲里。
+                                let mut released = None;
+                                // 切点前 OVERLAP_FRAMES 帧先不释放，留给下一段当上文。
+                                let keep_from = from.saturating_sub(OVERLAP_FRAMES * state.frame_len);
+                                if !cfg!(debug_assertions) && early == Early::Off && keep_from > state.base {
+                                    let count = keep_from - state.base;
+                                    if archive && count <= state.samples.len() && count % state.frame_len == 0 {
+                                        released = Some(state.samples[..count].to_vec());
+                                    }
+                                    state.release_before(keep_from);
                                 }
-                                state.cut(from, *rate, early)
+                                let cut = state.cut(from, *rate, early);
+                                drop(state);
+                                if let Some(raw) = released { prefix.extend(resample(&raw, *rate)); }
+                                cut
                             });
                             let _ = reply.send(result);
                         }
@@ -205,10 +227,10 @@ impl Recorder {
                                 let samples = std::mem::take(&mut guard.samples);
                                 let base = guard.base;
                                 drop(guard);
-                                let _ = reply.send((samples, rate, base));
+                                let _ = reply.send((samples, rate, base, std::mem::take(&mut prefix)));
                                 drop(stream);
                             } else {
-                                let _ = reply.send((Vec::new(), 16000, 0));
+                                let _ = reply.send((Vec::new(), 16000, 0, Vec::new()));
                             }
                             LEVEL.store(0f32.to_bits(), Ordering::Relaxed);
                         }
@@ -232,9 +254,9 @@ impl Recorder {
         rx.recv().map_err(|e| e.to_string())?
     }
 
-    pub(crate) fn take_segment_if_ready(&self, from: usize, early: Early) -> Cut {
+    pub(crate) fn take_segment_if_ready(&self, from: usize, early: Early, archive: bool) -> Cut {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Cmd::TakeSegment { from, early, reply: tx }).is_err() {
+        if self.tx.send(Cmd::TakeSegment { from, early, archive, reply: tx }).is_err() {
             return Cut::Wait;
         }
         rx.recv().unwrap_or(Cut::Wait)
@@ -242,16 +264,16 @@ impl Recorder {
 
     /// 停止录音，返回原采样率单声道样本及采样率。
     pub fn stop_raw(&self) -> (Vec<f32>, u32) {
-        let (samples, rate, _) = self.stop_buffer();
+        let (samples, rate, _, _) = self.stop_buffer();
         (samples, rate)
     }
 
-    pub(crate) fn stop_buffer(&self) -> (Vec<f32>, u32, usize) {
+    pub(crate) fn stop_buffer(&self) -> (Vec<f32>, u32, usize, Vec<f32>) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Stop(tx)).is_err() {
-            return (Vec::new(), 16000, 0);
+            return (Vec::new(), 16000, 0, Vec::new());
         }
-        rx.recv().unwrap_or((Vec::new(), 16000, 0))
+        rx.recv().unwrap_or((Vec::new(), 16000, 0, Vec::new()))
     }
 
     /// 停止录音，返回 16 kHz 单声道样本。
@@ -398,19 +420,6 @@ fn open(mic: &str, pin_relay: bool) -> Result<(cpal::Stream, Arc<Mutex<CaptureSt
         publish(sink, mono);
     }
 
-    fn publish(sink: &Mutex<CaptureState>, mono: &[f32]) {
-        if mono.is_empty() {
-            return;
-        }
-        let rms = (mono.iter().map(|x| x * x).sum::<f32>() / mono.len() as f32).sqrt();
-        let db = 20.0 * rms.max(1e-6).log10();
-        let lv = level_of(db);
-        let old = f32::from_bits(LEVEL.load(Ordering::Relaxed));
-        let k = if lv > old { 0.62 } else { 0.24 };
-        LEVEL.store((old + (lv - old) * k).to_bits(), Ordering::Relaxed);
-        sink.lock().unwrap().push_mono(mono);
-    }
-
     let cfg: cpal::StreamConfig = config.clone().into();
     // 分配一次，后续回调复用。单声道浮点设备直接借用驱动提供的切片。
     let mut mono = Vec::with_capacity(rate as usize / 25);
@@ -429,44 +438,63 @@ fn open(mic: &str, pin_relay: bool) -> Result<(cpal::Stream, Arc<Mutex<CaptureSt
 
 // ------------------------------------------------------------------ 长口述停顿切段
 
-/// 增量帧级停顿检测（每帧 20 ms）：
-/// - < 7 秒不切（350 帧）；
-/// - >= 7 秒：底噪 = 10 分位，语音 = 90 分位，最后 280 ms（14 帧）里 >= 13 帧低于阈值就切；
-/// - >= 22 秒仍无停顿：在最后 2 秒能量最低处强切（让边说边润色更早跑起来）。
+pub(crate) const SEGMENT_SECONDS: usize = 35;
+const SEGMENT_FRAMES: usize = SEGMENT_SECONDS * 50;
+const SOFT_CAP_FRAMES: usize = 40 * 50;
+const HARD_CAP_FRAMES: usize = 46 * 50;
+/// 后一段多带 1.2 秒前一段的末尾。
+const OVERLAP_FRAMES: usize = 60;
+
+/// 停麦后尾段同样带上前一段末尾的样本数（原采样率）。
+pub(crate) fn overlap_samples(rate: u32) -> usize {
+    OVERLAP_FRAMES * (rate as usize / 50).max(1)
+}
+
+/// 超过 35 秒回看最近 10 秒找连续停顿切段，留给两边充足静音防切字：
+/// - 35..=40s：要求 23 帧（460ms）清晰长停顿；
+/// - 40..=46s：连续快语速未出现长停顿时，放宽到 12 帧（240ms）自然换气停顿；
+/// - > 46s：仍有明确语音起伏但无换气停顿时，切在最近 10 秒内最安静的 8 帧（160ms）谷底，
+///   避免拖成 75~80 秒巨段导致停麦后尾段识别久等。
 pub fn should_cut_frames(dbs: &[f32]) -> Option<usize> {
-    let n_frames = dbs.len();
-    if n_frames < 350 {
-        return None;
-    }
-    if n_frames >= 1100 {
-        // Average a short window so a single unvoiced consonant cannot pick the cut.
-        let start = n_frames - 100;
-        let best = dbs[start..].windows(10).enumerate()
-            .min_by(|(_, a), (_, b)| a.iter().sum::<f32>().total_cmp(&b.iter().sum::<f32>()))
-            .map(|(i, _)| i).unwrap_or(0);
-        return Some(start + best + 5);
-    }
-    let mut sorted = dbs.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let p10 = sorted[((sorted.len() - 1) as f64 * 0.10).round() as usize];
-    let p90 = sorted[((sorted.len() - 1) as f64 * 0.90).round() as usize];
-    let floor = if p90 - p10 >= 5.0 {
-        p10
-    } else {
-        let p02 = sorted[((sorted.len() - 1) as f64 * 0.02).round() as usize];
-        if p90 - p02 < 9.0 {
-            return None;
+    const PAUSE: usize = 23;
+    const SOFT_PAUSE: usize = 12;
+    const VALLEY_WIN: usize = 8;
+    let n = dbs.len();
+    if n <= SEGMENT_FRAMES { return None; }
+    let mut sorted = dbs[n - SEGMENT_FRAMES..].to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let voice = sorted[SEGMENT_FRAMES * 9 / 10];
+    let mut floor = sorted[SEGMENT_FRAMES / 10];
+    // 连续说话时，唯一的停顿可能连总长的 2% 都不到。
+    if voice - floor < 6.0 { floor = sorted[PAUSE - 1]; }
+    if voice - floor < 6.0 && voice > -80.0 { return None; }
+    let threshold = (floor + ((voice - floor) * 0.25).min(5.0)).max(-80.0);
+    let need_pause = if n > SOFT_CAP_FRAMES { SOFT_PAUSE } else { PAUSE };
+    let win_start = n - 500;
+    let mut end = n;
+    for i in (win_start..n).rev() {
+        if dbs[i] > threshold {
+            end = i;
+        } else if end - i >= need_pause {
+            let start = dbs[win_start..i].iter().rposition(|&v| v > threshold)
+                .map_or(win_start, |j| win_start + j + 1);
+            return Some((start + end) / 2);
         }
-        p02
-    };
-    let threshold = floor + 0.35 * (p90 - floor);
-    let tail = &dbs[n_frames - 14..];
-    let quiet_cnt = tail.iter().filter(|&&d| d < threshold).count();
-    if quiet_cnt >= 13 {
-        Some(n_frames - 7)
-    } else {
-        None
     }
+    if n > HARD_CAP_FRAMES {
+        let mut best_idx = win_start;
+        let mut sum: f32 = dbs[win_start..win_start + VALLEY_WIN].iter().sum();
+        let mut best_sum = sum;
+        for i in (win_start + 1)..=(n - VALLEY_WIN) {
+            sum += dbs[i + VALLEY_WIN - 1] - dbs[i - 1];
+            if sum < best_sum {
+                best_sum = sum;
+                best_idx = i;
+            }
+        }
+        return Some(best_idx + VALLEY_WIN / 2);
+    }
+    None
 }
 
 /// 兼容单测和外部调用：直接从原始样本检测切段点。
@@ -714,7 +742,7 @@ fn soft_limit(x: f32) -> f32 {
 /// 把 16 kHz 单声道语音整理到 Cohere 最佳声学工作区，专门解决轻声说话漏字与同音混淆：
 /// 1. 75 Hz 高通去低频噪声与直流；
 /// 2. 静音/纯平稳风扇噪声防幻觉闸门（返回 None 表示无有效语音）；
-/// 3. 语音感知自适应响度归一化（把 -42..-24 dBFS 轻声平滑拉到 -18 dBFS，最高 +24 dB，且底噪上限锁在 -34 dBFS 防抬高底噪）+ 软拐点限幅；
+/// 3. 语音感知自适应响度归一化（目标 -18 dBFS，最高 +28 dB，保留底噪限制）+ 软拐点限幅；
 /// 4. 首尾 160 ms 静音缓冲（含 8 ms 微淡入淡出防脉冲），显著改善 Conformer 句首/句尾辅音识别。
 pub fn prepare_for_asr(pcm_16k: &[f32]) -> Option<PreparedAudio> {
     if pcm_16k.len() < 1600 {
@@ -768,7 +796,7 @@ pub fn prepare_for_asr(pcm_16k: &[f32]) -> Option<PreparedAudio> {
     // 目标人声 RMS -18 dBFS；只对偏轻声音提升，正常音量（>= -18 dBFS）不动；
     // 同时限制底噪抬升后不超过 -34 dBFS（底噪较高环境仍保证至少 6 dB 轻声补偿余量）。
     const TARGET_DB: f32 = -18.0;
-    const MAX_GAIN_DB: f32 = 24.0;
+    const MAX_GAIN_DB: f32 = 28.0;
     let raw_need = (TARGET_DB - speech_db).clamp(0.0, MAX_GAIN_DB);
     let noise_cap = (-34.0 - floor_db).clamp(6.0, MAX_GAIN_DB);
     let gain_db = if raw_need > 1.0 { raw_need.min(noise_cap) } else { 0.0 };
@@ -834,7 +862,11 @@ mod tests {
         let mut segments = 0;
         state.push_mono(&[0.01; 103]);
         for tick in 1..=1500 {
-            state.push_mono(&chunk);
+            if tick % 150 < 4 {
+                state.push_mono(&[0.; 9600]);
+            } else {
+                state.push_mono(&chunk);
+            }
             peak = peak.max(state.samples.len());
             assert_eq!(state.base + state.samples.len(), tick * chunk.len() + 103);
             assert_eq!(state.acc_n, 103);
@@ -852,8 +884,8 @@ mod tests {
                 assert_eq!(state.frame_dbs.len(), tail.len() / state.frame_len);
             }
         }
-        assert!(segments >= 13);
-        assert!(peak <= 23 * 48000);
+        assert_eq!(segments, 9);
+        assert!(peak <= 36 * 48000);
         assert_eq!(state.base + state.samples.len(), 300 * 48000 + 103);
         println!("300s 48kHz segments={segments} peak_retained_samples={peak} capacity={}", state.samples.capacity());
     }
@@ -868,11 +900,13 @@ mod tests {
         let end = samples.len();
         assert_eq!(end % s.frame_len, 0);
         s.push_mono(&vec![0.; 6 * 16000]);
+        assert!(matches!(s.cut(end, 16000, Early::Trial(end)), Cut::Wait));
+        s.push_mono(&vec![0.; 28 * 16000]);
         assert!(matches!(s.cut(0, 16000, Early::Trial(end)), Cut::Wait));
         assert!(matches!(s.cut(end, 16000, Early::Trial(end)), Cut::Seal));
         s.release_before(end);
         assert_eq!(s.base, end);
-        assert_eq!(s.samples.len(), 120100 - end);
+        assert_eq!(s.samples.len(), 568100 - end);
     }
 
     #[test]
@@ -936,6 +970,64 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "仅在显式提供山谷诊断 WAV 和正式版路径时运行，向终端打印转写"]
+    fn replay_dictation() {
+        use crate::{context, dict, engine, polish, text};
+        use std::sync::atomic::AtomicBool;
+        let Some(wav) = std::env::var_os("VALLEY_REPLAY_WAV") else { return };
+        assert!(std::env::var_os("VALLEY_REPLAY_EXE").is_some());
+        let bytes = std::fs::read(wav).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[22..28], &[1, 0, 128, 62, 0, 0]);
+        assert_eq!(&bytes[34..40], b"\x10\0data");
+        if let Some(dir) = std::env::var_os("VALLEY_REPLAY_DICTIONARY") {
+            crate::config::init(dir.into());
+        }
+        dict::init();
+        let mut engine = engine::Engine::spawn().unwrap();
+        let mut state = super::CaptureState::new(16000);
+        let mut parts = vec![];
+        for chunk in bytes[44..].chunks(6400) {
+            let pcm: Vec<_> = chunk.chunks_exact(2)
+                .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.).collect();
+            state.push_mono(&pcm);
+            if let super::Cut::Audio { samples, .. } = state.cut(state.base, 16000, super::Early::Off) {
+                state.release_before(state.base + samples.len());
+                parts.push(samples);
+            }
+        }
+        parts.push(state.samples);
+        let mut transcripts = vec![];
+        let mut cursor = 0;
+        for samples in parts {
+            let start = cursor;
+            cursor += samples.len();
+            if let Some(piece) = crate::decode_piece(&samples, |pcm| {
+                engine.transcribe(pcm, engine::Style::Verbatim, [1, start as u64])
+            }).unwrap() {
+                println!("{:.2}..{:.2}s +{:.1}dB {}ms {}", start as f32 / 16000.,
+                         cursor as f32 / 16000., piece.gain_db, piece.ms, piece.text);
+                transcripts.push(dict::apply(&text::normalize(&piece.text)));
+            }
+        }
+        assert_eq!(cursor * 2, bytes.len() - 44);
+        assert!(!transcripts.is_empty());
+        drop(engine);
+        let local = polish::LocalPolisher::new(std::env::temp_dir().join("valley-replay"), |_| {});
+        local.sync_mode("tidy");
+        let mut ctx = context::TidyContext::default();
+        if let Ok(hints) = std::env::var("VALLEY_REPLAY_HINTS") {
+            ctx.screen.set(context::extract(&hints)).unwrap();
+        }
+        for (chunk, hits) in transcripts {
+            let terms = dict::candidates_for(&chunk, 12);
+            let result = polish::run_tidy(&local, &chunk, &hits, &terms, &AtomicBool::new(false), &mut ctx);
+            assert!(result.note.is_empty(), "{}", result.note);
+            println!("guard={:?} {}", result.guard_reasons, result.text);
+        }
+    }
+
+    #[test]
     fn device_name_matching() {
         assert_eq!(match_score("麦克风阵列 (Senary Audio)", "麦克风阵列 (Senary Audio)", "麦克风阵列 (Senary Audio)"), 100);
         assert!(match_score("麦克风阵列 (Senary Audio)", "麦克风阵列", "麦克风阵列 (Senary Audio)") >= 90);
@@ -944,20 +1036,29 @@ mod tests {
     }
 
     #[test]
-    fn segment_cut_pause_and_force() {
+    fn segmentation_waits_for_a_long_contiguous_pause() {
         let rate = 16000u32;
-        // 7.2 秒人声 + 0.4 秒静音 -> 应该切
-        let mut s = vec![0.2f32; (rate as usize) * 72 / 10];
-        s.extend(vec![0.0005f32; (rate as usize) * 4 / 10]);
-        assert_eq!(should_cut_segment(&s, rate), Some(s.len() - 7 * 320));
-
-        // 8.4 秒持续说话无停顿 -> 不切
-        let steady = vec![0.2f32; (rate as usize) * 84 / 10];
-        assert_eq!(should_cut_segment(&steady, rate), None);
-
-        // 22.5 秒无停顿 -> 强切
-        let long = vec![0.2f32; (rate as usize) * 225 / 10];
-        assert!(should_cut_segment(&long, rate).is_some());
+        let mut s = vec![0.02f32; 70 * 16000];
+        assert_eq!(should_cut_segment(&s, rate), None);
+        let pause = 30 * 16000;
+        s[pause..pause + 23 * 320].fill(0.0005);
+        assert_eq!(should_cut_segment(&s[..35 * 16000], rate), None);
+        assert_eq!(should_cut_segment(&s[..36 * 16000], rate), Some(pause + 11 * 320));
+        s[pause] = 0.2;
+        assert_eq!(should_cut_segment(&s[..36 * 16000], rate), None);
+        // 连续快语速在 40s 后允许用 240ms 自然换气停顿切段，不再拖成 75~80s 巨段
+        let mut fast = vec![0.02f32; 45 * 16000];
+        // 制造 14 帧（280ms）短换气停顿 + 几帧轻声起伏使 voice-floor>=6dB
+        let breath = 38 * 16000;
+        fast[breath..breath + 14 * 320].fill(0.0005);
+        for k in (10..36).step_by(2) {
+            fast[k * 16000..k * 16000 + 8 * 320].fill(0.0005);
+        }
+        assert_eq!(should_cut_segment(&fast[..39 * 16000], rate), None);
+        let cut = should_cut_segment(&fast[..41 * 16000], rate);
+        assert!(cut.is_some(), "expected soft breath cut past 40s");
+        let cut_pos = cut.unwrap();
+        assert!(cut_pos >= breath && cut_pos <= breath + 14 * 320, "cut_pos={cut_pos} breath={breath}");
     }
 
     #[test]
@@ -1030,5 +1131,54 @@ mod tests {
         let peak = prep.pcm.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(peak <= 0.985 && peak >= 0.08, "peak={peak}");
         assert_eq!(prep.pcm.len(), soft.len() + 5120);
+        for sample in &mut soft { *sample *= 0.25; }
+        assert_eq!(prepare_for_asr(&soft).unwrap().gain_db, 28.0);
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    #[test]
+    fn volume_remains_distinct_after_silence_and_long_speech() {
+        let live = Mutex::new(CaptureState::new(16000));
+        reset_level();
+        for i in 0..18_000 {
+            let db = [-120., -63., -54., -42., -32., -20., -8.][i % 7];
+            let frame = [10.0f32.powf(db / 20.); 320];
+            publish(&live, &frame[..159]);
+            publish(&live, &frame[159..]);
+            assert!((level() - level_of(db)).abs() < 0.001);
+            assert_eq!(level(), 0.);
+            if i % 1500 == 1499 { live.lock().unwrap().release_before((i+1)*320); }
+        }
+        let values = [-120., -63., -54., -42., -32., -20., -8.].map(level_of);
+        assert!(values.windows(2).all(|pair| pair[1] > pair[0]));
+        assert_eq!(level_of(f32::NAN), 0.);
+    }
+
+    #[test]
+    #[ignore = "指定山谷生成的 16kHz 单声道诊断 WAV，只输出波形统计"]
+    fn replay_meter() {
+        let bytes = std::fs::read(std::env::var_os("VALLEY_METER_WAV").unwrap()).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[24..28], &16000u32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &[2, 0, 16, 0]);
+        let live = Mutex::new(CaptureState::new(16000));
+        reset_level();
+        let mut levels = Vec::new();
+        for chunk in bytes[44..].chunks_exact(1280) {
+            let samples: Vec<_> = chunk.chunks_exact(2)
+                .map(|v| i16::from_le_bytes([v[0],v[1]]) as f32 / 32768.).collect();
+            publish(&live, &samples);
+            levels.push(level());
+        }
+        for (i, part) in levels.chunks(250).enumerate() {
+            println!("{}s: {} samples, {} saturated, {} changes", i * 10, part.len(),
+                part.iter().filter(|&&x| x >= 0.999).count(),
+                part.windows(2).filter(|x| (x[1] - x[0]).abs() > 0.01).count());
+        }
+        assert!(levels.windows(2).any(|x| (x[1] - x[0]).abs() > 0.15));
     }
 }

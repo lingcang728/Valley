@@ -35,7 +35,8 @@
         "resizable": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "focus": false
+        "focus": false,
+        "focusable": false
       }
     ],
     "security": { "csp": null }

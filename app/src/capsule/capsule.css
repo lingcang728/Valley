@@ -19,9 +19,30 @@ html.capsule-window body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: flex-end;
-  /* 上和两边留给悬停时玻璃鼓起来和投影；底下只留一点，胶囊才贴得住屏幕底边。 */
-  padding: 16px 16px 8px;
+  justify-content: center;
+  padding: 0;
   box-sizing: border-box;
   background: transparent;
+}
+
+/* 同一个玻璃按钮内叠放三个面，切换时只淡变，不改变尺寸和中心。 */
+.ball-face {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+.recording-ball[data-phase="ball"] .ball-ready,
+.recording-ball[data-phase="listening"] .ball-signal,
+.recording-ball[data-phase="working"] .ball-busy {
+  opacity: 1;
+}
+.ball-busy .capsule-dot { animation-play-state: paused; }
+.recording-ball[data-phase="working"] .capsule-dot { animation-play-state: running; }
+@media (prefers-reduced-motion: reduce) {
+  .ball-face { transition: none; }
 }

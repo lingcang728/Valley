@@ -1,28 +1,14 @@
-// 词典分拣与别名替换的回归检查：pnpm check
+// 词典分拣、卡叠手势和配置的回归检查：pnpm check（别名替换在 Rust 单测里）
+import { WaveEnvelope, WaveHistory } from '../src/capsule/wave.ts'
 import assert from 'node:assert/strict'
 import { advanceSpring, coverPose, offsetOf, wheelGesture } from '../src/lib/coverflow.ts'
 import { readFileSync } from 'node:fs'
-import { createMatcher } from '../src/lib/alias.ts'
 import { triage } from '../src/lib/triage.ts'
 
 const d = JSON.parse(readFileSync(new URL('../src/data/typeless-dictionary.json', import.meta.url), 'utf8'))
 const r = triage(d.entries.map((e: { term: string }) => e.term))
-const m = createMatcher(r.items.filter((i) => i.pile !== 'review'))
-
-const cases: [string, string][] = [
-  ['用 grok build 跑一下，再看 supergrok 和 vibe coding', '用 GrokBuild 跑一下，再看 SuperGrok 和 vibecoding'],
-  ['打开 b站 看 tibo 的视频，顺便问 deepseek-v4 flash', '打开 B站 看 Tibo 的视频，顺便问 DeepSeek-V4-Flash'],
-  ['API 和 pipeline 不该命中 pi，typeless 应该改成 Typeless', 'API 和 pipeline 不该命中 pi，Typeless 应该改成 Typeless'],
-  ['微信Clawbot 和 viorelay_trans 都要命中', '微信 Clawbot 和 VioRelay_trans 都要命中'],
-  ['claude code 要整体命中，claudecodex 不该命中', 'Claude Code 要整体命中，claudecodex 不该命中'],
-]
 let fail = 0
-for (const [input, want] of cases) {
-  const got = m.replace(input)
-  const ok = got === want
-  if (!ok) fail++
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${input}\n      → ${got}${ok ? '' : `\n  期望 ${want}`}`)
-}
+// 别名替换的回归用例在 Rust：dict.rs alias_matches_selfcheck_cases。
 const expect = { distinct: 234, review: r.counts.review }
 console.log(`\n分拣：原始 ${r.total}，归一后 ${r.distinct}（期望 ${expect.distinct}），`, r.counts)
 if (r.distinct !== expect.distinct) fail++
@@ -81,4 +67,43 @@ initial.resolve({ ...DEFAULT_CONFIG, mode: 'deep' })
 for (const cfg of await Promise.all(firstReads)) assert.equal(cfg.mode, 'faithful')
 assert.equal(copies, 2)
 console.log('PASS 三卡并发读取一次、按序保存、过期读取不回滚、不重复写副本')
+
+const wave = new WaveHistory()
+for (let i = 0; i < 30_000; ++i) {
+  const now = i * 40
+  const quiet = i % 2 === 0
+  wave.push(quiet ? 0.12 : 0.82, now)
+  for (const radius of [2, 10]) {
+    assert.equal(wave.height(0, radius, now) < 0.3, quiet)
+    if (i) assert.equal(wave.height(1, radius, now) < 0.3, !quiet)
+  }
+}
+assert.equal(wave.height(0, 10, 1_200_300), 0.12)
+wave.push(0.9, 1_200_500)
+assert.equal(wave.height(1, 10, 1_200_500), 0.12)
+assert.ok(wave.height(0, 10, 1_200_500) > 0.85)
+wave.push(NaN, 1_200_540)
+assert.equal(wave.height(0, 10, 1_200_540), 0.12)
+console.log('PASS  悬浮球和胶囊 20 分钟模拟音量、断流衰减、恢复')
+const envelope = new WaveEnvelope()
+const filtered = new WaveHistory()
+let lastHeight = 0.12
+let largestJump = 0
+for (let i = 0; i < 30_000; i++) {
+  const now = i * 40
+  const raw = i % 2 === 0 ? 0.12 : 0.82
+  filtered.push(envelope.push(raw, now), now)
+  const center = filtered.smoothHeight(0, 10, now)
+  largestJump = Math.max(largestJump, Math.abs(center - lastHeight))
+  lastHeight = center
+  assert.ok(center >= 0.12 && center <= 1)
+}
+assert.ok(largestJump < 0.32)
+assert.equal(filtered.smoothHeight(0, 3, 1_200_500), 0.12)
+const pulse = new WaveEnvelope()
+const pulseLevels = [0.12, 0.12, 0.9, 0.9, 0.9, 0.1, 0.1, 0.1].map((v, i) => pulse.push(v, i * 40))
+assert.ok(pulseLevels[1] < 0.07 && pulseLevels[2] > 0.42 && pulseLevels[4] > 0.75)
+assert.ok(pulseLevels[5] > pulseLevels[6] && pulseLevels[6] > pulseLevels[7] && pulseLevels[7] < 0.36)
+assert.ok(pulse.push(0, 1000) < 0.01)
+console.log('PASS  20 分钟抖动抑制、弱声、起音、回落、断流恢复')
 process.exit(fail ? 1 : 0)

@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { ArrowDown01Icon, Mic01Icon } from '@hugeicons/core-free-icons'
+import { Analytics01Icon, ArrowDown01Icon, Mic01Icon, TransactionHistoryIcon } from '@hugeicons/core-free-icons'
+import { History } from './History'
+import { InsightsPage } from './Insights'
+import { runPageTransition } from '@/lib/theme'
 import {
   GlassMenu,
   GlassMenuContent,
@@ -28,10 +31,10 @@ const MODE_HELP = `#### 忠实听写
 原话照写，只去掉**嗯、呃**和口吃式重复，词典词自动改对。
 
 #### 自然整理
-本地模型去口水词、处理改口。**数字、否定和词典词**对不上就退回原话。
+本地模型去口水词、处理改口。开始时从前台窗口标题和可见文字提取候选词，辅助纠错。候选仅在本机内存中使用，不截图。**数字、否定和词典词**对不上就退回原话。
 
 #### 深度润色
-文本 API 整理成书面语，只发文字，语音不出本机。
+按 Typeless 风格去冗余并自动分段，调用你配的文本 API，只发文字，语音不出本机。
 
 #### 模型
 - 识别：Cohere Transcribe 2，常驻显卡，约 1.7 GB
@@ -52,11 +55,15 @@ function trouble(mode: Mode, s: PolishStatus, apiReady: boolean): { label: strin
 }
 
 export function DictationPage() {
+  const [sub, setSub] = useState<'' | 'history' | 'insights'>('')
+  const go = (next: typeof sub) => runPageTransition(() => setSub(next))
+  if (sub === 'history') return <History back={() => go('')} />
+  if (sub === 'insights') return <InsightsPage back={() => go('')} />
   return (
     <Deck
       id="dictation"
       cards={[
-        { id: 'mode', title: '模式', render: () => <ModeCard /> },
+        { id: 'mode', title: '模式', render: () => <ModeCard open={go} /> },
         { id: 'hotkey', title: '快捷键', render: () => <HotkeyCard /> },
         { id: 'mic', title: '麦克风', render: () => <MicCard /> },
       ]}
@@ -66,7 +73,7 @@ export function DictationPage() {
 
 // ------------------------------------------------------------------ 模式
 
-function ModeCard() {
+function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
   const [config, patch] = useConfig()
   const polish = usePolishStatus()
   const [api, setApi] = useState({ base: config.api_base, key: config.api_key, model: config.api_model })
@@ -94,7 +101,12 @@ function ModeCard() {
   const tag = trouble(config.mode, polish, apiReady)
 
   return (
-    <Card title="模式" help={MODE_HELP} aside={tag && <Tag tone={tag.tone}>{tag.label}</Tag>}>
+    <Card title="模式" help={MODE_HELP} aside={<>
+      {tag && <Tag tone={tag.tone}>{tag.label}</Tag>}
+      {config.compare_only && <Tag tone="green">双录 · 仅记录</Tag>}
+      <CardButton onClick={() => open('insights')} iconPosition="start" icon={<HugeiconsIcon icon={Analytics01Icon} />}>洞察</CardButton>
+      <CardButton onClick={() => open('history')} iconPosition="start" icon={<HugeiconsIcon icon={TransactionHistoryIcon} />}>历史记录</CardButton>
+    </>}>
       <CardTabs aria-label="模式" size="lg" options={MODES} value={config.mode} onValueChange={(v) => void patch({ mode: v as Mode })} />
       {config.mode === 'tidy' && polish.state === 'failed' && polish.detail && <p className="mt-1 text-body text-danger">{polish.detail}</p>}
 
@@ -197,7 +209,13 @@ function HotkeyCard() {
             更改
           </CardButton>
         </Row>
-        <Row label="处理中按 Esc 直接用原话" help="开着：正在整理时按 Esc，跳过整理，立刻写入识别原文。关着：按 Esc 取消这一次。">
+        <Row label="晃动鼠标呼出悬浮球" help="快速左右或上下大幅晃动三个来回，球会出现在当前屏幕正中央。点球开始，再点完成，右键取消。球和快捷键录音胶囊都能按住波形拖动。原输入框失去焦点时，拖动结果条左侧可移动，点展开查看全文。">
+          <CardSwitch checked={config.shake_ball} onChange={(v) => void patch({ shake_ball: v })} />
+        </Row>
+        <Row label="选中文字后语音改写" help="在输入框里选中文字，停留一秒后点屏幕中央的「改写」，也可直接按说话键。复制、右键或滚动会取消提示。说「改得正式一点」「精简成三点」或「翻译成英文」。只用本地模型。无法验证选区的编辑器不显示改写球，没看到「改写」时按 Esc 取消。">
+          <CardSwitch checked={config.rewrite_selection} onChange={(v) => void patch({ rewrite_selection: v })} />
+        </Row>
+        <Row label="处理中按 Esc 直接用原话" help="开启后，普通听写整理时按 Esc 会写入识别原文。选区改写时 Esc 始终取消。">
           <CardSwitch checked={config.esc_raw} onChange={(v) => void patch({ esc_raw: v })} />
         </Row>
       </div>
@@ -290,9 +308,12 @@ function MicCard() {
       stopRef.current = null
       rec.current.phase = 'idle'
     }
+    // 翻到这张卡后停稳 350ms 再开麦克风：翻卡途中开设备（getUserMedia + AudioContext + 枚举设备）会和翻卡动画抢主线程。
+    let timer = 0
     const sync = () => {
+      clearTimeout(timer)
       if (centered && !document.hidden) {
-        void listen(deviceId)
+        timer = window.setTimeout(() => void listen(deviceId), 350)
       } else {
         stop()
         setPhase('idle')
@@ -303,6 +324,7 @@ function MicCard() {
     sync()
     document.addEventListener('visibilitychange', sync)
     return () => {
+      clearTimeout(timer)
       document.removeEventListener('visibilitychange', sync)
       stop()
     }

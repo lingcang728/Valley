@@ -3,9 +3,13 @@ import { toast } from '@/components/liquid-glass/glass-toast'
 import { invoke } from '@tauri-apps/api/core'
 import source from '@/data/typeless-dictionary.json'
 import seed from '@/data/seed-aliases.json'
-import type { AliasEntry } from '@/lib/alias'
 import { triage } from '@/lib/triage'
 import { isTauri } from '@/lib/config'
+
+export interface AliasEntry {
+  canonical: string
+  aliases: string[]
+}
 
 export interface DictionaryDecisions {
   accept: Record<string, boolean>

@@ -11,9 +11,14 @@ export interface Config {
   talk_keys: number[]
   paste_keys: number[]
   esc_raw: boolean
+  shake_ball: boolean
+  rewrite_selection: boolean
   mic: string
   pin_relay: boolean
   learn: boolean
+  keep_history: boolean
+  sync_typeless: boolean
+  compare_only: boolean
   api_base: string
   api_key: string
   api_model: string
@@ -30,9 +35,14 @@ export const DEFAULT_CONFIG: Config = {
   talk_keys: [0xa2, 0xa4],
   paste_keys: [0xa2, 0xa1, 0x56],
   esc_raw: true,
+  shake_ball: true,
+  rewrite_selection: true,
   mic: '',
   pin_relay: true,
   learn: true,
+  keep_history: true,
+  sync_typeless: false,
+  compare_only: false,
   api_base: '',
   api_key: '',
   api_model: '',

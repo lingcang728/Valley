@@ -24,12 +24,17 @@ pub struct Config {
     pub paste_keys: Vec<u32>,
     /// 处理中按 Esc：直接用识别原文。
     pub esc_raw: bool,
+    pub shake_ball: bool,
+    pub rewrite_selection: bool,
     /// 麦克风名字，空 = 系统默认。
     pub mic: String,
     /// 有名字带 Relay 的输入设备时总是用它。
     pub pin_relay: bool,
     /// 纠错学习：上屏后观察输入框里的改动。
     pub learn: bool,
+    pub keep_history: bool,
+    pub sync_typeless: bool,
+    pub compare_only: bool,
     /// 深度润色用的 OpenAI 兼容端点。
     pub api_base: String,
     pub api_key: String,
@@ -44,9 +49,14 @@ impl Default for Config {
             talk_keys: vec![VK_LCONTROL, VK_LMENU],
             paste_keys: vec![VK_LCONTROL, VK_RSHIFT, VK_V],
             esc_raw: true,
+            shake_ball: true,
+            rewrite_selection: true,
             mic: String::new(),
             pin_relay: true,
             learn: true,
+            keep_history: true,
+            sync_typeless: false,
+            compare_only: false,
             api_base: String::new(),
             api_key: String::new(),
             api_model: String::new(),
@@ -70,7 +80,9 @@ fn cell() -> &'static RwLock<Config> {
 /// 程序启动时调用一次：记住数据目录，读出已有设置。
 pub fn init(dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
-    let c = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).unwrap_or_default();
+    let mut c = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).unwrap_or_default();
+    c.compare_only &= c.keep_history;
+    c.sync_typeless = c.compare_only;
     let _ = DIR.set(dir);
     *cell().write().unwrap() = c;
 }
@@ -96,7 +108,9 @@ pub fn patch(p: serde_json::Value) -> Result<Config, String> {
             o.insert(k.clone(), val.clone());
         }
     }
-    let c: Config = serde_json::from_value(v).map_err(|e| format!("设置格式不对：{e}"))?;
+    let mut c: Config = serde_json::from_value(v).map_err(|e| format!("设置格式不对：{e}"))?;
+    c.compare_only &= c.keep_history;
+    c.sync_typeless = c.compare_only;
     let bytes = serde_json::to_vec_pretty(&c).map_err(|e| e.to_string())?;
     std::fs::write(dir().join("config.json"), bytes).map_err(|e| format!("设置写不进去：{e}"))?;
     *cell().write().unwrap() = c.clone();

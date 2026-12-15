@@ -563,6 +563,8 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
 
 /* 录音胶囊波形条与加载点：纯 GPU 合成变换，零布局回流。 */
 .capsule-wave-bar {
+  transform: scaleY(0.12);
+  transition: transform 64ms linear;
   width: 3px;
   height: 100%;
   border-radius: 9999px;

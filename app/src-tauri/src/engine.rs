@@ -329,6 +329,8 @@ pub struct Engine {
 impl Engine {
     pub fn spawn() -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        let exe = std::env::var_os("VALLEY_REPLAY_EXE").map(PathBuf::from).unwrap_or(exe);
         let (runtime, model) = default_paths();
         let mut cmd = Command::new(exe);
         cmd.arg("--engine")

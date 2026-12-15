@@ -2,7 +2,7 @@
 //
 // 旧做法是「先校准，再按校准值画电平」：校准取的是逐帧（21 ms）分贝的 90 分位，抓到的是峰值，
 // 于是轻声永远够不到「正常」，校准完反而比不校准还难看；而且校准结果只存在网页里，后端录音根本没用到。
-// 现在电平和胶囊用同一套自适应算法（后端 audio.rs 的 level_of）：量程跟着底噪走，不需要校准。
+// 显示电平和胶囊共用固定分贝标尺，底噪估计只用于轻声判断。
 // 「轻声测试」只回答一个问题：你的轻声比底噪高多少，够不够认。
 
 export type Hearing = 'silent' | 'faint' | 'normal'
@@ -28,8 +28,7 @@ export function percentile(xs: number[], p: number): number {
 }
 
 /**
- * 自适应电平：底噪从第一帧开始估，落得快、涨得慢（每秒约 0.5 dB）；底噪 +4 dB 起、再往上 22 dB 满格，最后开平方。
- * 和后端胶囊波形是同一套数，这里看到多高，胶囊里就多高。
+ * 固定 -68 至 -8 dBFS，静音不会把后续声音推到满格。
  */
 export class Envelope {
   floor = NaN
@@ -38,7 +37,7 @@ export class Envelope {
   push(db: number, dtMs: number) {
     this.db = db
     this.floor = Number.isNaN(this.floor) || db < this.floor ? Math.max(db, -90) : Math.min(this.floor + 0.0005 * dtMs, -30)
-    const lv = Math.sqrt(Math.min(1, Math.max(0, (db - (this.floor + 4)) / 22)))
+    const lv = Number.isFinite(db) ? Math.min(1, Math.max(0, (db + 68) / 60)) : 0
     // 起得快、落得慢：一个字说完不会立刻塌下去。
     this.level += (lv - this.level) * (lv > this.level ? 0.6 : 0.18)
     return this.level

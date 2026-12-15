@@ -1,9 +1,10 @@
-import { Component, memo, useEffect, useState, type ReactNode } from 'react'
+import { Component, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { ComputerIcon, Moon02Icon, Sun03Icon } from '@hugeicons/core-free-icons'
 import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
 import { GlassToaster } from '@/components/liquid-glass/glass-toast'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
+import { lessMotion } from '@/lib/motion'
 import { runPageTransition, useTheme, type ThemeChoice } from '@/lib/theme'
 import { DictationPage } from '@/pages/Dictation'
 import { DictionaryPage } from '@/pages/Dictionary'
@@ -31,6 +32,22 @@ const isPage = (v: string): v is Page => PAGES.some((p) => p.value === v)
 const fromHash = (): Page => (isPage(location.hash.slice(1)) ? (location.hash.slice(1) as Page) : 'dictation')
 
 // 顶栏先滑动、随后才切换内容。等待快照时无需重绘即将离开的整副卡片。
+/** 等顶栏透镜滑到位再挂新页：挂整副卡叠要占主线程，和透镜动画同帧会把透镜卡住，恢复时直接瞬移（“跳变”）。 */
+function afterLensLands(done: () => void) {
+  if (lessMotion() || document.hidden) return done()
+  const t0 = performance.now()
+  let seen = false
+  const tick = () => {
+    const traveling = Boolean(document.querySelector('.topbar [data-glass-traveling]'))
+    seen ||= traveling
+    const waited = performance.now() - t0
+    // 透镜没动起来（很快就到、或被系统关了动画）最多等 120ms；动起来了等它落位，最长 450ms。
+    if ((seen && !traveling) || waited > 450 || (!seen && waited > 120)) done()
+    else requestAnimationFrame(tick)
+  }
+  requestAnimationFrame(tick)
+}
+
 const PageContent = memo(function PageContent({ page }: { page: Page }) {
   if (page === 'dictation') return <DictationPage />
   if (page === 'dictionary') return <DictionaryPage />
@@ -41,6 +58,7 @@ export function App() {
   const [page, setPage] = useState<Page>(fromHash)
   const [shown, setShown] = useState<Page>(page)
   const [theme, setTheme] = useTheme()
+  const navSeq = useRef(0)
 
   useEffect(() => {
     // 窗口打开时把已确认的词典同步给后端（后端自己也存盘，这里只是兜底）。
@@ -51,7 +69,8 @@ export function App() {
     if (p === page) return
     setPage(p)
     history.replaceState(null, '', '#' + p)
-    runPageTransition(() => setShown(p))
+    const seq = ++navSeq.current
+    afterLensLands(() => { if (seq === navSeq.current) runPageTransition(() => setShown(p)) })
   }
 
   useEffect(() => {
