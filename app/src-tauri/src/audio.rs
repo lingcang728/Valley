@@ -1017,7 +1017,7 @@ mod tests {
         local.sync_mode("tidy");
         let mut ctx = context::TidyContext::default();
         if let Ok(hints) = std::env::var("VALLEY_REPLAY_HINTS") {
-            ctx.screen.set(context::extract(&hints)).unwrap();
+            ctx.screen.set(context::extract(&hints));
         }
         for (chunk, hits) in transcripts {
             let terms = dict::candidates_for(&chunk, 12);

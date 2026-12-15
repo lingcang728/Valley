@@ -64,7 +64,7 @@ function streaks(active: Set<string>) {
 
 const PRICE_DATE = '2026-12-15'
 const HELP = `#### 数据从哪来
-全部来自本机历史库：山谷自己的听写，以及同步进来的 Typeless 记录。上面的标签切换看哪一边；开着影子双录时，两边记的是同一段话。
+全部来自本机历史库：山谷自己的听写，以及同步进来的 Typeless 记录。上面的标签切换看哪一边；开着「Typeless 当老师」时，两边记的是同一段话。
 
 #### 怎么算
 - **口述字数**：终稿的字数（含标点）。
@@ -140,6 +140,7 @@ export function InsightsPage({ back }: { back: () => void }) {
           />
           <Spend days={valley} />
         </div>
+
       </div>
     </section>
   )
@@ -292,6 +293,21 @@ function Bars({
     </section>
   )
 }
+
+// ------------------------------------------------------------------ Typeless 老师
+
+const TEACHER_HELP = `#### 怎么算
+只算开着「Typeless 当老师」的山谷听写。
+
+- **每千字修正**：老师在输入框里就地换掉的处数 ÷ 这些听写的字数 × 1000。
+- **每千字音近差异**：老师挑出的读音对得上的不同处（换了的加只记成提示的）。删口癖、换说法、分段不算。
+- **改回拉黑**：老师换过、被你改回去的写法，以后不再换。
+
+#### 什么时候可以关掉 Typeless
+连续 4 周每千字修正低于 1 处，就说明山谷自己听对了，老师可以退休。`
+
+const per1k = (n: number, chars: number) => (chars > 0 ? (n / chars) * 1000 : 0)
+const oneDecimal = (v: number) => v.toFixed(1)
 
 // ------------------------------------------------------------------ DeepSeek 花费
 

@@ -16,7 +16,6 @@ interface CapsulePayload {
   orb?: number
   generation?: number
   drag_id?: number
-  history_ball?: boolean
   floating?: boolean
   text: string
   note: string
@@ -47,9 +46,6 @@ function CapsuleApp() {
     }
   }, [])
 
-  if (payload.history_ball && payload.drag_id && (payload.state === 'listening' || payload.state === 'working')) {
-    return <RecordingBall key={payload.drag_id} id={payload.drag_id} state={payload.state} compact rewrite={false} level={levelRef} />
-  }
   if (payload.orb && (payload.state === 'ball' || payload.state === 'listening' || payload.state === 'working')) {
     return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} rewrite={payload.note === '改写'} level={levelRef} />
   }

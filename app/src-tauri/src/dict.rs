@@ -549,7 +549,7 @@ pub struct ConfusionPair {
     pub count: u32,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct MistakeMemoryFile {
     #[serde(default)]
     confusions: Vec<ConfusionPair>,
@@ -612,11 +612,8 @@ pub fn init() {
         }
         st.learned = read_json("learned.json")?.unwrap_or_default();
         // 本地动态错音记忆库（可选文件，缺省为空，不阻塞词典加载）
-        st.mistake_memory = read_json::<MistakeMemoryFile>("mistake-memory.json")
-            .ok()
-            .flatten()
-            .map(|f| f.confusions)
-            .unwrap_or_default();
+        let memory = read_json::<MistakeMemoryFile>("mistake-memory.json").ok().flatten().unwrap_or_default();
+        st.mistake_memory = memory.confusions;
         Ok(())
     })();
     st.load_error = loaded.err();
@@ -833,6 +830,16 @@ pub fn candidates_for(text: &str, max_terms: usize) -> Vec<String> {
 
 pub fn is_canonical(word: &str) -> bool {
     cell().read().unwrap().matcher.is_canonical(word)
+}
+
+/// 词典里（含学到的词）在这段文字里出现过的词，给 Typeless 老师判「近音但落在词上」用。
+pub fn terms_in(text: &str) -> Vec<String> {
+    let alnum = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() };
+    let hay = alnum(text);
+    let st = cell().read().unwrap();
+    st.matcher.canonicals.iter()
+        .filter(|k| { let k = alnum(k); k.chars().count() >= 2 && hay.contains(&k) })
+        .cloned().collect()
 }
 
 pub fn get_learned() -> LearnedStore {

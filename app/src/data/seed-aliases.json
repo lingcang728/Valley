@@ -434,6 +434,33 @@
       "aliases": [
         "忽然退回"
       ]
+    },
+    {
+      "canonical": "Ctrl+Alt",
+      "aliases": [
+        "control加alt",
+        "control加out",
+        "control加 alt",
+        "control加 out",
+        "control+alt",
+        "ctrl加alt",
+        "control alt"
+      ]
+    },
+    {
+      "canonical": "Ctrl+V",
+      "aliases": [
+        "control加v",
+        "control加 v",
+        "control+v",
+        "ctrl加v"
+      ]
+    },
+    {
+      "canonical": "鼠标宏",
+      "aliases": [
+        "鼠标红"
+      ]
     }
   ]
 }

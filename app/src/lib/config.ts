@@ -18,7 +18,6 @@ export interface Config {
   learn: boolean
   keep_history: boolean
   sync_typeless: boolean
-  compare_only: boolean
   api_base: string
   api_key: string
   api_model: string
@@ -42,7 +41,6 @@ export const DEFAULT_CONFIG: Config = {
   learn: true,
   keep_history: true,
   sync_typeless: false,
-  compare_only: false,
   api_base: '',
   api_key: '',
   api_model: '',

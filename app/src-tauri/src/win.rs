@@ -116,7 +116,6 @@ static RAW_DOWN: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU
 static SWALLOWED: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// 两组绑定，每个键码占一个字节打包进 u64（最多 8 个键）。
 static TALK: AtomicU64 = AtomicU64::new(0);
-static SHARED_TALK: AtomicBool = AtomicBool::new(false);
 static PASTE: AtomicU64 = AtomicU64::new(0);
 static TALK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TALK_OTHER: AtomicBool = AtomicBool::new(false);
@@ -133,6 +132,14 @@ static LAST_TALK_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PASTE_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 /// 当前是否处于录键状态（录键时临时卸载 RegisterHotKey，避免系统吞掉正在录的旧快捷键）。
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+
+/// 和 Typeless 共用说话键（用户 2026-12-15 定：Typeless 在后台跟录，攒双录历史做对照）：
+/// 说话键不注册 RegisterHotKey、钩子里也不吞，Typeless 同样收得到。
+static SHARED_TALK: AtomicBool = AtomicBool::new(false);
+/// 到这个时刻（now_ms）之前，别的程序注入的 Ctrl+V 吞掉——Typeless 比山谷晚 5 秒左右才出结果，
+/// 不拦的话你已经发送了它又贴一遍。真人按的 Ctrl+V 不带 LLKHF_INJECTED，山谷自己的带 OURS，都不受影响。
+static FOREIGN_PASTE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
 
 #[inline]
 fn bit(set: &[AtomicU64; 4], vk: u32) -> bool {
@@ -224,6 +231,48 @@ fn packed_all_down(p: u64, set: &[AtomicU64; 4]) -> bool {
 fn packed_complete(p: u64, vk: u32, set: &[AtomicU64; 4]) -> bool {
     let n = packed_len(p);
     n > 0 && packed_contains(p, vk) && packed_all_down(p, set) && down_count(set) == n
+}
+
+/// 只用来压住 Alt 菜单栏的空键，不代表按了别的键。
+fn is_dummy(vk: u32) -> bool {
+    matches!(vk, 0xE8 | 0xFC | 0xFF)
+}
+
+// 说话键诊断：只记修饰键、说话键、空键和山谷发出的说话事件，不记任何会打出字的键。
+// 每项：时间(ms, 高 32 位) | 注入来源 dwExtraInfo 低 16 位 << 16 | 注入 << 12 | 松开 << 11 | 键码（0x100+ 是说话事件）。
+static KEY_TRACE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static KEY_TRACE_N: AtomicU64 = AtomicU64::new(0);
+
+fn trace_key(now: u64, vk: u32, down: bool, injected: Option<usize>) {
+    let i = KEY_TRACE_N.fetch_add(1, Ordering::Relaxed) as usize % KEY_TRACE.len();
+    let extra = injected.map_or(0, |e| (e as u64 & 0xFFFF) << 16 | 1 << 12);
+    KEY_TRACE[i].store((now & 0xFFFF_FFFF) << 32 | extra | u64::from(!down) << 11 | u64::from(vk & 0x7FF), Ordering::Relaxed);
+}
+
+/// 取出上次以来记下的说话键事件，按时间排好，写成一行。
+pub fn take_key_trace() -> String {
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let n = KEY_TRACE_N.load(Ordering::Relaxed);
+    let from = DONE.swap(n, Ordering::Relaxed).max(n.saturating_sub(KEY_TRACE.len() as u64));
+    let mut out = String::new();
+    let mut t0 = None;
+    for k in from..n {
+        let e = KEY_TRACE[(k as usize) % KEY_TRACE.len()].load(Ordering::Relaxed);
+        let (t, vk) = ((e >> 32) as i64, (e & 0x7FF) as u32);
+        let base = *t0.get_or_insert(t);
+        let name = match vk {
+            0x100 => "说话↓".to_owned(),
+            0x101 => "说话↑".to_owned(),
+            0x102 => "误触取消".to_owned(),
+            0xA2 => "LCtrl".to_owned(), 0xA3 => "RCtrl".to_owned(), 0xA4 => "LAlt".to_owned(), 0xA5 => "RAlt".to_owned(),
+            0xA0 => "LShift".to_owned(), 0xA1 => "RShift".to_owned(), 0x5B => "LWin".to_owned(),
+            v => format!("{v:02X}"),
+        };
+        let updown = if vk >= 0x100 { "" } else if e & 1 << 11 != 0 { "↑" } else { "↓" };
+        let src = if e & 1 << 12 != 0 { format!("(模拟{:X})", (e >> 16) & 0xFFFF) } else { String::new() };
+        out.push_str(&format!(" +{}{name}{updown}{src}", t - base));
+    }
+    out
 }
 
 pub fn is_modifier(vk: u32) -> bool {
@@ -324,6 +373,13 @@ fn post_msg(msg: u32, wp: usize) {
         unsafe {
             let _ = PostMessageW(Some(HWND(h as _)), msg, WPARAM(wp), LPARAM(0));
         }
+    }
+}
+
+/// 山谷这次录音结束（松键或取消）时调用：共用说话键时，从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴。
+pub fn block_typeless_paste(ms: u64) {
+    if SHARED_TALK.load(Ordering::Relaxed) {
+        FOREIGN_PASTE_UNTIL.store(now_ms() + ms, Ordering::Relaxed);
     }
 }
 
@@ -803,6 +859,12 @@ unsafe extern "system" fn kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 
 #[inline]
 fn send(k: Key) {
+    match k {
+        Key::TalkDown => trace_key(now_ms(), 0x100, true, None),
+        Key::TalkUp => trace_key(now_ms(), 0x101, true, None),
+        Key::TalkAbort => trace_key(now_ms(), 0x102, true, None),
+        _ => {}
+    }
     if let Some(s) = SINK.get() {
         s(k);
     }
@@ -820,7 +882,17 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     let msg = wparam.0 as u32;
     let down = kb.flags.0 & LLKHF_UP.0 == 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
     let vk = kb.vkCode & 0xFF;
-
+    let injected = kb.flags.0 & LLKHF_INJECTED.0 != 0;
+    if is_modifier(vk) || is_dummy(vk) || packed_contains(TALK.load(Ordering::Relaxed), vk) {
+        trace_key(now, vk, down, injected.then_some(kb.dwExtraInfo));
+    }
+    // Typeless 跟录的那次粘贴：吞掉第一次注入的 Ctrl+V，之后只再留 0.8 秒吃掉它的抬键，免得误伤别的程序。
+    if injected && vk == VK_V.0 as u32 && now < FOREIGN_PASTE_UNTIL.load(Ordering::Relaxed)
+        && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
+        if down { FOREIGN_PASTE_UNTIL.fetch_min(now + 800, Ordering::Relaxed); }
+        trace_key(now, vk, down, Some(kb.dwExtraInfo));
+        return true;
+    }
     // 录新快捷键：所有按键都吞掉，等这组键全部松开再交出去。
     if CAPTURING.load(Ordering::Relaxed) {
         if let Ok(mut cap) = CAPTURE.try_lock() {
@@ -878,7 +950,9 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         set_bit(&SWALLOWED, vk, true);
         return true;
     }
-    if TALK_ACTIVE.load(Ordering::Relaxed) && !packed_contains(talk, vk) && !TALK_OTHER.swap(true, Ordering::Relaxed) {
+    // 防菜单栏的空键（0xFC、0xE8、0xFF）不算按了别的键：Typeless 认出 Ctrl+Alt 后会自己发一个 0xFC，
+    // 你还按着时它落在中间，点按模式下会把刚开的录音当误触取消（2026-12-15 日志：外来 0xFC）。
+    if TALK_ACTIVE.load(Ordering::Relaxed) && !packed_contains(talk, vk) && !is_dummy(vk) && !TALK_OTHER.swap(true, Ordering::Relaxed) {
         send(Key::TalkAbort);
     }
 
@@ -1012,7 +1086,6 @@ pub fn make_capsule(hwnd: isize) {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Placement {
     Bottom,
-    History,
     Center,
     Resize,
     Stay,
@@ -1026,14 +1099,6 @@ fn midpoint(low: i32, high: i32) -> i32 {
 
 fn axis_position(center: i32, size: i32, low: i32, high: i32) -> i32 {
     (center - size / 2).clamp(low, (high - size).max(low))
-}
-
-// 250% 实图中 Typeless 录音条约 116×34 逻辑像素，中心距工作区底边约 25。
-// 为半条预留 60，再留 8 的间距和球半径 16。按工作区定位，不读取另一个应用的窗口。
-fn history_position(wa: windows::Win32::Foundation::RECT, w: i32, h: i32, scale: f64) -> (i32, i32) {
-    let x = midpoint(wa.left, wa.right) + (84. * scale).round() as i32;
-    let y = wa.bottom - (25. * scale).round() as i32;
-    (axis_position(x, w, wa.left, wa.right), axis_position(y, h, wa.top, wa.bottom))
 }
 
 pub(crate) fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: f64, fallback_scale: f64, place: Placement) {
@@ -1054,7 +1119,7 @@ pub(crate) fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: 
             // 鼠标松开后收到的延迟帧不能再把浮层带到新指针位置。
             if GetAsyncKeyState(1) >= 0 || GetCursorPos(&mut pt).is_err() { return; }
         }
-        let mon = if matches!(place, Placement::Bottom | Placement::History | Placement::Center) && near != 0 {
+        let mon = if matches!(place, Placement::Bottom | Placement::Center) && near != 0 {
             MonitorFromWindow(HWND(near as _), MONITOR_DEFAULTTONEAREST)
         } else {
             MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
@@ -1083,9 +1148,7 @@ pub(crate) fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: 
             pt.x -= (dx * scale).round() as i32;
             pt.y -= (dy * scale).round() as i32;
         }
-        let (x, y) = if place == Placement::History {
-            history_position(wa, w, ht, scale)
-        } else if place == Placement::Bottom {
+        let (x, y) = if place == Placement::Bottom {
             (midpoint(wa.left, wa.right) - w / 2, wa.bottom - ht - (2.0 * scale).round() as i32)
         } else {
             (axis_position(pt.x, w, wa.left, wa.right), axis_position(pt.y, ht, wa.top, wa.bottom))
@@ -1113,7 +1176,7 @@ pub fn hide_capsule(hwnd: isize) {
     }
 }
 
-fn class_name(hwnd: isize) -> String {
+pub(crate) fn class_name(hwnd: isize) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(HWND(hwnd as _), &mut buf) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
@@ -1258,7 +1321,20 @@ impl Uia {
     }
 
     /// 只从按键时的窗口向下走。编辑器只取可见范围，不读 Value 和整个 DocumentRange。
-    pub(crate) fn visible_text(&self, window: isize, deadline: Instant) -> Option<String> {
+    /// 屏幕取词用的连接放宽超时：大的 Chromium 页面一次取全树要几百毫秒，跟输入框打交道的 350 ms 不够。
+    pub(crate) fn relax_timeouts(&self) {
+        if let Ok(options) = self.0.cast::<IUIAutomation2>() {
+            unsafe {
+                let _ = options.SetConnectionTimeout(1000);
+                let _ = options.SetTransactionTimeout(2000);
+            }
+        }
+    }
+
+    /// 读前台窗口的字，照 Typeless 的 ContextHelper.dll 做（2026-12-15 用 REA 拆过它的
+    /// getFocusedVisibleTextAsync / getFocusedElementRelatedContentAsync，参数 10000 字、光标前后各 1000 字）：
+    /// 标题、输入框光标前后的字、窗口里看得见的字。密码框和非前台窗口一律不读。
+    pub(crate) fn screen_text(&self, window: isize, deadline: Instant) -> Option<ScreenText> {
         if window == 0 || foreground() != window
             || matches!(class_name(window).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
         { return None; }
@@ -1266,71 +1342,49 @@ impl Uia {
             let focused = self.focused()?;
             if focused.CurrentIsPassword().ok()?.as_bool() { return None; }
             let root = self.0.ElementFromHandle(HWND(window as _)).ok()?;
-            if root.CurrentIsOffscreen().ok()?.as_bool() || root.CurrentIsPassword().ok()?.as_bool() {
-                return None;
-            }
+            if root.CurrentIsPassword().ok()?.as_bool() { return None; }
+            let mut out = ScreenText {
+                title: root.CurrentName().map(|b| b.to_string()).unwrap_or_default().chars().take(200).collect(),
+                ..Default::default()
+            };
+            (out.before, out.after) = around_caret(&focused, 1000, 1000);
             let bounds = root.CurrentBoundingRectangle().ok()?;
-            let mut text: String = root.CurrentName().ok()?.to_string().chars().take(200).collect();
-            // 先看光标所在编辑器及最近的文档。大型 Electron 窗口遍历到时限时保留已取得的可见内容。
+            // 1. 光标往上几层里的文档 / 编辑框：Chromium 打开无障碍后整页正文在 Document 的可见范围里。
             if let Ok(walker) = self.0.RawViewWalker() {
-                let mut el = focused;
-                for _ in 0..9 {
-                    if Instant::now() >= deadline || text.len() >= 12000 { break; }
-                    if foreground() != window { return None; }
+                let mut el = focused.clone();
+                for _ in 0..12 {
+                    if Instant::now() >= deadline || out.visible.len() >= VISIBLE_MAX { break; }
                     let kind = el.CurrentControlType().unwrap_or_default();
                     if kind == UIA_WindowControlTypeId { break; }
-                    if (kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId)
-                        && el.CurrentIsPassword().is_ok_and(|b| !b.as_bool())
-                        && el.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool()) {
-                        append_visible_ranges(&el, &mut text, deadline);
+                    if kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId {
+                        append_visible_ranges(&el, &mut out.visible, deadline);
                     }
                     let Ok(parent) = walker.GetParentElement(&el) else { break };
                     el = parent;
                 }
             }
-            if foreground() != window { return None; }
-            if text.len() >= 12000 || Instant::now() >= deadline { return Some(text); }
-            let walker = self.0.ControlViewWalker().ok()?;
-            let cache = self.0.CreateCacheRequest().ok()?;
-            for id in [UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ControlTypePropertyId,
-                       UIA_BoundingRectanglePropertyId] {
-                cache.AddProperty(id).ok()?;
-            }
-            let mut stack = vec![root];
-            let mut remaining = 180;
-            while let Some(parent) = stack.pop() {
-                if remaining == 0 || Instant::now() >= deadline || text.len() >= 12000 { break; }
-                let mut child = walker.GetFirstChildElementBuildCache(&parent, &cache);
-                while let Ok(el) = child {
-                    if remaining == 0 || Instant::now() >= deadline || text.len() >= 12000 { break; }
-                    if foreground() != window { return None; }
-                    remaining -= 1;
-                    child = walker.GetNextSiblingElementBuildCache(&el, &cache);
-                    if !el.CachedIsPassword().is_ok_and(|b| !b.as_bool())
-                        || !el.CachedIsOffscreen().is_ok_and(|b| !b.as_bool()) { continue; }
-                    let Ok(kind) = el.CachedControlType() else { continue };
-                    let visible = el.CachedBoundingRectangle().is_ok_and(|r| {
-                        r.left.max(bounds.left) < r.right.min(bounds.right)
-                            && r.top.max(bounds.top) < r.bottom.min(bounds.bottom)
-                    });
-                    if kind == UIA_TextControlTypeId {
-                        if visible {
-                            if let Ok(name) = el.CurrentName() {
-                                text.push('\n');
-                                text.extend(name.to_string().chars().take(512));
+            // 2. 窗口里别的文档（聊天软件的消息区和输入框常是两个 Document，2026-12-15 Claude 桌面端实测正文在另一个里）。
+            if out.visible.len() < VISIBLE_MAX && Instant::now() < deadline {
+                if let Ok(cond) = self.0.CreatePropertyCondition(UIA_ControlTypePropertyId,
+                    &windows::Win32::System::Variant::VARIANT::from(UIA_DocumentControlTypeId.0)) {
+                    if let Ok(docs) = root.FindAll(TreeScope_Descendants, &cond) {
+                        for i in 0..docs.Length().unwrap_or(0).min(16) {
+                            if Instant::now() >= deadline || out.visible.len() >= VISIBLE_MAX { break; }
+                            if let Ok(doc) = docs.GetElement(i) {
+                                if doc.CurrentIsOffscreen().is_ok_and(|b| !b.as_bool()) {
+                                    append_visible_ranges(&doc, &mut out.visible, deadline);
+                                }
                             }
                         }
-                        continue;
                     }
-                    if visible && (kind == UIA_EditControlTypeId || kind == UIA_DocumentControlTypeId) {
-                        let before = text.len();
-                        append_visible_ranges(&el, &mut text, deadline);
-                        if text.len() > before || kind == UIA_EditControlTypeId { continue; }
-                    }
-                    stack.push(el);
                 }
             }
-            (foreground() == window && !self.focused()?.CurrentIsPassword().ok()?.as_bool()).then_some(text)
+            // 3. 还不够就一次取全窗口看得见的文字节点（一次跨进程调用，名字一起缓存回来）。
+            if out.visible.chars().count() < 1500 && Instant::now() < deadline {
+                append_visible_names(&self.0, &root, bounds, &mut out.visible, deadline);
+            }
+            if foreground() != window || self.focused()?.CurrentIsPassword().ok()?.as_bool() { return None; }
+            Some(out)
         }
     }
 
@@ -1355,18 +1409,108 @@ impl Uia {
     }
 }
 
+/// 一次屏幕取词的结果。只在内存里用，不写盘、不进诊断（诊断只记字数和用时）。
+#[derive(Default, Debug, Clone)]
+pub(crate) struct ScreenText {
+    pub title: String,
+    pub before: String,
+    pub after: String,
+    pub visible: String,
+}
+
+const VISIBLE_MAX: usize = 30_000; // 字节，约 10000 个汉字，和 Typeless 的 10000 字一致
+
+/// Chromium / Electron 默认不建完整的无障碍树，要先像读屏软件那样「打个招呼」。
+/// 做法照 Typeless 的 setFocusedWindowEnhancedUserInterface：发 WM_GETOBJECT(lParam=1)，等最多 100 ms，
+/// 再发 EVENT_SYSTEM_ALERT。返回 true 表示这个窗口是第一次打招呼，树要等一会儿才建好。
+pub(crate) fn wake_accessibility(window: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, EVENT_SYSTEM_ALERT, OBJID_CLIENT, SMTO_ABORTIFHUNG, WM_GETOBJECT};
+    static WOKEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+    if window == 0 { return false; }
+    let first = {
+        let mut woken = WOKEN.lock().unwrap();
+        if woken.contains(&window) { false } else {
+            if woken.len() >= 64 { woken.remove(0); }
+            woken.push(window);
+            true
+        }
+    };
+    unsafe {
+        let hwnd = HWND(window as _);
+        let mut result = 0usize;
+        let _ = SendMessageTimeoutW(hwnd, WM_GETOBJECT, WPARAM(0), LPARAM(1), SMTO_ABORTIFHUNG, 100, Some(&mut result));
+        NotifyWinEvent(EVENT_SYSTEM_ALERT, hwnd, OBJID_CLIENT.0, 1);
+    }
+    first
+}
+
+/// 输入框光标前后各取若干字（Typeless 取 1000 / 1000）。没有光标或不支持 TextPattern 的返回空。
+unsafe fn around_caret(el: &IUIAutomationElement, before: i32, after: i32) -> (String, String) {
+    let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else { return Default::default() };
+    let Some(caret) = pattern.GetSelection().ok().and_then(|s| s.GetElement(0).ok()) else { return Default::default() };
+    let take = |start_side: bool| -> String {
+        let Ok(r) = caret.Clone() else { return String::new() };
+        let n = if start_side { before } else { after };
+        let ok = if start_side {
+            r.MoveEndpointByRange(TextPatternRangeEndpoint_End, &caret, TextPatternRangeEndpoint_Start).is_ok()
+                && r.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -n).is_ok()
+        } else {
+            r.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &caret, TextPatternRangeEndpoint_End).is_ok()
+                && r.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, n).is_ok()
+        };
+        if !ok { return String::new(); }
+        r.GetText(n * 2).map(|b| b.to_string()).unwrap_or_default()
+    };
+    (take(true), take(false))
+}
+
 unsafe fn append_visible_ranges(el: &IUIAutomationElement, text: &mut String, deadline: Instant) {
     let Ok(ranges) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
         .and_then(|p| p.GetVisibleRanges()) else { return };
-    for i in 0..ranges.Length().unwrap_or(0).min(8) {
-        if Instant::now() >= deadline || text.len() >= 12000 { break; }
-        if let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(2048)) {
+    for i in 0..ranges.Length().unwrap_or(0).min(64) {
+        if Instant::now() >= deadline || text.len() >= VISIBLE_MAX { break; }
+        if let Ok(part) = ranges.GetElement(i).and_then(|r| r.GetText(8000)) {
             let part = part.to_string();
             if !part.trim().is_empty() && !text.contains(&part) {
                 text.push('\n');
                 text.push_str(&part);
             }
         }
+    }
+}
+
+/// 一次 FindAll 取窗口里所有不在屏幕外的文字类节点，名字随缓存一起回来，不逐个跨进程。
+unsafe fn append_visible_names(uia: &IUIAutomation, root: &IUIAutomationElement, bounds: windows::Win32::Foundation::RECT, text: &mut String, deadline: Instant) {
+    let Ok(cache) = uia.CreateCacheRequest() else { return };
+    for id in [UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_IsPasswordPropertyId, UIA_BoundingRectanglePropertyId] {
+        if cache.AddProperty(id).is_err() { return; }
+    }
+    let Ok(onscreen) = uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &windows::Win32::System::Variant::VARIANT::from(false)) else { return };
+    let mut kinds = Vec::new();
+    for kind in [UIA_TextControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_DataItemControlTypeId,
+                 UIA_TreeItemControlTypeId, UIA_TabItemControlTypeId, UIA_HeaderItemControlTypeId, UIA_EditControlTypeId,
+                 UIA_ButtonControlTypeId, UIA_MenuItemControlTypeId] {
+        if let Ok(c) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &windows::Win32::System::Variant::VARIANT::from(kind.0)) { kinds.push(Some(c)); }
+    }
+    let Ok(any_kind) = uia.CreateOrConditionFromNativeArray(&kinds) else { return };
+    let Ok(cond) = uia.CreateAndCondition(&onscreen, &any_kind) else { return };
+    let Ok(found) = root.FindAllBuildCache(TreeScope_Descendants, &cond, &cache) else { return };
+    let mut last = String::new();
+    for i in 0..found.Length().unwrap_or(0).min(4000) {
+        if text.len() >= VISIBLE_MAX || (i % 200 == 0 && Instant::now() >= deadline) { break; }
+        let Ok(el) = found.GetElement(i) else { continue };
+        if el.CachedIsPassword().is_ok_and(|b| b.as_bool()) { continue; }
+        let inside = el.CachedBoundingRectangle().is_ok_and(|r| {
+            r.left.max(bounds.left) < r.right.min(bounds.right) && r.top.max(bounds.top) < r.bottom.min(bounds.bottom)
+        });
+        if !inside { continue; }
+        let Ok(name) = el.CachedName() else { continue };
+        let name: String = name.to_string().chars().take(1000).collect();
+        let name = name.trim();
+        if name.is_empty() || name == last || last.contains(name) { continue; }
+        text.push('\n');
+        text.push_str(name);
+        last = name.to_owned();
     }
 }
 
@@ -1475,8 +1619,9 @@ pub struct TextEvents<'a> {
 }
 
 impl TextEvents<'_> {
-    pub fn wait(&self) {
-        let _ = self.rx.recv_timeout(Duration::from_millis(140));
+    /// 等文字变化事件，最多 140 ms。返回这段时间里是否真来了事件（判断组字要用）。
+    pub fn wait(&self) -> bool {
+        self.rx.recv_timeout(Duration::from_millis(140)).is_ok()
     }
 }
 
@@ -1514,14 +1659,15 @@ pub fn field_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
     }
 }
 
-/// 输入法正在组字。Chromium / Electron 的输入框（Claude、ChatGPT）没在组字时也返回一个空范围，
-/// 只认「组字范围里真有字」，否则会把整段观察都当成组字中而一次改动也看不到（2026-12-15 实机：177 次全被跳过）。
-pub fn composing(el: &IUIAutomationElement) -> bool {
+/// 输入法组字范围里的文字（读不到算空）。注意 Chromium / Electron（Claude、ChatGPT）上屏后不清空这个范围，
+/// 会一直停在刚上屏的字上，单看它分不清是否在组字；判定见 `learn::ImeWatch`。
+pub fn composition_text(el: &IUIAutomationElement) -> String {
     unsafe {
         el.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
             .and_then(|pattern| pattern.GetActiveComposition())
-            .and_then(|range| range.GetText(8))
-            .is_ok_and(|text| !text.is_empty())
+            .and_then(|range| range.GetText(64))
+            .map(|text| text.to_string())
+            .unwrap_or_default()
     }
 }
 
@@ -1567,19 +1713,6 @@ impl EditWindow {
     }
 }
 
-/// 整个输入框的文字（值模式优先，其次整篇文本），超过 limit 个 UTF-16 单元就不读。影子双录比对粘贴前后用。
-pub fn field_text(el: &IUIAutomationElement, limit: usize) -> Option<String> {
-    unsafe {
-        if el.CurrentIsPassword().ok()?.as_bool() { return None; }
-        let value = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .ok().and_then(|p| p.CurrentValue().ok())
-            .filter(|v| !v.is_empty())
-            .or_else(|| el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                .ok()?.DocumentRange().ok()?.GetText(limit as i32 + 1).ok())?;
-        (value.len() <= limit).then(|| value.to_string())
-    }
-}
-
 /// 两个元素是不是同一个控件（比运行时 ID）。
 pub fn same_element(a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
     unsafe {
@@ -1613,20 +1746,6 @@ fn runtime_id(sa: *mut windows::Win32::System::Com::SAFEARRAY) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn history_ball_keeps_clear_of_the_center_strip_at_multiple_dpi() {
-        use windows::Win32::Foundation::RECT;
-        for scale in [1.0_f64, 1.25, 1.5, 2., 2.5, 3.] {
-            for left in [-3840, 0] {
-                let wa = RECT { left, right: left + 3840, top: -240, bottom: 1740 };
-                let size = (40. * scale).round() as i32;
-                let (x,y) = history_position(wa,size,size,scale);
-                assert!(x >= left + 1920 + (60. * scale).ceil() as i32);
-                assert!(x + size <= wa.right && y >= wa.top && y + size <= wa.bottom);
-            }
-        }
-    }
 
     #[test]
     fn ball_center_is_stable_and_clamped_on_negative_monitors() {

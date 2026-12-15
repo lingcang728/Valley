@@ -15,7 +15,7 @@ static SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// schema.sql 里的视图用 IF NOT EXISTS，旧库不会自动换新定义：版本号落后就先删掉视图再建。
-const PAIRS_VERSION: i64 = 1;
+const PAIRS_VERSION: i64 = 3;
 
 fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
@@ -67,7 +67,7 @@ pub(super) fn start(app: AppHandle) {
         let mut sweep = std::time::Instant::now();
         loop {
             let cfg = config::get();
-            if !(cfg.compare_only || cfg.sync_typeless) {
+            if !cfg.sync_typeless {
                 previous = None;
                 *SYNC_ERROR.lock().unwrap() = None;
             } else if !crate::win::BUSY.load(std::sync::atomic::Ordering::Relaxed) {
@@ -131,6 +131,11 @@ fn insert(db: &mut Connection, item: Dictation) -> Result<()> {
         ],
     )?;
     Ok(())
+}
+
+/// 本机装了 Typeless（有它的历史库）。
+pub fn typeless_installed() -> bool {
+    typeless::root().is_ok_and(|d| d.join("typeless.db").exists())
 }
 
 pub(super) fn save(app: AppHandle, item: Dictation) {

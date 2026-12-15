@@ -179,26 +179,15 @@ function usePlayer() {
 
 function Preferences() {
   const [cfg, patch] = useConfig()
-  const shadow = cfg.keep_history && cfg.compare_only
   return (
     <section className="well mb-3 px-5">
       <Row
         label="保存听写历史"
-        help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录并自动退出影子双录。选区改写不入历史。"
+        help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录。选区改写不入历史。"
       >
         <CardSwitch
           checked={cfg.keep_history}
-          onChange={v => void patch(v ? { keep_history: true } : { keep_history: false, compare_only: false, sync_typeless: false })}
-        />
-      </Row>
-      <Row
-        label="影子双录模式"
-        help="和 Typeless 设为同一组说话键与触发方式。开启后自动联动：山谷后台静默记录且不上屏、不改剪贴板，同时每 20 秒同步本机 Typeless 文本用于对照配对。关闭即恢复山谷正常听写上屏。"
-      >
-        <span className="text-hint text-muted">{cfg.talk_keys.map(vkName).join(' + ')} · {cfg.trigger === 'hold' ? '按住' : '按一下切换'}</span>
-        <CardSwitch
-          checked={shadow}
-          onChange={v => void patch(v ? { keep_history: true, compare_only: true, sync_typeless: true } : { compare_only: false, sync_typeless: false })}
+          onChange={v => void patch(v ? { keep_history: true } : { keep_history: false })}
         />
       </Row>
     </section>
@@ -569,7 +558,7 @@ export function History({ back }: { back: () => void }) {
                 : filter === 'issues'
                   ? '近期双录里没有需要关注的异常差异'
                   : filter === 'pairs'
-                    ? '开启影子双录后，这里会自动展示与 Typeless 的对照'
+                    ? '开启「Typeless 当老师」后，这里会自动展示与 Typeless 的对照'
                     : '还没有山谷听写记录'}
           </div>
         )}

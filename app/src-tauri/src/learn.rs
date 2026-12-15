@@ -2,8 +2,6 @@
 //! 粘贴成功且设置开启时观察输入框 60 秒（约 2.5 秒内读不到刚粘贴的文字就放弃）。
 //! 读到的输入框文字只在内存里，观察结束即丢弃。多字词改一次就入词典并提示「撤销」；
 //! 单字和虚词只进建议，在词典页确认。
-//! 影子双录时山谷不粘贴：开录时记下输入框原文，收尾后从输入框的变化里认出 Typeless 粘进来的那段，
-//! 再按同样的办法观察改词（start_shadow_watch）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -70,7 +68,8 @@ pub fn start_watch(
                 log_line(&app, &format!("粘贴后焦点不在原输入框 app={app_name}"));
                 return;
             }
-            let pasted = pasted.trim();
+            let original = pasted.trim().to_owned();
+            let pasted = original.as_str();
             let length = pasted.encode_utf16().count();
             let limit = length + 640;
             let mut baseline = None;
@@ -97,6 +96,7 @@ pub fn start_watch(
                 return;
             };
             let events = uia.text_events(&el);
+            let mut ime = ImeWatch::new(crate::win::composition_text(&el));
             let start = Instant::now();
             let mut pending = PendingEdit::default();
             let mut seen = std::collections::HashSet::new();
@@ -106,9 +106,9 @@ pub fn start_watch(
             let mut ended = "60 秒到";
             // 每次读输入框为什么没算改动（输入法组字中 / 和粘贴时一样 / 改到了粘贴段外），观察结束一并记下。
             let (mut n_ime, mut n_same, mut n_frame, mut n_read) = (0u32, 0u32, 0u32, 0u32);
-            let mut record = |after: &str| {
+            let mut record = |current: &str, after: &str| {
                 let mut notes: Vec<Note> = Vec::new();
-                let edits = match corrections_why(pasted, &prefix, &suffix, after) {
+                let edits = match corrections_why(current, &prefix, &suffix, after) {
                     Ok(edits) => edits,
                     Err(why) => {
                         log_line(&app, &format!("改动未当作更正：{why} app={app_name}"));
@@ -136,18 +136,15 @@ pub fn start_watch(
                 }
             };
             while start.elapsed() < Duration::from_secs(60) {
-                events.wait();
+                let text_event = events.wait();
                 if !permitted() { return; }
                 if WATCH_SEQ.load(Ordering::SeqCst) != my_seq { ended = "开始了下一次听写"; break; }
                 if !same_field() { ended = "离开了输入框"; break; }
                 let key = crate::win::ENTER_AT.load(Ordering::Relaxed);
                 let sent = key != enter;
                 enter = key;
-                if crate::win::composing(&el) {
-                    n_ime += 1;
-                    pending.clear();
-                    continue;
-                }
+                let comp = crate::win::composition_text(&el);
+                let live = ime.update(comp.clone(), text_event);
                 let Some(raw) = window.read(&el, limit) else {
                     misses += 1;
                     if misses >= 3 { ended = "输入框读不到了"; break; }
@@ -157,19 +154,25 @@ pub fn start_watch(
                 n_read += 1;
                 let mut after = norm_nl(&raw);
                 if after.trim().is_empty() { ended = "输入框清空（多半已发送）"; break; }
+                // 组字中的拼音还在输入框里时不算改动（否则 900 ms 不动就会把 baozhenduan 学成词）。
+                if live && after.contains(comp.as_str()) {
+                    n_ime += 1;
+                    pending.clear();
+                    continue;
+                }
                 if sent && after.ends_with('\n') && !suffix.ends_with('\n') { after.pop(); }
                 if after == before || !matches_frame(&after, &prefix, &suffix) {
                     if after == before { n_same += 1 } else { n_frame += 1 }
                     pending.clear();
                 } else if pending.observe(after, start.elapsed()) {
                     recorded = true;
-                    record(&pending.text);
+                    record(&original, &pending.text);
                 }
                 // 回车也可能是输入法确认或插入换行，继续等真实的发送、失焦或下一次口述。
             }
             if pending.waiting && permitted() {
                 recorded = true;
-                record(&pending.text);
+                record(&original, &pending.text);
             }
             if !recorded {
                 log_line(&app, &format!(
@@ -180,116 +183,6 @@ pub fn start_watch(
         .ok();
 }
 
-/// 影子双录开录时的输入框原文。
-pub struct ShadowBefore {
-    target: isize,
-    field: Vec<i32>,
-    text: String,
-}
-
-pub type ShadowSlot = std::sync::Arc<std::sync::Mutex<Option<ShadowBefore>>>;
-
-const SHADOW_LIMIT: usize = 20_000;
-
-/// 开录时在后台记下当前输入框的全文（读不到就留空，收尾时记一行原因）。
-pub fn shadow_snapshot(target: isize) -> ShadowSlot {
-    let slot = ShadowSlot::default();
-    let out = slot.clone();
-    let _ = std::thread::Builder::new().name("shadow-snap".into()).spawn(move || {
-        let Some(uia) = crate::win::Uia::new() else { return };
-        let Some(el) = uia.focused() else { return };
-        if crate::win::foreground() != target { return; }
-        let Some(field) = crate::win::field_id(&el) else { return };
-        let Some(text) = crate::win::field_text(&el, SHADOW_LIMIT) else { return };
-        *out.lock().unwrap() = Some(ShadowBefore { target, field, text: norm_nl(&text) });
-    });
-    slot
-}
-
-/// 粘贴前后的输入框比一比：多出来一段、原文最多少了几个空白（ProseMirror 之类的空输入框
-/// 会报一个换行 "\n"，粘贴后它就没了）才算粘贴，返回多出来的那段。
-fn inserted(before: &str, after: &str) -> Option<String> {
-    let b: Vec<char> = before.chars().collect();
-    let a: Vec<char> = after.chars().collect();
-    let p = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
-    let s = b[p..].iter().rev().zip(a[p..].iter().rev()).take_while(|(x, y)| x == y).count();
-    let removed = &b[p..b.len() - s];
-    let added: String = a[p..a.len() - s].iter().collect();
-    (removed.len() <= 2 && removed.iter().all(|c| c.is_whitespace()) && !added.trim().is_empty()).then_some(added)
-}
-
-/// 多出来的那段和山谷自己的结果有几成字对得上，排除用户自己打的字。
-fn overlap(ins: &str, valley: &str) -> f64 {
-    let mut pool: std::collections::HashMap<char, usize> = Default::default();
-    for c in ins.chars().filter(|c| c.is_alphanumeric()) {
-        *pool.entry(c.to_ascii_lowercase()).or_default() += 1;
-    }
-    let (mut hit, mut total) = (0usize, 0usize);
-    for c in valley.chars().filter(|c| c.is_alphanumeric()) {
-        total += 1;
-        if let Some(n) = pool.get_mut(&c.to_ascii_lowercase()).filter(|n| **n > 0) {
-            *n -= 1;
-            hit += 1;
-        }
-    }
-    if total == 0 { 0.0 } else { hit as f64 / total as f64 }
-}
-
-/// 影子双录收尾：等 Typeless 把它的结果粘进同一个输入框（最多 30 秒），认出这段后照常观察改词。
-pub fn start_shadow_watch(
-    app: AppHandle,
-    slot: ShadowSlot,
-    valley_text: String,
-    on_note: impl Fn(Note) + Send + 'static,
-) {
-    let my_seq = WATCH_SEQ.load(Ordering::SeqCst);
-    let cancel_seq = CANCEL_SEQ.load(Ordering::SeqCst);
-    let _ = std::thread::Builder::new().name("shadow-watch".into()).spawn(move || {
-        let live = || WATCH_SEQ.load(Ordering::SeqCst) == my_seq
-            && CANCEL_SEQ.load(Ordering::SeqCst) == cancel_seq
-            && crate::config::learning_enabled();
-        let mut before = None;
-        for _ in 0..20 {
-            before = slot.lock().unwrap().take();
-            if before.is_some() { break; }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let Some(before) = before else {
-            log_line(&app, "影子双录：开录时读不到输入框，这次不学词");
-            return;
-        };
-        let app_name = crate::win::exe_name(before.target);
-        let Some(uia) = crate::win::Uia::new() else { log_line(&app, "无障碍接口不可用"); return };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut last: Option<String> = None;
-        // 等不到时最后一次没对上的原因，写进日志（不含文字）。
-        let mut why = "没读到变化";
-        while Instant::now() < deadline {
-            if !live() {
-                log_line(&app, &format!("影子双录：还没认出粘贴就开始了下一次听写（{why}） app={app_name}"));
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-            if crate::win::foreground() != before.target { why = "切到了别的窗口"; continue; }
-            let Some(el) = uia.focused() else { why = "找不到焦点控件"; continue };
-            if crate::win::field_id(&el).as_ref() != Some(&before.field) { why = "焦点不在原输入框"; continue; }
-            let Some(now) = crate::win::field_text(&el, SHADOW_LIMIT) else { why = "读不到输入框文字"; continue };
-            let now = norm_nl(&now);
-            if now == before.text { why = "输入框还没变"; continue; }
-            let Some(ins) = inserted(&before.text, &now) else { why = "输入框变了但不是单纯多出一段"; continue };
-            if ins.trim().chars().count() < 2 || overlap(&ins, &valley_text) < 0.5 { why = "多出的文字和山谷结果对不上"; continue; }
-            if last.as_deref() == Some(ins.as_str()) {
-                // 连读两次一样：粘贴已完成。之后和普通听写一样观察 60 秒。
-                log_line(&app, &format!("影子双录：认出 Typeless 粘贴 app={app_name}"));
-                start_watch(app, before.target, before.field, ins, on_note);
-                return;
-            }
-            last = Some(ins);
-        }
-        log_line(&app, &format!("影子双录：30 秒内没等到 Typeless 粘贴（{why}） app={app_name}"));
-    });
-}
-
 /// 学词结果提示。`undo` 是刚学会的（错词，正词），胶囊上给「撤销」。
 #[derive(Clone, Debug)]
 pub struct Note {
@@ -298,12 +191,45 @@ pub struct Note {
 }
 
 impl Note {
-    fn plain(text: impl Into<String>) -> Self {
+    pub fn plain(text: impl Into<String>) -> Self {
         Self { text: text.into(), undo: None }
     }
 }
 
 // 两个词可以分开改；同一快照只结算一次，不等整整 60 秒或下一次录音。
+/// 判断输入法是否正在组字。
+/// 2026-12-15 在 Claude 输入框（Chromium，tiptap ProseMirror）实测：
+/// - 组字时 GetActiveComposition 是拼音（"bao'zhen"），上屏后这个范围不清空，一直停在刚上屏的字上（"抱枕"），
+///   直到下一次组字，所以「范围里有字」不等于在组字（之前因此整段观察都被当成组字中）；
+/// - 组字过程中不发 Text_TextChanged，上屏、删字时才发。
+/// 所以：范围在没有文字事件时变了，才算开始组字；来了文字事件，或范围清空，就算组字结束。
+/// 同一轮里既有事件又变了范围时（上屏紧接着开始打下一串拼音），只有范围是纯拼音才算组字。
+struct ImeWatch {
+    last: String,
+    live: bool,
+}
+
+impl ImeWatch {
+    /// 观察开始时（刚粘贴完）不可能在组字，现有范围只当作上屏留下的旧范围。
+    fn new(current: String) -> Self {
+        Self { last: current, live: false }
+    }
+
+    fn update(&mut self, now: String, text_event: bool) -> bool {
+        self.live = if now.is_empty() {
+            false
+        } else if now == self.last {
+            self.live && !text_event
+        } else if !text_event {
+            true
+        } else {
+            now.chars().all(|c| c.is_ascii_alphabetic() || c == '\'' || c == ' ')
+        };
+        self.last = now;
+        self.live
+    }
+}
+
 #[derive(Default)]
 struct PendingEdit {
     text: String,
@@ -444,6 +370,14 @@ fn expand_latin_boundary(span: &mut DiffSpan, p: &[char], r: &[char]) {
     }
 }
 
+/// 扩到词边界后，一边的词正好是另一边开头或结尾的几个词（「3 → Qwen 3」「Claude Code → Code」），
+/// 其实只是整词增删，不是更正（2026-12-15 实机：在「3.5」前补「Qwen」被记成「3 → Qwen  3」）。
+fn word_added_or_removed(wrong: &str, right: &str) -> bool {
+    let (a, b): (Vec<_>, Vec<_>) = (wrong.split_whitespace().collect(), right.split_whitespace().collect());
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    !short.is_empty() && short.len() < long.len() && (long.starts_with(&short) || long.ends_with(&short))
+}
+
 fn is_latin_gap(slice: &[char]) -> bool {
     !slice.is_empty()
         && slice.len() <= 2
@@ -546,12 +480,16 @@ fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Res
         }
         let wrong = p[sp.p0..sp.p1].iter().collect::<String>().trim().to_owned();
         let right = r[sp.r0..sp.r1].iter().collect::<String>().trim().to_owned();
-        if wrong == right || (is_num_or_time_only(&wrong) && is_num_or_time_only(&right)) { return None; }
+        if wrong == right || (is_num_or_time_only(&wrong) && is_num_or_time_only(&right))
+            || word_added_or_removed(&wrong, &right) { return None; }
         for word in [&wrong, &right] {
             if word.chars().count() > 32 || !word.chars().any(char::is_alphanumeric)
                 || word.contains(['\n', '。', '，', '！', '？', ',', '!', '?']) { return None; }
         }
         if wrong.chars().count() == 1 || right.chars().count() == 1 { auto = false; }
+        // 纯中文、两边字数差 2 个以上（「报了个诊断 → 误杀」）多半是改意思而不是听错，进待确认（用户 2026-12-15 定）。
+        let han_only = |w: &str| w.chars().any(is_han) && !w.chars().any(|c| c.is_ascii_alphabetic());
+        if han_only(&wrong) && han_only(&right) && wrong.chars().count().abs_diff(right.chars().count()) >= 2 { auto = false; }
         Some(Edit { wrong, right, auto })
     }).collect();
     if edits.is_empty() { Err("改动是纯增删、单个虚词、数字或带标点") } else { Ok(edits) }
@@ -583,6 +521,46 @@ mod tests {
         assert!(p.observe("拼音和山谷".into(), ms(4010)));
     }
 
+    /// 按 2026-12-15 在 Claude 输入框实测的序列回放：组字不发文字事件，上屏发事件但范围停在上屏的字上。
+    #[test]
+    fn chromium_stale_composition_is_not_composing() {
+        use super::ImeWatch;
+        let s = |t: &str| t.to_string();
+        // 粘贴后开始观察，范围停在上一次上屏的「抱枕」上：不算组字，回车/删字的事件也不改变。
+        let mut ime = ImeWatch::new(s("抱枕"));
+        assert!(!ime.update(s("抱枕"), false));
+        assert!(!ime.update(s("抱枕"), true));
+        // 开始打拼音：范围变了且没有事件。
+        assert!(ime.update(s("b"), false));
+        assert!(ime.update(s("bao'zhen"), false));
+        assert!(ime.update(s("bao'zhen"), false));
+        // 空格上屏：事件 + 范围变成汉字。
+        assert!(!ime.update(s("保真"), true));
+        assert!(!ime.update(s("保真"), false));
+        // 上屏后紧接着打下一串拼音，和上屏事件落在同一轮。
+        assert!(ime.update(s("duan"), true));
+        // 回车把拼音原样上屏：范围文字不变，只来了事件。
+        assert!(!ime.update(s("duan"), true));
+        assert!(!ime.update(s("duan"), false));
+        // 原生控件：上屏后范围清空。
+        assert!(ime.update(s("wen"), false));
+        assert!(!ime.update(s(""), false));
+    }
+
+    /// 2026-12-15 实机：在「3.5」前补了「Qwen 」，被扩成「3 → Qwen  3」进了待确认。整词插入不是更正。
+    #[test]
+    fn inserting_a_word_next_to_latin_is_not_a_correction() {
+        for (pasted, after) in [
+            ("发给 3.5，它", "发给 Qwen 3.5，它"), ("发给 3.5，它", "发给 Qwen  3.5，它"),
+            ("发给3.5，它", "发给Qwen 3.5，它"), ("用 Claude 写", "用 Claude Code 写"),
+            ("用 Claude Code 写", "用 Code 写"),
+        ] {
+            assert_eq!(super::corrections_why(pasted, "", "", after), Err("改动是纯增删、单个虚词、数字或带标点"), "{pasted} -> {after}");
+        }
+        // 只增删空格的合词、拆词仍然要学。
+        assert_eq!(extract_correction("用 Type less 写", "", "", "用 Typeless 写"), Some(("Type less".into(), "Typeless".into())));
+    }
+
     #[test]
     fn distant_corrections_in_one_long_dictation() {
         let middle = "这是一段很长的口述。".repeat(240);
@@ -592,17 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_finds_the_pasted_block_only_for_pure_insertions() {
-        assert_eq!(super::inserted("你好", "你好，转写好了"), Some("，转写好了".into()));
-        assert_eq!(super::inserted("头尾", "头中间尾"), Some("中间".into()));
-        assert_eq!(super::inserted("", "整段"), Some("整段".into()));
-        // 原文被改掉了一个字，不是单纯粘贴
-        assert_eq!(super::inserted("头尾", "斗中间尾"), None);
-        // Claude / ProseMirror 空输入框报 "\n"，粘贴后换行消失（2026-12-15 实机）
-        assert_eq!(super::inserted("\n", "比如我现在会说一句转写"), Some("比如我现在会说一句转写".into()));
-        assert_eq!(super::inserted("同一段", "同一段"), None);
-        assert!(super::overlap("我打开了 Typeless 的转写", "我打开了TabS的专写") > 0.5);
-        assert!(super::overlap("今天天气不错", "我打开了TabS的专写") < 0.5);
+    fn edits_outside_the_paste_are_ignored() {
         let reason = super::corrections_why("打开 tabless", "甲", "乙", "丙打开 Typeless乙").err();
         assert_eq!(reason, Some("改到了粘贴段外面"));
     }
@@ -691,5 +659,10 @@ mod tests {
         assert!(edits[0].auto);
         assert!(super::corrections("打开 tabless", "甲", "乙", "丙打开 Typeless乙").is_empty());
         assert!(super::corrections("一共三点", "", "", "一共四点").is_empty());
+        // 改意思（字数差 2 个以上的纯中文）进待确认；听错的同长度词和改成英文的照旧直接生效。
+        let meaning = super::corrections("它报了个诊断，说是", "", "", "它误杀，说是");
+        assert_eq!((meaning[0].wrong.as_str(), meaning[0].right.as_str(), meaning[0].auto), ("报了个诊断", "误杀", false));
+        assert!(super::corrections("调一下精神测试", "", "", "调一下轻声测试")[0].auto);
+        assert!(super::corrections("发给千问模型", "", "", "发给 Qwen 模型")[0].auto);
     }
 }

@@ -25,6 +25,7 @@ ureq = { version = "3", features = ["json"] }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 unicode-normalization = "0.1"
+pinyin = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.61"

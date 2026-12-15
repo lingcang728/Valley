@@ -33,8 +33,9 @@ pub struct Config {
     /// 纠错学习：上屏后观察输入框里的改动。
     pub learn: bool,
     pub keep_history: bool,
+    /// 只读同步本机 Typeless 历史到历史页 / 洞察页做对照，跟着「保存听写历史」走。
+    /// 「Typeless 当老师」2026-12-15 删了（一天 12 次双录就地修 0 处），旧配置里的 teacher / compare_only 字段读的时候忽略。
     pub sync_typeless: bool,
-    pub compare_only: bool,
     /// 深度润色用的 OpenAI 兼容端点。
     pub api_base: String,
     pub api_key: String,
@@ -55,8 +56,7 @@ impl Default for Config {
             pin_relay: true,
             learn: true,
             keep_history: true,
-            sync_typeless: false,
-            compare_only: false,
+            sync_typeless: true,
             api_base: String::new(),
             api_key: String::new(),
             api_model: String::new(),
@@ -81,8 +81,7 @@ fn cell() -> &'static RwLock<Config> {
 pub fn init(dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let mut c = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).unwrap_or_default();
-    c.compare_only &= c.keep_history;
-    c.sync_typeless = c.compare_only;
+    c.sync_typeless = c.keep_history;
     let _ = DIR.set(dir);
     *cell().write().unwrap() = c;
 }
@@ -109,8 +108,7 @@ pub fn patch(p: serde_json::Value) -> Result<Config, String> {
         }
     }
     let mut c: Config = serde_json::from_value(v).map_err(|e| format!("设置格式不对：{e}"))?;
-    c.compare_only &= c.keep_history;
-    c.sync_typeless = c.compare_only;
+    c.sync_typeless = c.keep_history;
     let bytes = serde_json::to_vec_pretty(&c).map_err(|e| e.to_string())?;
     std::fs::write(dir().join("config.json"), bytes).map_err(|e| format!("设置写不进去：{e}"))?;
     *cell().write().unwrap() = c.clone();

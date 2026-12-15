@@ -103,7 +103,6 @@ function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
   return (
     <Card title="模式" help={MODE_HELP} aside={<>
       {tag && <Tag tone={tag.tone}>{tag.label}</Tag>}
-      {config.compare_only && <Tag tone="green">双录 · 仅记录</Tag>}
       <CardButton onClick={() => open('insights')} iconPosition="start" icon={<HugeiconsIcon icon={Analytics01Icon} />}>洞察</CardButton>
       <CardButton onClick={() => open('history')} iconPosition="start" icon={<HugeiconsIcon icon={TransactionHistoryIcon} />}>历史记录</CardButton>
     </>}>
@@ -126,7 +125,7 @@ function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
         <div className="well mt-4 grid grid-cols-1 gap-3 px-4 py-4 sm:grid-cols-2">
           <Field label="端点" className="sm:col-span-2" value={api.base} placeholder="https://api.openai.com/v1" onChange={(base) => setApi({ ...api, base })} onBlur={save} />
           <Field label="API Key" type="password" value={api.key} placeholder="sk-…" onChange={(key) => setApi({ ...api, key })} onBlur={save} />
-          <Field label="模型" value={api.model} placeholder="deepseek-chat" onChange={(model) => setApi({ ...api, model })} onBlur={save} />
+          <Field label="模型" value={api.model} placeholder="deepseek-flash" onChange={(model) => setApi({ ...api, model })} onBlur={save} />
           <div className="flex items-center justify-between gap-3 sm:col-span-2">
             <span className={`min-w-0 truncate text-body ${testMsg ? (testMsg.ok ? 'text-brand-strong' : 'text-danger') : 'text-muted'}`}>{testMsg?.text}</span>
             <CardButton size="sm" disabled={testing} onClick={() => void test()}>

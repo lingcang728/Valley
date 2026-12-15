@@ -75,8 +75,6 @@ struct Shared {
     panel: AtomicU64,
     // 可拖动的键盘胶囊和结果条只接受本次显示的指令。
     capsule_drag: AtomicU64,
-    /// 键盘双录不占用鼠标球的 ORB。使用录音开始时的 ID，切换设置不改变本次外观。
-    history_ball: AtomicU64,
     /// 发给主控线程的事件通道。
     ev_tx: mpsc::Sender<Ev>,
     /// 本地 Qwen3.5-4B 润色服务器。
@@ -104,11 +102,6 @@ fn placement(c: &Capsule, active: u64, g: u64) -> (win::Placement, u64) {
 // 32 高，左右各 32，中间 156，间距 6。只留 4 像素边距。
 const CAPSULE_SIZE: (f64, f64) = (240., 40.);
 const BALL_SIZE: (f64, f64) = (60., 60.);
-const HISTORY_BALL_SIZE: (f64, f64) = (40., 40.);
-
-fn keyboard_size(id: u64, history_id: u64) -> (f64, f64) {
-    if id != 0 && id == history_id { HISTORY_BALL_SIZE } else { CAPSULE_SIZE }
-}
 const REWRITE_DWELL: Duration = Duration::from_millis(1000);
 
 fn offer_delay(selection: bool) -> Duration {
@@ -123,11 +116,17 @@ fn panel_size(expanded: bool) -> (f64, f64) {
     if expanded { (456., 228.) } else { (324., 76.) }
 }
 
-fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
-    show_overlay(app, near, c, false)
+/// Typeless 在后台跟录（用户 2026-12-15 定）：保存听写历史、本机又装了 Typeless 时，两边共用说话键，
+/// 历史页 / 洞察页攒双录对照，山谷拦下 Typeless 晚到的粘贴。
+fn shadow_typeless(cfg: &config::Config) -> bool {
+    cfg.keep_history && history::typeless_installed()
 }
 
-fn show_overlay(app: &AppHandle, near: isize, c: Capsule, start_history: bool) -> u64 {
+fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
+    show_overlay(app, near, c)
+}
+
+fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
     let g = app.state::<Arc<Shared>>().generation.fetch_add(1, Ordering::SeqCst) + 1;
     #[derive(Clone, Serialize)]
     struct View {
@@ -137,24 +136,19 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule, start_history: bool) -
         generation: u64,
         floating: bool,
         drag_id: u64,
-        history_ball: bool,
     }
     let (mut place, orb) = placement(&c, win::ORB.load(Ordering::Acquire), g);
     let keyboard = orb == 0 && matches!(c.state, "listening" | "working");
     let shared = app.state::<Arc<Shared>>();
     // 极快的第二次点击也要先把原生窗口摆好。处理中保留原拖动 ID。
     let initial = keyboard && c.state == "listening";
-    if initial && start_history { place = win::Placement::History; }
     if matches!(c.state, "error" | "toast" | "card") && shared.capsule_drag.load(Ordering::Acquire) != 0 {
         place = win::Placement::NearOverlay;
     }
     if initial || !keyboard {
-        shared.history_ball.store(if initial && start_history { g } else { 0 }, Ordering::Release);
         shared.capsule_drag.store(if initial { g } else { 0 }, Ordering::Release);
     }
     let drag_id = shared.capsule_drag.load(Ordering::Acquire);
-    let history_id = shared.history_ball.load(Ordering::Acquire);
-    let history_ball = drag_id != 0 && drag_id == history_id;
     let floating = place == win::Placement::NearOverlay;
     let panel = c.state == "card";
     app.state::<Arc<Shared>>().panel.store(if panel { g } else { 0 }, Ordering::Release);
@@ -166,7 +160,7 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule, start_history: bool) -
         "error" | "toast" if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
         "error" => (448.0, 96.0),
         "toast" => (432.0, 88.0),
-        _ => keyboard_size(drag_id, history_id),
+        _ => CAPSULE_SIZE,
     };
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -175,14 +169,13 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule, start_history: bool) -
             && !(initial && state.capsule_drag.load(Ordering::Acquire) == g) { return; }
         if let (Some(hwnd), Some(win_w)) = (capsule_hwnd(&app_ui), app_ui.get_webview_window("capsule")) {
             win::show_capsule(hwnd, near, w, h, win_w.scale_factor().unwrap_or(1.), place);
-            let _ = app_ui.emit_to("capsule", "capsule", View { content: c, orb, generation: g, floating, drag_id, history_ball });
+            let _ = app_ui.emit_to("capsule", "capsule", View { content: c, orb, generation: g, floating, drag_id });
         }
     });
     g
 }
 
 fn hide(app: &AppHandle) {
-    app.state::<Arc<Shared>>().history_ball.store(0, Ordering::Release);
     app.state::<Arc<Shared>>().panel.store(0, Ordering::Release);
     app.state::<Arc<Shared>>().capsule_drag.store(0, Ordering::Release);
     win::ORB.store(0, Ordering::Release);
@@ -277,6 +270,23 @@ fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> R
             .ok();
     }
     if sent { Ok(()) } else { Err("目标已变化或粘贴失败") }
+}
+
+/// 诊断开着时，把这段录音期间的说话键事件追加到 logs/keys.log（只有修饰键和说话事件，不含打出的字）。
+fn log_keys(app: &AppHandle, why: &str) {
+    let trace = win::take_key_trace();
+    if let Some(dir) = diag_dir(app) {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("keys.log")) {
+            let _ = writeln!(f, "{secs} {why}:{trace}");
+        }
+    }
+}
+
+/// 命令行诊断 `--screen-probe <口述>`：读一次前台窗口，打印统计（见 context::probe）。
+pub fn screen_probe(chunk: &str) {
+    println!("{}", context::probe(chunk));
 }
 
 fn log_latency(app: &AppHandle, line: serde_json::Value) {
@@ -446,8 +456,6 @@ struct Recording {
     target: isize,
     field: Option<Vec<i32>>,
     from_ball: bool,
-    /// 影子双录：开录时输入框原文，收尾后用来认出 Typeless 粘进来的那段并观察改词。
-    shadow: Option<learn::ShadowSlot>,
     selection: Option<win::Selection>,
     screen: context::Snapshot,
     id: u64,
@@ -791,11 +799,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         if let Some(o) = &offer { win::return_overlay_focus(o.window); }
         let near = win::foreground();
         let mut cfg = config::get();
-        if cfg.compare_only && !from_ball {
-            cfg.rewrite_selection = false;
-        } else {
-            cfg.compare_only = false;
-        }
         let field = offer.as_ref().and_then(|o| o.field.clone());
         if offer.as_ref().is_some_and(|o| o.window != near)
             || field.as_ref().is_some_and(|id| uia.as_ref().and_then(win::Uia::field_id).as_ref() != Some(id)) {
@@ -840,7 +843,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     cfg.esc_raw = false;
                     cfg.learn = false;
                 }
-                let screen = if cfg.mode == "tidy" { context::capture(near) } else { Default::default() };
+                let screen = if cfg.mode == "tidy" || cfg.mode == "deep" { context::capture(near) } else { Default::default() };
                 let early = if cfg.mode == "tidy" { Early::Eligible } else { Early::Off };
                 show_overlay(
                     app,
@@ -850,12 +853,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                         note: if selection.is_some() { "改写".into() } else { String::new() },
                         ..Default::default()
                     },
-                    cfg.compare_only,
                 );
                 Some(Recording {
                     started, raw_parts: Vec::new(),
                     target: near, field, from_ball,
-                    shadow: (cfg.compare_only && cfg.learn && config::learning_enabled()).then(|| learn::shadow_snapshot(near)),
                     screen,
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
                     _polish_session: (cfg.mode == "tidy" || selection.is_some()).then(|| polisher.begin()),
@@ -901,6 +902,9 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
 
     let cancel_recording = |rec: &audio::Recorder, app: &AppHandle, recording: &mut Option<Recording>| {
         if let Some(mut st) = recording.take() {
+            st.screen.stop();
+            win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+            log_keys(app, "取消");
             if let Some(mut bg) = st.bg_polish.take() {
                 bg.cancel();
             }
@@ -917,6 +921,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                             app: &AppHandle,
                             uia: Option<&win::Uia>| {
         win::swallow_alt_menu_if_held();
+        st.screen.stop();
+        // Typeless 在后台跟录：它的结果晚几秒才到，拦下它那次粘贴（长录音它更慢，多给些时间）。
+        win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        log_keys(app, "结束");
         let cfg = st.cfg.clone();
         let held = released.saturating_duration_since(st.t0);
         let target = st.target;
@@ -1269,6 +1277,13 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 if !hits.contains(&term) { hits.push(term); }
             }
             let cfg_clone = cfg.clone();
+            // 屏幕文字一起发给 DeepSeek 纠错（2026-12-15 A/B 差别很大）。短句松键时后台可能还没读完，最多再等 400 ms。
+            let until = Instant::now() + Duration::from_millis(400);
+            while st.screen.get().is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // 屏幕长了按和这次口述的相关度挑行（context::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
+            let screen_text = st.screen.get().map(|_| st.screen.deep_for(&src_clone)).unwrap_or_default();
             std::thread::Builder::new()
                 .name("polish-deep".into())
                 .spawn(move || {
@@ -1277,7 +1292,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     } else {
                         Vec::new()
                     };
-                    let _ = ptx.send(polish::run_deep(&cfg_clone, &src_clone, &hits, &candidates));
+                    let _ = ptx.send(polish::run_deep(&cfg_clone, &src_clone, &hits, &candidates, &screen_text));
                 })
                 .ok();
 
@@ -1313,24 +1328,27 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             extra_toast = "已用识别原文".into();
             guard_reasons.clear();
         }
-        let t_deliver = Instant::now();
-        let (how, focus_desc) = if cfg.compare_only {
-            hide(app);
-            if let Some(slot) = st.shadow.take() {
-                let (app_cb, window) = (app.clone(), st.target);
-                learn::start_shadow_watch(app.clone(), slot, final_text.clone(), move |note| {
-                    send_ev(&app_cb, Ev::Learned(window, note));
-                });
+        // 用录音开始时屏幕上的字按读音纠正（鼠标红→鼠标宏）。短句松键时后台可能还没读完，最多再等 400 ms。
+        if cfg.mode == "tidy" && st.screen.get().is_none() {
+            let until = Instant::now() + Duration::from_millis(400);
+            while st.screen.get().is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            ("history", "compare".into())
-        } else {
-            deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball)
+        }
+        let screen_fixes = match st.screen.get() {
+            Some(screen) if cfg.mode == "tidy" && !control.raw => {
+                let (text, fixes) = context::sound_fix(&final_text, &screen);
+                final_text = text;
+                fixes
+            }
+            _ => Vec::new(),
         };
+        let t_deliver = Instant::now();
+        let (how, focus_desc) =
+            deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball);
         win::BUSY.store(false, Ordering::SeqCst);
         if how == "blocked:password" { return; }
-        if !cfg.compare_only {
-            *app.state::<Arc<Shared>>().last.lock().unwrap() = final_text.clone();
-        }
+        *app.state::<Arc<Shared>>().last.lock().unwrap() = final_text.clone();
 
         // 诊断原音的重采样和写盘放到后台，历史记录先出现（最长 180 秒的音频要几十到上百毫秒）。
         let diag_job = (st.diag && config::get().keep_history).then(|| diag_dir(app)).flatten().map(|dir| {
@@ -1379,6 +1397,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 "terms_hit": all_terms_hit,
                 "terms_candidates": all_terms_candidates,
                 "screen_terms": all_screen_terms,
+                "screen_fixes": screen_fixes,
+                "screen_chars": st.screen.get().map(|s| s.chars),
+                "screen_ms": st.screen.get().map(|s| s.ms),
+                "screen_reads": st.screen.get().map(|s| s.reads),
                 "polish_chunks": diag_polish,
                 "guard_reasons": guard_reasons,
                 "deep_usage": deep_usage,
@@ -1410,7 +1432,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             serde_json::json!({
                 "session": st.id,
                 "segments": all_aliased_parts.len(),
-                "screen_terms": st.screen.get().map(Vec::len),
+                "screen_terms": st.screen.get().map(|s| s.terms.len()),
                 "recovered_tail": st.defer_tail,
                 "audio_s": (total_audio_s * 100.0).round() / 100.0,
                 "mic_open_ms": st.mic_open_ms,
@@ -1534,7 +1556,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                         }
                         Key::TalkDown => {
                             pending_orb = None;
-                            let offer = ball.take().filter(|b| !config::get().compare_only && b.selection.is_some() && b.id == win::ORB.load(Ordering::Acquire));
+                            let offer = ball.take().filter(|b| b.selection.is_some() && b.id == win::ORB.load(Ordering::Acquire));
                             // 已显示的改写球可直接用说话键启动，保留球心和当前拖动位置。
                             if recording.is_none() && offer.is_none() { win::ORB.store(0, Ordering::Release); }
                             if hold {
@@ -1638,8 +1660,8 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
             send_ev(&app, Ev::BallDismiss(0));
         }
         if previous.learn && !cfg.learn { learn::cancel_watch(); }
-        if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys || cfg.compare_only != previous.compare_only {
-            win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, cfg.compare_only);
+        if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys || cfg.keep_history != previous.keep_history {
+            win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
         }
         if cfg.mode != previous.mode {
             app.state::<Arc<Shared>>().polisher.sync_mode(&cfg.mode);
@@ -1760,7 +1782,7 @@ fn overlay_move(window: tauri::WebviewWindow, id: u64, dx: f64, dy: f64, expande
     let (w, h) = if state.panel.load(Ordering::Acquire) == id {
         panel_size(expanded)
     } else if state.capsule_drag.load(Ordering::Acquire) == id {
-        keyboard_size(id, state.history_ball.load(Ordering::Acquire))
+        CAPSULE_SIZE
     } else if win::ORB.load(Ordering::Acquire) == id {
         BALL_SIZE
     } else { return; };
@@ -1842,7 +1864,7 @@ pub fn run() {
             dict::init();
             let cfg = config::get();
             history::start(handle.clone());
-            win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, cfg.compare_only);
+            win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
             win::set_mouse(cfg.shake_ball, cfg.rewrite_selection);
 
             let status_handle = handle.clone();
@@ -1856,7 +1878,6 @@ pub fn run() {
                 generation: AtomicU64::new(0),
                 panel: AtomicU64::new(0),
                 capsule_drag: AtomicU64::new(0),
-                history_ball: AtomicU64::new(0),
                 ev_tx: tx.clone(),
                 polisher,
             });
@@ -1934,10 +1955,7 @@ mod pipeline_tests {
     }
 
     #[test]
-    fn keyboard_history_size_is_scoped_to_the_active_drag_session() {
-        assert_eq!(keyboard_size(7, 7), (40., 40.));
-        assert_eq!(keyboard_size(8, 7), CAPSULE_SIZE);
-        assert_eq!(keyboard_size(0, 0), CAPSULE_SIZE);
+    fn working_capsule_stays_where_it_is() {
         let working = Capsule { state: "working", ..Default::default() };
         assert_eq!(placement(&working, 0, 8), (win::Placement::Stay, 0));
     }
@@ -1982,7 +2000,7 @@ mod pipeline_tests {
     fn empty_recording() -> Recording {
         Recording {
             started: 0, raw_parts: Vec::new(),
-            target: 0, field: None, from_ball: false, shadow: None,
+            target: 0, field: None, from_ball: false,
             selection: None,
             screen: Default::default(),
             id: 1, cfg: config::Config::default(), t0: Instant::now(), fresh: false,
