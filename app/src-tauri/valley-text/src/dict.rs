@@ -394,38 +394,43 @@ pub struct PreviewPart {
     pub hit: Option<String>,
 }
 
-/// 中文语境高频易错词候选召回（零显存外挂）：补齐拉丁音近召回对中文同音误听（认测/转落/夜角/聚中/像素度/互联回退）的盲区。
-const CONTEXT_GROUPS: &[(&[&str], &[&str])] = &[
-    (
-        &[
-            "录音", "听写", "转写", "转录", "转落", "专入", "转入", "双录", "认测", "润色",
-            "山谷", "山格", "闪谷", "三口", "typescript", "tablet", "tabular", "tablist",
-            "type list", "typelist", "template",
-        ],
-        &["Typeless", "山谷Valley", "深度润色", "自然整理", "转录"],
-    ),
-    (&["回退", "退回", "护栏", "互联回退", "相似", "像素度", "覆盖", "延迟", "分段"], &["护栏", "相似度", "覆盖率"]),
-    (&["千万三点五", "千问", "qwen"], &["Qwen3.5-4B"]),
-    (&["慢读", "曼读", "readmaster"], &["慢读", "ReadMaster"]),
-    (&["页脚", "夜角", "页眉", "居中", "聚中", "字号", "排版", "标题", "表格"], &["页脚", "居中", "排版"]),
-    (&["轻声", "精神", "增益", "正义", "底噪", "缔造", "分贝", "db", "麦克风"], &["轻声", "增益", "底噪"]),
-];
+/// 中文语境高频易错词：原文里出现任一触发词，就把这组词放进 `<terms>`，补拉丁音近召回对中文同音误听（认测/转落/夜角/聚中/像素度/互联回退）的盲区。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContextGroup {
+    pub triggers: Vec<String>,
+    pub terms: Vec<String>,
+}
 
-fn context_terms_for(text: &str) -> Vec<String> {
+/// 内置别名（常被写歪的写法）和语境词组，默认值是 `app/src/data/seed-aliases.json`。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Vocab {
+    #[serde(rename = "_说明", skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    pub entries: Vec<AliasEntry>,
+    pub context: Vec<ContextGroup>,
+}
+
+impl Vocab {
+    pub fn builtin() -> Self {
+        serde_json::from_str(include_str!("../../../src/data/seed-aliases.json")).expect("内置别名格式错误")
+    }
+}
+
+fn context_terms_for(text: &str, groups: &[ContextGroup]) -> Vec<String> {
     let low = text.to_lowercase();
     let mut out = Vec::new();
-    for (triggers, terms) in CONTEXT_GROUPS {
-        if triggers.iter().any(|t| low.contains(t)) {
-            for &term in *terms {
+    for group in groups {
+        if group.triggers.iter().any(|t| !t.is_empty() && low.contains(&t.to_lowercase())) {
+            for term in &group.terms {
                 if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(term)) {
-                    out.push(term.to_string());
+                    out.push(term.clone());
                 }
             }
         }
     }
     out
 }
-
 /// 检查文本是否命中错词（纯 ASCII 词要求词边界，避免 zap 误中 pizza；中文/混合词直接子串匹配）。
 fn contains_trigger(text_low: &str, needle_low: &str) -> bool {
     if needle_low.is_empty() {
@@ -490,6 +495,7 @@ fn mistake_hints_for(text: &str, suggestions: &[Suggestion], max_hints: usize) -
 pub struct Dict {
     matcher: Matcher,
     suggestions: Vec<Suggestion>,
+    context: Vec<ContextGroup>,
 }
 
 impl Dict {
@@ -499,17 +505,14 @@ impl Dict {
             canonical: l.canonical.clone(), aliases: l.aliases.clone(),
         }).collect::<Vec<_>>();
         all.extend(base.iter().cloned());
-        #[derive(Deserialize)]
-        struct Seed { entries: Vec<AliasEntry> }
-        let seed: Seed = serde_json::from_str(include_str!("../../../src/data/seed-aliases.json"))
-            .expect("内置别名格式错误");
-        for mut entry in seed.entries {
+        let vocab = Vocab::builtin();
+        for mut entry in vocab.entries {
             entry.aliases.retain(|alias| !all.iter().any(|e| e.aliases.contains(alias)));
             if !entry.aliases.is_empty() || !all.iter().any(|e| e.canonical == entry.canonical) {
                 all.push(entry);
             }
         }
-        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone() }
+        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context }
     }
 
     /// 从数据目录读 `dictionary-v2.json` 和 `learned.json`，文件不存在当空。
@@ -556,7 +559,7 @@ impl Dict {
             return Vec::new();
         }
         let rag = mistake_hints_for(text, &self.suggestions, 4);
-        let ctx = context_terms_for(text);
+        let ctx = context_terms_for(text, &self.context);
         // 为命中的动态错音 RAG 提示和中文语境高频词预留名额，避免被低分拉丁近音候选挤出截断线。
         let reserved = (rag.len() + ctx.len()).min(max_terms.min(8));
         let latin_budget = max_terms.saturating_sub(reserved);
@@ -722,7 +725,7 @@ mod tests {
 
     #[test]
     fn context_terms_recall_guard_and_model_terms() {
-        let ctx = super::context_terms_for("看看山谷软件更新后的互联回退和润色，本地模型千万三点五，曼读独立于Readmaster");
+        let ctx = super::context_terms_for("看看山谷软件更新后的互联回退和润色，本地模型千万三点五，曼读独立于Readmaster", &Vocab::builtin().context);
         for want in ["山谷Valley", "深度润色", "护栏", "Qwen3.5-4B", "慢读", "ReadMaster"] {
             assert!(ctx.iter().any(|x| x == want), "missing {want} in {ctx:?}");
         }
