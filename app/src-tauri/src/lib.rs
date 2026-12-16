@@ -341,13 +341,6 @@ fn wav_bytes(pcm: &[f32]) -> Vec<u8> {
     b
 }
 
-fn dump_wav(pcm: &[f32]) {
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    write_wav(&std::env::temp_dir().join("valley-last.wav"), pcm);
-}
-
 fn vk_name_zh(vk: u32) -> String {
     match vk {
         0xA2 => "左 Ctrl".into(),
@@ -388,8 +381,8 @@ fn update_tray_tooltip(app: &AppHandle, cfg: &config::Config) {
 }
 
 struct Recording {
-    /// 录音和处理期间一直拿着，`Recording` 丢掉（取消、收尾的任一出口）就放下 `BUSY`。
-    busy: win::Busy,
+    /// 录音和处理期间一直是 `Some`；交付后提前放下，或者 `Recording` 丢掉（取消、收尾的任一出口）时放下 `BUSY`。
+    busy: Option<win::Busy>,
     started: i64,
     raw_parts: Vec<String>,
     target: isize,
@@ -409,9 +402,9 @@ struct Recording {
     pending: Option<Pending>,
     next_cut: Instant,
     mic_open_ms: u128,
-    /// 已分段识别并完成规则规范化+确定性词典替换的段落（用于 Esc 用原文或深度润色拼接）。
+    /// 已识别并完成规则规范化+确定性词典替换的段落（用于 Esc 用原文或整理拼接），收尾时尾段也并进来。
     committed_aliased: Vec<String>,
-    /// 已分段命中的词典词。
+    /// 已命中的词典词。
     committed_hits: Vec<String>,
     /// 实际打开的麦克风设备名。
     mic_name: String,
@@ -436,6 +429,38 @@ struct Piece {
 }
 
 impl Recording {
+    /// 麦克风刚打开时的新录音，拿着 `BUSY`。其余字段由调用方按需填。
+    fn new(cfg: config::Config, target: isize, opened: Instant) -> Self {
+        Recording {
+            busy: Some(win::Busy::hold()),
+            started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+            raw_parts: Vec::new(),
+            target,
+            field: None,
+            from_ball: false,
+            screen: Default::default(),
+            id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            cfg,
+            defer_tail: false,
+            t0: opened,
+            fresh: true,
+            seg_start: 0,
+            pending: None,
+            next_cut: opened + Duration::from_secs(audio::SEGMENT_SECONDS as u64),
+            mic_open_ms: 0,
+            committed_aliased: Vec::new(),
+            committed_hits: Vec::new(),
+            mic_name: String::new(),
+            focus_app: String::new(),
+            max_gain_db: 0.0,
+            diag: false,
+            diag_rate: 0,
+            diag_segs: Vec::new(),
+            lead: 0,
+            last_raw: String::new(),
+        }
+    }
+
     fn commit_segment(&mut self, result: decode::Outcome, consumed: usize) {
         // 开头重叠的部分上一段已经算过，游标只前进新的样本。
         let lead = std::mem::take(&mut self.lead).min(consumed);
@@ -445,36 +470,12 @@ impl Recording {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
                 let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, lead > 0));
                 self.last_raw = std::mem::replace(&mut piece.text, seg.raw);
-                let (aliased, hits) = (seg.aliased, seg.hits);
-                if self.cfg.mode == Mode::Deep {
-                    for h in &hits {
-                        if !self.committed_hits.contains(h) {
-                            self.committed_hits.push(h.clone());
-                        }
-                    }
-                }
-                if !aliased.is_empty() {
+                self.add_hits(seg.hits);
+                if !seg.aliased.is_empty() {
                     if self.cfg.keep_history { self.raw_parts.push(piece.text.clone()); }
-                    if self.diag || self.cfg.keep_history {
-                        let r = self.diag_rate.max(1) as f64;
-                        self.diag_segs.push(serde_json::json!({
-                            "kind": "segment",
-                            "start_s": ((self.seg_start as f64 / r) * 100.0).round() / 100.0,
-                            "end_s": (((self.seg_start + consumed) as f64 / r) * 100.0).round() / 100.0,
-                            "asr_ms": piece.ms,
-                            "gain_db": (piece.gain_db * 10.0).round() / 10.0,
-                            "raw_asr": piece.text,
-                            "aliased": aliased,
-                        }));
-                    }
-                    if self.cfg.keep_history {
-                        for h in &hits {
-                            if !self.committed_hits.contains(h) {
-                                self.committed_hits.push(h.clone());
-                            }
-                        }
-                    }
-                    self.committed_aliased.push(aliased);
+                    let end_s = (self.seg_start + consumed) as f64 / self.diag_rate.max(1) as f64;
+                    self.trace("segment", end_s, &piece, &seg.aliased);
+                    self.committed_aliased.push(seg.aliased);
                 }
             }
             Ok(None) => {}
@@ -484,6 +485,51 @@ impl Recording {
             }
         }
         self.seg_start += consumed;
+    }
+
+    /// 尾段从缓冲里哪个样本开始（缓冲开头是全程第 `base` 个样本），以及开头带了多少上一段的末尾。
+    /// 尾段同样带上前一段末尾，识别后去掉重复（见 `text::drop_overlap`）。
+    fn tail_start(&self, base: usize, len: usize, rate: u32) -> (usize, usize) {
+        let committed_at = self.seg_start.saturating_sub(base).min(len);
+        let lead = if self.seg_start > 0 && !self.committed_aliased.is_empty() {
+            audio::overlap_samples(rate).min(committed_at)
+        } else { 0 };
+        (committed_at - lead, lead)
+    }
+
+    /// 尾段识别结果并进来：和分段一样去重叠、规范化、词典替换；空白结果不算一段。
+    fn commit_tail(&mut self, mut piece: Piece, overlapped: bool, end_s: f64) {
+        self.max_gain_db = self.max_gain_db.max(piece.gain_db);
+        let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, overlapped));
+        // 历史和诊断里的识别原文和前面各段一样记去掉重叠后的。
+        piece.text = seg.raw;
+        if self.cfg.keep_history { self.raw_parts.push(piece.text.clone()); }
+        self.trace("tail", end_s, &piece, &seg.aliased);
+        self.add_hits(seg.hits);
+        if !seg.aliased.trim().is_empty() {
+            self.committed_aliased.push(seg.aliased);
+        }
+    }
+
+    fn add_hits(&mut self, hits: Vec<String>) {
+        for h in hits {
+            if !self.committed_hits.contains(&h) { self.committed_hits.push(h); }
+        }
+    }
+
+    /// 诊断和历史里记一段识别。
+    fn trace(&mut self, kind: &str, end_s: f64, piece: &Piece, aliased: &str) {
+        if !(self.diag || self.cfg.keep_history) { return; }
+        let r = self.diag_rate.max(1) as f64;
+        self.diag_segs.push(serde_json::json!({
+            "kind": kind,
+            "start_s": ((self.seg_start as f64 / r) * 100.0).round() / 100.0,
+            "end_s": (end_s * 100.0).round() / 100.0,
+            "asr_ms": piece.ms,
+            "gain_db": (piece.gain_db * 10.0).round() / 10.0,
+            "raw_asr": piece.text,
+            "aliased": aliased,
+        }));
     }
 
     fn tick(&mut self, rec: &audio::Recorder, decoder: &Decoder) {
@@ -674,13 +720,232 @@ fn deliver_final(
     }
 }
 
-fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
-    let rec = audio::Recorder::new();
-    let decoder = Decoder::start();
-    let uia = win::Uia::new();
-    let mut recording: Option<Recording> = None;
+/// 停麦克风这一步拿到的东西。
+struct Stopped {
+    /// 还没识别的尾段（16 kHz）和它开头带了多少上一段的样本（原采样率）。
+    tail_16k: Vec<f32>,
+    tail_lead: usize,
+    rate: u32,
+    total_audio_s: f64,
+    /// 诊断要留的整段原音（原采样率）和开录前的预录（16 kHz）。
+    saved_audio: Option<Vec<f32>>,
+    prefix: Vec<f32>,
+    capture_ms: u128,
+    segment_wait_ms: u128,
+    stop_ms: u128,
+}
 
-    let start_recording = |rec: &audio::Recorder, app: &AppHandle, pressed: Instant, offer: Option<Offer>, from_ball: bool| -> Option<Recording> {
+/// 整理这一步的结果；忠实模式或 Esc 用原文时就是识别结果本身。
+struct Polished {
+    text: String,
+    toast: String,
+    guard_reasons: Vec<String>,
+    usage: Option<polish::ApiUsage>,
+    chunks: Vec<polish::ChunkTrace>,
+    candidates: Vec<String>,
+    ms: u128,
+}
+
+/// 交付这一步的结果和计时，写历史、日志用。
+struct Delivered {
+    how: &'static str,
+    focus: String,
+    asr_ms: u64,
+    esc_raw: bool,
+    released: Instant,
+    t_deliver: Instant,
+}
+
+/// 主控线程：录音的开始、取消、收尾，悬浮球，粘贴上一条。所有事件都从 `rx` 进来，按顺序处理。
+struct Controller {
+    app: AppHandle,
+    rx: mpsc::Receiver<Ev>,
+    rec: audio::Recorder,
+    decoder: Decoder,
+    uia: Option<win::Uia>,
+    recording: Option<Recording>,
+    /// 摇鼠标弹出、还没点的悬浮球。
+    ball: Option<Offer>,
+    /// 摇过鼠标，到点出球。
+    pending_orb: Option<(isize, Instant)>,
+    /// 录音时下一次刷新波形的时间。
+    next_level: Instant,
+}
+
+fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
+    Controller {
+        app,
+        rx,
+        rec: audio::Recorder::new(),
+        decoder: Decoder::start(),
+        uia: win::Uia::new(),
+        recording: None,
+        ball: None,
+        pending_orb: None,
+        next_level: Instant::now(),
+    }
+    .run();
+}
+
+impl Controller {
+    fn run(mut self) {
+        loop {
+            match self.next_event() {
+                Ok(ev) => self.on_event(ev),
+                Err(RecvTimeoutError::Timeout) => self.on_timeout(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+
+    /// 非录音态永久等待事件，录音时才驱动 40ms 波形和 200ms 分段检查。
+    fn next_event(&mut self) -> Result<Ev, RecvTimeoutError> {
+        loop {
+            let Some(st) = &mut self.recording else {
+                return match self.pending_orb {
+                    Some((_, due)) => self.rx.recv_deadline(due),
+                    None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+            };
+            let Some(pending) = st.pending.as_ref() else {
+                return self.rx.recv_deadline(self.next_level);
+            };
+            // 一拿到分段结果便开始整理，不等下一次电平刷新。
+            mpsc::select_biased! {
+                recv(self.rx) -> event => return event.map_err(|_| RecvTimeoutError::Disconnected),
+                recv(pending.rx) -> out => {
+                    let consumed = pending.consumed;
+                    st.pending = None;
+                    st.commit_segment(out.unwrap_or_else(|_| Err("识别线程已退出".into())), consumed);
+                },
+                default(self.next_level.saturating_duration_since(Instant::now())) => return Err(RecvTimeoutError::Timeout),
+            }
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.app.state::<Arc<Shared>>().generation.load(Ordering::SeqCst)
+    }
+
+    fn on_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::Hide(g) => {
+                if g == self.generation() { hide(&self.app); }
+            }
+            Ev::Learned(window, note) => {
+                // 用户可能改完就切走了，提示跟着当前前台窗口出现；正在录音或有面板时不打扰。
+                if self.recording.is_none() && win::ORB.load(Ordering::Acquire) == 0
+                    && self.app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
+                    let near = if window == win::foreground() { window } else { win::foreground() };
+                    show_learned_toast(&self.app, near, note);
+                }
+            }
+            Ev::BallStart(at, id) => {
+                if self.recording.is_some() || win::BUSY.load(Ordering::SeqCst) { return; }
+                if self.ball.as_ref().is_none_or(|b| b.id != id) { return; }
+                let offer = self.ball.take().unwrap();
+                if id != self.generation() { return; }
+                if !config::get().shake_ball { return hide(&self.app); }
+                self.pending_orb = None;
+                self.start(at, Some(offer), true);
+                if let Some(st) = &mut self.recording {
+                    st.cfg.trigger = Trigger::Toggle;
+                    st.fresh = false;
+                }
+            }
+            Ev::BallDismiss(id) => {
+                if let Some(Offer { id: generation, .. }) = self.ball {
+                    if id != 0 && id != generation { return; }
+                    self.ball = None;
+                    if generation == self.generation() { hide(&self.app); }
+                }
+            }
+            Ev::CapsuleCancel => {
+                if self.recording.is_some() { self.cancel(); } else { hide(&self.app); }
+            }
+            Ev::CapsuleDone(at) => self.finish(at),
+            Ev::Key(k, at) => self.on_key(k, at),
+        }
+    }
+
+    fn on_key(&mut self, k: Key, at: Instant) {
+        trace!("按键 {k:?}");
+        let trigger = self.recording.as_ref().map(|st| st.cfg.trigger).unwrap_or_else(|| config::get().trigger);
+        let hold = trigger == Trigger::Hold;
+        match k {
+            Key::Shake => {
+                if self.recording.is_some() || win::BUSY.load(Ordering::SeqCst)
+                    || win::ORB.load(Ordering::Acquire) != 0 || at.elapsed() > Duration::from_millis(400) { return; }
+                let target = win::foreground();
+                if config::get().shake_ball && self.app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
+                    self.pending_orb = Some((target, at + BALL_DELAY));
+                }
+            }
+            Key::TalkDown => {
+                self.pending_orb = None;
+                self.ball = None;
+                if self.recording.is_none() {
+                    win::ORB.store(0, Ordering::Release);
+                    self.start(at, None, false);
+                } else if !hold {
+                    self.finish(at);
+                }
+            }
+            Key::TalkUp => {
+                if hold {
+                    self.finish(at);
+                } else if let Some(st) = &mut self.recording {
+                    st.fresh = false;
+                }
+            }
+            Key::TalkAbort => {
+                if hold || self.recording.as_ref().is_some_and(|st| st.fresh) { self.cancel(); }
+            }
+            Key::Esc => self.cancel(),
+            Key::PasteLast => self.paste_last(),
+        }
+    }
+
+    fn on_timeout(&mut self) {
+        if let Some(st) = &mut self.recording {
+            self.next_level = Instant::now() + Duration::from_millis(40);
+            let _ = self.app.emit_to("capsule", "level", audio::level());
+            st.tick(&self.rec, &self.decoder);
+        } else if let Some((target, _)) = self.pending_orb.take() {
+            self.offer_ball(target);
+        }
+    }
+
+    fn offer_ball(&mut self, target: isize) {
+        if target != win::foreground() || !config::get().shake_ball || win::ORB.load(Ordering::Acquire) != 0 { return; }
+        let field = self.uia.as_ref().and_then(|u| {
+            let el = u.focused()?;
+            (u.probe(target).0 == Focus::Editable).then(|| win::field_id(&el)).flatten()
+        });
+        if target != win::foreground() || !self.rx.is_empty() { return; }
+        let id = show(&self.app, target, Capsule { state: CapsuleState::Ball, ..Default::default() });
+        self.ball = Some(Offer { id, window: target, field });
+    }
+
+    fn paste_last(&self) {
+        if self.recording.is_some() { return; }
+        let last = self.app.state::<Arc<Shared>>().last.lock().unwrap().clone();
+        if last.is_empty() {
+            show_toast(&self.app, win::foreground(), "还没有上一条听写记录", Duration::from_millis(1800));
+            return;
+        }
+        win::swallow_alt_menu_if_held();
+        let target = win::foreground();
+        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", false, None, false);
+    }
+
+    fn start(&mut self, pressed: Instant, offer: Option<Offer>, from_ball: bool) {
+        self.recording = self.open(pressed, offer, from_ball);
+    }
+
+    /// 打开麦克风开始一段录音。输入框变了、开不了麦克风、焦点在密码框时出提示，返回 None。
+    fn open(&self, pressed: Instant, offer: Option<Offer>, from_ball: bool) -> Option<Recording> {
+        let app = &self.app;
         win::swallow_alt_menu_if_held();
         learn::finish_watch();
         if let Some(o) = &offer { win::return_overlay_focus(o.window); }
@@ -688,371 +953,264 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let cfg = config::get();
         let field = offer.as_ref().and_then(|o| o.field.clone());
         if offer.as_ref().is_some_and(|o| o.window != near)
-            || field.as_ref().is_some_and(|id| uia.as_ref().and_then(win::Uia::field_id).as_ref() != Some(id)) {
+            || field.as_ref().is_some_and(|id| self.uia.as_ref().and_then(win::Uia::field_id).as_ref() != Some(id)) {
             let g = show(app, near, Capsule { state: CapsuleState::Error, text: "输入框已变化".into(), note: "no-copy".into() });
             hide_later(app, g, Duration::from_secs(2));
             return None;
         }
-        match rec.start(&cfg) {
-            Ok(mic_name) => {
-                let opened = Instant::now();
-                let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-                let busy = win::Busy::hold();
-                if uia.as_ref().is_some_and(|u| u.probe(near).0 == Focus::Password) {
-                    let _ = rec.stop_raw();
-                    drop(busy);
-                    show_toast(app, near, "密码框不录入", Duration::from_secs(2));
-                    return None;
-                }
-                let screen = if cfg.mode == Mode::Deep { context::capture(near) } else { Default::default() };
-                show_overlay(
-                    app,
-                    near,
-                    Capsule { state: CapsuleState::Listening, ..Default::default() },
-                );
-                Some(Recording {
-                    busy, started, raw_parts: Vec::new(),
-                    target: near, field, from_ball,
-                    screen,
-                    id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
-                    diag: cfg.keep_history && diag_dir(app).is_some(),
-                    cfg,
-                    defer_tail: false,
-                    t0: opened,
-                    mic_open_ms: opened.duration_since(pressed).as_millis(),
-                    fresh: true,
-                    seg_start: 0,
-                    pending: None,
-                    next_cut: opened + Duration::from_secs(audio::SEGMENT_SECONDS as u64),
-                    committed_aliased: Vec::new(),
-                    committed_hits: Vec::new(),
-                    mic_name,
-                    focus_app: win::exe_name(near),
-                    max_gain_db: 0.0,
-                    diag_rate: 0,
-                    diag_segs: Vec::new(),
-                    lead: 0,
-                    last_raw: String::new(),
-                })
-            }
+        let mic_name = match self.rec.start(&cfg) {
+            Ok(name) => name,
             Err(e) => {
-                let g = show(
-                    app,
-                    near,
-                    Capsule {
-                        state: CapsuleState::Error,
-                        text: e,
-                        note: "no-copy".into()
-                    },
-                );
+                let g = show(app, near, Capsule { state: CapsuleState::Error, text: e, note: "no-copy".into() });
                 hide_later(app, g, Duration::from_secs(3));
-                None
+                return None;
             }
+        };
+        let opened = Instant::now();
+        let mut st = Recording::new(cfg, near, opened);
+        if self.uia.as_ref().is_some_and(|u| u.probe(near).0 == Focus::Password) {
+            let _ = self.rec.stop_raw();
+            drop(st);
+            show_toast(app, near, "密码框不录入", Duration::from_secs(2));
+            return None;
         }
-    };
+        if st.cfg.mode == Mode::Deep { st.screen = context::capture(near); }
+        show_overlay(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
+        st.field = field;
+        st.from_ball = from_ball;
+        st.diag = st.cfg.keep_history && diag_dir(app).is_some();
+        st.mic_open_ms = opened.duration_since(pressed).as_millis();
+        st.mic_name = mic_name;
+        st.focus_app = win::exe_name(near);
+        Some(st)
+    }
 
-    let cancel_recording = |rec: &audio::Recorder, app: &AppHandle, recording: &mut Option<Recording>| {
-        if let Some(st) = recording.take() {
-            st.screen.stop();
-            win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
-            log_keys(app, "取消");
-            let _ = rec.stop_raw();
-            hide(app);
+    fn cancel(&mut self) {
+        let Some(st) = self.recording.take() else { return };
+        st.screen.stop();
+        win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        log_keys(&self.app, "取消");
+        let _ = self.rec.stop_raw();
+        hide(&self.app);
+    }
+
+    /// 结束录音：停麦克风、识别尾段、整理、交付、记录。任一步被取消或没有内容就收起胶囊或出提示；
+    /// 每个出口丢掉 `st` 时都会放下 `BUSY`。
+    fn finish(&mut self, released: Instant) {
+        let Some(mut st) = self.recording.take() else { return };
+        let mut control = Finishing { events: &self.rx, esc_raw: st.cfg.esc_raw, raw: false };
+        let Some(mut stopped) = self.stop(&mut st, released, &mut control) else { return };
+        let Some((faithful, asr_ms)) = self.transcribe_tail(&mut st, &mut stopped, &mut control) else { return };
+        let Ok(mut polished) = self.polish(&st, &faithful, &mut control) else { return hide(&self.app) };
+        // 交付前最后看一眼：整理期间按的 Esc、取消也算。
+        for event in self.rx.try_iter() {
+            if control.handle(event).is_err() { return hide(&self.app); }
         }
-    };
+        if control.raw && polished.text != faithful {
+            polished.text = faithful.clone();
+            polished.toast = "已用识别原文".into();
+            polished.guard_reasons.clear();
+        }
+        let t_deliver = Instant::now();
+        let (how, focus) = deliver_final(
+            &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
+            st.cfg.learn, st.field.as_deref(), st.from_ball,
+        );
+        // 交付完就算处理完，后面写历史和日志时热键、悬浮球、Typeless 同步已经可以用。
+        st.busy = None;
+        if how == "blocked:password" { return; }
+        *self.app.state::<Arc<Shared>>().last.lock().unwrap() = polished.text.clone();
+        let done = Delivered { how, focus, asr_ms, esc_raw: control.raw, released, t_deliver };
+        self.record(st, stopped, faithful, polished, done);
+    }
 
-    let finish_recording = |mut st: Recording,
-                            released: Instant,
-                            rec: &audio::Recorder,
-                            rx: &mpsc::Receiver<Ev>,
-                            app: &AppHandle,
-                            uia: Option<&win::Uia>| {
+    /// 松键以后：先切处理态，多录 70ms 尾音，关麦克风，等还在识别的那一段，切出尾段。
+    fn stop(&self, st: &mut Recording, released: Instant, control: &mut Finishing) -> Option<Stopped> {
+        let app = &self.app;
         win::swallow_alt_menu_if_held();
         st.screen.stop();
         // Typeless 在后台跟录：它的结果晚几秒才到，拦下它那次粘贴（长录音它更慢，多给些时间）。
         win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
         log_keys(app, "结束");
-        let cfg = st.cfg.clone();
         let held = released.saturating_duration_since(st.t0);
-        let target = st.target;
-        win::return_overlay_focus(target);
-
-        let no_segments = st.committed_aliased.is_empty();
-        let test_wav = cfg!(debug_assertions) && std::env::var_os("VALLEY_TEST_WAV").is_some();
+        win::return_overlay_focus(st.target);
 
         // 按住模式误触秒松：不等尾音，立即关闭。
-        if !test_wav && no_segments && cfg.trigger == Trigger::Hold && held < MIN_HOLD {
-            let _ = rec.stop_raw();
+        if st.committed_aliased.is_empty() && st.cfg.trigger == Trigger::Hold && held < MIN_HOLD {
+            let _ = self.rec.stop_raw();
             hide(app);
-            return;
+            return None;
         }
 
         // 先切处理态给用户即时反馈，同时多留 70ms 尾音防止最后一个字被截断。
-        let note = if decoder.ready() {
-            ""
-        } else {
-            "识别模型装载中"
-        };
-        show(
-            app,
-            target,
-            Capsule {
-                state: CapsuleState::Working,
-                note: note.into(),
-                ..Default::default()
-            },
-        );
-        let mut control = Finishing { events: rx, esc_raw: cfg.esc_raw, raw: false };
-        if !test_wav && control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
-            let _ = rec.stop_raw();
+        let note = if self.decoder.ready() { "" } else { "识别模型装载中" };
+        show(app, st.target, Capsule { state: CapsuleState::Working, note: note.into(), ..Default::default() });
+        if control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
+            let _ = self.rec.stop_raw();
             hide(app);
-            return;
+            return None;
         }
 
         // 在等待分段结果之前关闭麦克风并固定尾音边界，不把推理耗时录进下一段。
-        let (all_raw, rate, base, mut prefix) = rec.stop_buffer();
+        let (all_raw, rate, base, prefix) = self.rec.stop_buffer();
         let capture_ms = released.elapsed().as_millis();
-        let abort = || hide(app);
         let t_pending = Instant::now();
         if let Some(pending) = st.pending.take() {
             match control.decode(&pending) {
                 Ok(result) => st.commit_segment(result, pending.consumed),
-                Err(_) => return abort(),
+                Err(Cancelled) => {
+                    hide(app);
+                    return None;
+                }
             }
         }
         let segment_wait_ms = t_pending.elapsed().as_millis();
-        let no_segments = st.committed_aliased.is_empty();
 
-        // 尾段同样带上前一段末尾，识别后去掉重复（见 text::drop_overlap）。
-        let committed_at = st.seg_start.saturating_sub(base).min(all_raw.len());
-        let tail_lead = if st.seg_start > 0 && !no_segments { audio::overlap_samples(rate).min(committed_at) } else { 0 };
-        let remaining = &all_raw[committed_at - tail_lead..];
-        let mut test_override = false;
-        let tail_16k = if test_wav {
-            if let Ok(b) = std::fs::read(std::env::temp_dir().join("valley-test-input.wav")) {
-                test_override = true;
-                b.get(44..)
-                    .unwrap_or_default()
-                    .chunks_exact(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                    .collect::<Vec<f32>>()
-            } else {
-                audio::resample(remaining, rate)
-            }
-        } else {
-            audio::resample(remaining, rate)
-        };
-
-        let total_audio_s = if test_override {
-            tail_16k.len() as f64 / 16000.0
-        } else {
-            (base + all_raw.len()) as f64 / rate.max(1) as f64
-        };
-        if cfg!(debug_assertions) {
-            let full_16k = if test_override {
-                tail_16k.clone()
-            } else {
-                audio::resample(&all_raw, rate)
-            };
-            dump_wav(&full_16k);
-        }
-        let mut saved_audio = if !test_override && st.diag {
-            Some((all_raw, rate))
-        } else {
-            drop(all_raw);
-            None
-        };
-
-        if !test_override && no_segments && st.seg_start == 0 && tail_16k.len() < 4800 {
+        let (from, tail_lead) = st.tail_start(base, all_raw.len(), rate);
+        let tail_16k = audio::resample(&all_raw[from..], rate);
+        let total_audio_s = (base + all_raw.len()) as f64 / rate.max(1) as f64;
+        let saved_audio = st.diag.then_some(all_raw);
+        if st.committed_aliased.is_empty() && st.seg_start == 0 && tail_16k.len() < 4800 {
             hide(app);
-            return;
+            return None;
         }
-        let stop_ms = released.elapsed().as_millis();
+        Some(Stopped {
+            tail_16k, tail_lead, rate, total_audio_s, saved_audio, prefix,
+            capture_ms, segment_wait_ms, stop_ms: released.elapsed().as_millis(),
+        })
+    }
 
-        let style = ASR_STYLE;
-        let mut asr_ms = 0u64;
-        let mut tail_aliased = String::new();
-        let mut tail_hits: Vec<String> = Vec::new();
-
-        let request = [st.id, st.seg_start as u64];
-        let tail = if tail_16k.is_empty() {
+    /// 识别尾段，和前面各段拼成忠实成品，返回它和尾段识别耗时。失败或没听到说话时出提示，返回 None。
+    fn transcribe_tail(&self, st: &mut Recording, stopped: &mut Stopped, control: &mut Finishing) -> Option<(String, u64)> {
+        let app = &self.app;
+        let tail = if stopped.tail_16k.is_empty() {
             Ok(None)
         } else {
-            let pending = decoder.submit(tail_16k, 16000, style, request);
+            let samples = std::mem::take(&mut stopped.tail_16k);
+            let pending = self.decoder.submit(samples, 16000, ASR_STYLE, [st.id, st.seg_start as u64]);
             match control.decode(&pending) {
                 Ok(result) => result,
-                Err(_) => return abort(),
+                Err(Cancelled) => {
+                    hide(app);
+                    return None;
+                }
             }
         };
-        let mut failure = None;
+        let mut asr_ms = 0;
         match tail {
             Ok(Some(piece)) => {
                 asr_ms = piece.ms;
-                st.max_gain_db = st.max_gain_db.max(piece.gain_db);
-                let seg = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0 && !test_override));
-                // 历史里的识别原文和前面各段一样记去掉重叠后的（以前尾段带着和上一段重复的约 1.2 秒）。
-                if cfg.keep_history { st.raw_parts.push(seg.raw.clone()); }
-                (tail_aliased, tail_hits) = (seg.aliased, seg.hits);
-                if st.diag || cfg.keep_history {
-                    let r = rate.max(1) as f64;
-                    st.diag_segs.push(serde_json::json!({
-                        "kind": "tail",
-                        "start_s": ((st.seg_start as f64 / r) * 100.0).round() / 100.0,
-                        "end_s": (total_audio_s * 100.0).round() / 100.0,
-                        "asr_ms": piece.ms,
-                        "gain_db": (piece.gain_db * 10.0).round() / 10.0,
-                        "raw_asr": piece.text,
-                        "aliased": tail_aliased,
-                    }));
-                }
+                st.diag_rate = stopped.rate;
+                st.commit_tail(piece, stopped.tail_lead > 0, stopped.total_audio_s);
             }
             Ok(None) => {}
-            Err(error) => failure = Some(error),
+            Err(error) => {
+                let partial = text::join_parts(&st.committed_aliased);
+                let message = if partial.is_empty() {
+                    Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
+                } else {
+                    *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
+                    Capsule { state: CapsuleState::Card, text: partial, note: "末段识别失败，以下仅为已识别部分".into() }
+                };
+                let g = show(app, st.target, message);
+                hide_later(app, g, Duration::from_secs(12));
+                return None;
+            }
         }
-
-        if let Some(error) = failure {
-            let partial = text::join_parts(&st.committed_aliased);
-            let message = if partial.is_empty() {
-                Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
-            } else {
-                *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
-                Capsule { state: CapsuleState::Card, text: partial, note: "末段识别失败，以下仅为已识别部分".into() }
-            };
-            let g = show(app, target, message);
-            hide_later(app, g, Duration::from_secs(12));
-            return;
-        }
-        let mut all_aliased_parts = st.committed_aliased;
-        if !tail_aliased.trim().is_empty() {
-            all_aliased_parts.push(tail_aliased.clone());
-        }
-        let joined_aliased = text::join_parts(&all_aliased_parts);
-        if joined_aliased.trim().is_empty() {
-            let g = show(
-                app,
-                target,
-                Capsule {
-                    state: CapsuleState::Error,
-                    text: "没有听到说话".into(),
-                    ..Default::default()
-                },
-            );
+        let faithful = text::join_parts(&st.committed_aliased);
+        if faithful.trim().is_empty() {
+            let g = show(app, st.target, Capsule { state: CapsuleState::Error, text: "没有听到说话".into(), ..Default::default() });
             hide_later(app, g, Duration::from_millis(1500));
-            return;
+            return None;
         }
+        Some((faithful, asr_ms))
+    }
 
-        // 整理（mode = "deep"）：整段加音近候选词和屏幕文字一次发给云端。没配 API 或请求失败时退回原话并提示。
-        let t_polish = Instant::now();
-        let mut final_text = joined_aliased.clone();
-        let mut extra_toast = String::new();
-        let mut guard_reasons: Vec<String> = Vec::new();
-        let mut deep_usage: Option<polish::ApiUsage> = None;
-        let mut diag_polish: Vec<polish::ChunkTrace> = Vec::new();
-        let mut all_terms_hit: Vec<String> = st.committed_hits.clone();
-        for term in &tail_hits {
-            if !all_terms_hit.contains(term) {
-                all_terms_hit.push(term.clone());
-            }
-        }
-        let mut all_terms_candidates: Vec<String> = Vec::new();
-        let all_screen_terms: Vec<String> = Vec::new();
-
-        if !control.raw && cfg.mode == Mode::Deep {
-            show(
-                app,
-                target,
-                Capsule {
-                    state: CapsuleState::Working,
-                    note: "整理中".into(),
-                    ..Default::default()
-                },
-            );
+    /// 整理模式：整段加音近候选词和屏幕文字一次发给云端。没配 API 或请求失败时退回原话并提示。
+    /// 忠实模式、处理中按过 Esc 用原文时原样返回。被取消返回 Err。
+    fn polish(&self, st: &Recording, faithful: &str, control: &mut Finishing) -> Result<Polished, Cancelled> {
+        let started = Instant::now();
+        let mut out = Polished {
+            text: faithful.to_owned(),
+            toast: String::new(),
+            guard_reasons: Vec::new(),
+            usage: None,
+            chunks: Vec::new(),
+            candidates: Vec::new(),
+            ms: 0,
+        };
+        if !control.raw && st.cfg.mode == Mode::Deep {
+            show(&self.app, st.target, Capsule { state: CapsuleState::Working, note: "整理中".into(), ..Default::default() });
             let (ptx, prx) = mpsc::bounded(1);
-            let src_clone = joined_aliased.clone();
-            let mut hits = st.committed_hits;
-            for term in tail_hits {
-                if !hits.contains(&term) { hits.push(term); }
-            }
-            let cfg_clone = cfg.clone();
+            let src = faithful.to_owned();
+            let hits = st.committed_hits.clone();
+            let api = st.cfg.deep_api();
             // 屏幕文字一起发给 DeepSeek 纠错（2026-12-15 A/B 差别很大）。短句松键时后台可能还没读完，最多再等 400 ms。
             let until = Instant::now() + Duration::from_millis(400);
             while st.screen.get().is_none() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
             // 屏幕长了按和这次口述的相关度挑行（valley_text::screen::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
-            let screen_text = st.screen.get().map(|_| st.screen.deep_for(&src_clone)).unwrap_or_default();
+            let screen_text = st.screen.get().map(|_| st.screen.deep_for(&src)).unwrap_or_default();
             std::thread::Builder::new()
                 .name("polish-deep".into())
                 .spawn(move || {
-                    let api = cfg_clone.deep_api();
-                    let candidates = if api.ready() { dict::with(|d| pipeline::terms(d, &src_clone)) } else { Vec::new() };
-                    let _ = ptx.send(pipeline::deep(&api, &src_clone, &hits, &candidates, &screen_text));
+                    let candidates = if api.ready() { dict::with(|d| pipeline::terms(d, &src)) } else { Vec::new() };
+                    let _ = ptx.send(pipeline::deep(&api, &src, &hits, &candidates, &screen_text));
                 })
                 .ok();
-
-            match control.wait(&prx, true) {
-                Ok(Some((out, usage))) => {
-                    deep_usage = usage;
-                    final_text = out.text.clone();
-                    guard_reasons = out.guard_reasons;
-                    for t in &out.terms_candidates {
-                        if !all_terms_candidates.contains(t) { all_terms_candidates.push(t.clone()); }
+            match control.wait(&prx, true)? {
+                Some((res, usage)) => {
+                    out.usage = usage;
+                    out.text = res.text;
+                    out.guard_reasons = res.guard_reasons;
+                    for t in res.terms_candidates {
+                        if !out.candidates.contains(&t) { out.candidates.push(t); }
                     }
-                    if st.diag || cfg.keep_history {
-                        diag_polish.extend(out.chunks);
-                    }
-                    if out.used_fallback && !out.note.is_empty() {
-                        extra_toast = out.note;
-                    }
+                    if st.diag || st.cfg.keep_history { out.chunks = res.chunks; }
+                    if res.used_fallback && !res.note.is_empty() { out.toast = res.note; }
                 }
-                Ok(None) if control.raw => extra_toast = "已用识别原文".into(),
-                Ok(None) => {}
-                Err(_) => return abort(),
+                None if control.raw => out.toast = "已用识别原文".into(),
+                None => {}
             }
         }
-        let polish_ms = t_polish.elapsed().as_millis();
+        out.ms = started.elapsed().as_millis();
+        Ok(out)
+    }
 
-        for event in rx.try_iter() {
-            if control.handle(event).is_err() { return abort(); }
-        }
-        if control.raw && final_text != joined_aliased {
-            final_text = joined_aliased.clone();
-            extra_toast = "已用识别原文".into();
-            guard_reasons.clear();
-        }
-        let t_deliver = Instant::now();
-        let (how, focus_desc) =
-            deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball);
-        // 交付完就算处理完，后面写历史和日志时热键、悬浮球已经可以用。
-        drop(st.busy);
-        if how == "blocked:password" { return; }
-        *app.state::<Arc<Shared>>().last.lock().unwrap() = final_text.clone();
+    /// 交付以后：写历史、诊断原音、延迟日志，不再碰胶囊。
+    fn record(&self, st: Recording, mut stopped: Stopped, faithful: String, p: Polished, d: Delivered) {
+        let app = &self.app;
+        let cfg = &st.cfg;
+        let audio_s = (stopped.total_audio_s * 100.0).round() / 100.0;
+        let gain_db = (st.max_gain_db * 10.0).round() / 10.0;
+        let no_screen_terms: [String; 0] = [];
 
         // 诊断原音的重采样和写盘放到后台，历史记录先出现（最长 180 秒的音频要几十到上百毫秒）。
         let diag_job = (st.diag && config::get().keep_history).then(|| diag_dir(app)).flatten().map(|dir| {
-            let audio = saved_audio.take().filter(|_| total_audio_s <= 180.0);
+            let audio = stopped.saved_audio.take().filter(|_| stopped.total_audio_s <= 180.0);
             let report = serde_json::json!({
                 "session": st.id,
                 "app_rev": env!("VALLEY_GIT_REV"),
                 "mode": cfg.mode,
                 "mic": st.mic_name,
                 "focus_app": st.focus_app,
-                "rate": rate,
-                "audio_s": (total_audio_s * 100.0).round() / 100.0,
+                "rate": stopped.rate,
+                "audio_s": audio_s,
                 "early_reused": false,
                 "segments": st.diag_segs,
-                "joined_aliased": joined_aliased,
-                "terms_hit": all_terms_hit,
-                "terms_candidates": all_terms_candidates,
-                "screen_terms": all_screen_terms,
-                "polish_chunks": diag_polish,
-                "final_text": final_text,
-                "guard": guard_reasons,
+                "joined_aliased": faithful,
+                "terms_hit": st.committed_hits,
+                "terms_candidates": p.candidates,
+                "screen_terms": no_screen_terms,
+                "polish_chunks": p.chunks,
+                "final_text": p.text,
+                "guard": p.guard_reasons,
             });
-            (dir, audio, std::mem::take(&mut prefix), report)
+            (dir, audio, std::mem::take(&mut stopped.prefix), report)
         });
 
-        if !test_override && cfg.keep_history && config::get().keep_history {
+        if cfg.keep_history && config::get().keep_history {
             let prompt_ver = if cfg.mode == Mode::Deep { polish::DEEP_PROMPT_VER } else { "faithful-v1" };
             let meta = serde_json::json!({
                 "app_rev": env!("VALLEY_GIT_REV"),
@@ -1061,39 +1219,40 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 "mode": cfg.mode,
                 "mic": st.mic_name,
                 "focus_app": st.focus_app,
-                "audio_s": (total_audio_s * 100.0).round() / 100.0,
-                "asr_ms": asr_ms,
-                "polish_ms": polish_ms,
-                "total_ms": released.elapsed().as_millis(),
-                "gain_db": (st.max_gain_db * 10.0).round() / 10.0,
+                "audio_s": audio_s,
+                "asr_ms": d.asr_ms,
+                "polish_ms": p.ms,
+                "total_ms": d.released.elapsed().as_millis(),
+                "gain_db": gain_db,
                 "early_reused": false,
-                "esc_raw": control.raw,
+                "esc_raw": d.esc_raw,
                 "segments": st.diag_segs,
-                "terms_hit": all_terms_hit,
-                "terms_candidates": all_terms_candidates,
-                "screen_terms": all_screen_terms,
+                "terms_hit": st.committed_hits,
+                "terms_candidates": p.candidates,
+                "screen_terms": no_screen_terms,
                 "screen_chars": st.screen.get().map(|s| s.chars),
                 "screen_ms": st.screen.get().map(|s| s.ms),
                 "screen_reads": st.screen.get().map(|s| s.reads),
-                "polish_chunks": diag_polish,
-                "guard_reasons": guard_reasons,
-                "deep_usage": deep_usage,
+                "polish_chunks": p.chunks,
+                "guard_reasons": p.guard_reasons,
+                "deep_usage": p.usage,
             });
             history::save(app.clone(), history::Dictation {
                 started: st.started,
-                ms: (total_audio_s * 1000.0).round() as i64,
+                ms: (stopped.total_audio_s * 1000.0).round() as i64,
                 mode: cfg.mode.as_str().into(),
                 raw: st.raw_parts.join(""),
-                draft: joined_aliased,
-                text: final_text.clone(),
+                draft: faithful,
+                text: p.text.clone(),
                 meta_json: meta.to_string(),
             });
         }
         if let Some((dir, audio, mut prefix, report)) = diag_job {
+            let rate = stopped.rate;
             let _ = std::thread::Builder::new().name("diag-write".into()).spawn(move || {
                 let _ = std::fs::create_dir_all(&dir);
-                if let Some((raw, r)) = audio {
-                    prefix.extend(audio::resample(&raw, r));
+                if let Some(raw) = audio {
+                    prefix.extend(audio::resample(&raw, rate));
                     write_wav(&dir.join("diag-last.wav"), &prefix);
                 }
                 if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
@@ -1105,185 +1264,28 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             app,
             serde_json::json!({
                 "session": st.id,
-                "segments": all_aliased_parts.len(),
+                "segments": st.committed_aliased.len(),
                 "screen_terms": st.screen.get().map(|s| s.terms.len()),
                 "recovered_tail": st.defer_tail,
-                "audio_s": (total_audio_s * 100.0).round() / 100.0,
+                "audio_s": audio_s,
                 "mic_open_ms": st.mic_open_ms,
                 "early_reused": false,
-                "capture_ms": capture_ms,
-                "segment_wait_ms": segment_wait_ms,
-                "stop_ms": stop_ms,
-                "asr_ms": asr_ms,
-                "polish_ms": polish_ms,
-                "deliver_ms": t_deliver.elapsed().as_millis(),
-                "total_ms": released.elapsed().as_millis(),
-                "chars": final_text.chars().count(),
-                "gain_db": (st.max_gain_db * 10.0).round() / 10.0,
+                "capture_ms": stopped.capture_ms,
+                "segment_wait_ms": stopped.segment_wait_ms,
+                "stop_ms": stopped.stop_ms,
+                "asr_ms": d.asr_ms,
+                "polish_ms": p.ms,
+                "deliver_ms": d.t_deliver.elapsed().as_millis(),
+                "total_ms": d.released.elapsed().as_millis(),
+                "chars": p.text.chars().count(),
+                "gain_db": gain_db,
                 "mode": cfg.mode,
                 "mic": st.mic_name,
-                "focus": focus_desc,
-                "how": how,
-                "guard": guard_reasons,
+                "focus": d.focus,
+                "how": d.how,
+                "guard": p.guard_reasons,
             }),
         );
-    };
-
-    // 非录音态永久等待事件，录音时才驱动 40ms 波形和 200ms 分段检查。
-    let mut next_level = Instant::now();
-    let mut ball: Option<Offer> = None;
-    let mut pending_orb: Option<(isize, Instant)> = None;
-    loop {
-        let incoming = if let Some(st) = &mut recording {
-            if let Some(pending) = st.pending.as_ref() {
-                // 一拿到分段结果便开始整理，不等下一次电平刷新。
-                mpsc::select_biased! {
-                    recv(rx) -> event => event.map_err(|_| RecvTimeoutError::Disconnected),
-                    recv(pending.rx) -> out => {
-                        let consumed = pending.consumed;
-                        st.pending = None;
-                        st.commit_segment(out.unwrap_or_else(|_| Err("识别线程已退出".into())), consumed);
-                        continue;
-                    },
-                    default(next_level.saturating_duration_since(Instant::now())) => Err(RecvTimeoutError::Timeout),
-                }
-            } else {
-                rx.recv_deadline(next_level)
-            }
-        } else if let Some((_, due)) = pending_orb {
-            rx.recv_deadline(due)
-        } else {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        };
-        match incoming {
-            Ok(ev) => match ev {
-                Ev::Hide(g) => {
-                    if g == app.state::<Arc<Shared>>().generation.load(Ordering::Acquire) { hide(&app); }
-                }
-                Ev::Learned(window, note) => {
-                    // 用户可能改完就切走了，提示跟着当前前台窗口出现；正在录音或有面板时不打扰。
-                    if recording.is_none() && win::ORB.load(Ordering::Acquire) == 0
-                        && app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
-                        let near = if window == win::foreground() { window } else { win::foreground() };
-                        show_learned_toast(&app, near, note);
-                    }
-                }
-                Ev::BallStart(at, id) => {
-                    if recording.is_some() || win::BUSY.load(Ordering::SeqCst) { continue; }
-                    if ball.as_ref().is_none_or(|b| b.id != id) { continue; }
-                    let offer = ball.take().unwrap();
-                    if id != app.state::<Arc<Shared>>().generation.load(Ordering::SeqCst) { continue; }
-                    if !config::get().shake_ball { hide(&app); continue; }
-                    pending_orb = None;
-                    recording = start_recording(&rec, &app, at, Some(offer), true);
-                    if let Some(st) = &mut recording {
-                        st.cfg.trigger = Trigger::Toggle;
-                        st.fresh = false;
-                    }
-                }
-                Ev::BallDismiss(id) => {
-                    if let Some(Offer { id: generation, .. }) = ball {
-                        if id != 0 && id != generation { continue; }
-                        ball = None;
-                        if generation == app.state::<Arc<Shared>>().generation.load(Ordering::SeqCst) {
-                            hide(&app);
-                        }
-                    }
-                }
-                Ev::CapsuleCancel => {
-                    if recording.is_some() {
-                        cancel_recording(&rec, &app, &mut recording);
-                    } else {
-                        hide(&app);
-                    }
-                }
-                Ev::CapsuleDone(at) => {
-                    if let Some(st) = recording.take() {
-                        finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
-                    }
-                }
-                Ev::Key(k, at) => {
-                    trace!("按键 {k:?}");
-                    let hold = recording.as_ref().map(|st| st.cfg.trigger == Trigger::Hold)
-                        .unwrap_or_else(|| config::get().trigger == Trigger::Hold);
-                    match k {
-                        Key::Shake => {
-                            if recording.is_some() || win::BUSY.load(Ordering::SeqCst)
-                                || win::ORB.load(Ordering::Acquire) != 0 || at.elapsed() > Duration::from_millis(400) { continue; }
-                            let target = win::foreground();
-                            if config::get().shake_ball && app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
-                                pending_orb = Some((target, at + BALL_DELAY));
-                            }
-                        }
-                        Key::TalkDown => {
-                            pending_orb = None;
-                            ball = None;
-                            if recording.is_none() { win::ORB.store(0, Ordering::Release); }
-                            if hold {
-                                if recording.is_none() {
-                                    recording = start_recording(&rec, &app, at, None, false);
-                                }
-                            } else if let Some(st) = recording.take() {
-                                finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
-                            } else {
-                                recording = start_recording(&rec, &app, at, None, false);
-                            }
-                        }
-                        Key::TalkUp => {
-                            if hold {
-                                if let Some(st) = recording.take() {
-                                    finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
-                                }
-                            } else if let Some(ref mut st) = recording {
-                                st.fresh = false;
-                            }
-                        }
-                        Key::TalkAbort => {
-                            if hold {
-                                cancel_recording(&rec, &app, &mut recording);
-                            } else if recording.as_ref().is_some_and(|st| st.fresh) {
-                                cancel_recording(&rec, &app, &mut recording);
-                            }
-                        }
-                        Key::Esc => {
-                            if recording.is_some() {
-                                cancel_recording(&rec, &app, &mut recording);
-                            }
-                        }
-                        Key::PasteLast => {
-                            if recording.is_some() {
-                                continue;
-                            }
-                            let last = app.state::<Arc<Shared>>().last.lock().unwrap().clone();
-                            if last.is_empty() {
-                                show_toast(&app, win::foreground(), "还没有上一条听写记录", Duration::from_millis(1800));
-                                continue;
-                            }
-                            win::swallow_alt_menu_if_held();
-                            let target = win::foreground();
-                            let _ = deliver_final(&app, uia.as_ref(), target, &last, "", false, None, false);
-                        }
-                    }
-                }
-            },
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(st) = &mut recording {
-                    next_level = Instant::now() + Duration::from_millis(40);
-                    let _ = app.emit_to("capsule", "level", audio::level());
-                    st.tick(&rec, &decoder);
-                } else if let Some((target, _)) = pending_orb.take() {
-                    if target != win::foreground() || !config::get().shake_ball || win::ORB.load(Ordering::Acquire) != 0 { continue; }
-                    let field = uia.as_ref().and_then(|u| {
-                        let el = u.focused()?;
-                        (u.probe(target).0 == Focus::Editable).then(|| win::field_id(&el)).flatten()
-                    });
-                    if target != win::foreground() || !rx.is_empty() { continue; }
-                    let id = show(&app, target, Capsule { state: CapsuleState::Ball, ..Default::default() });
-                    ball = Some(Offer { id, window: target, field });
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
     }
 }
 
@@ -1620,18 +1622,7 @@ mod pipeline_tests {
     }
 
     fn empty_recording() -> Recording {
-        Recording {
-            busy: win::Busy::hold(), started: 0, raw_parts: Vec::new(),
-            target: 0, field: None, from_ball: false,
-            screen: Default::default(),
-            id: 1, cfg: config::Config::default(), t0: Instant::now(), fresh: false,
-            seg_start: 0, next_cut: Instant::now(), pending: None, defer_tail: false,
-            mic_open_ms: 0,
-            committed_aliased: vec![], committed_hits: vec![],
-            mic_name: String::new(), focus_app: String::new(), max_gain_db: 0.,
-            diag: false, diag_rate: 0, diag_segs: vec![],
-            lead: 0, last_raw: String::new(),
-        }
+        Recording::new(config::Config::default(), 0, Instant::now())
     }
 
     #[test]
@@ -1744,27 +1735,19 @@ mod pipeline_tests {
                 }
             }
             let (all_raw, base) = cap.stop();
-            let no_segments = st.committed_aliased.is_empty();
-            let committed_at = st.seg_start.saturating_sub(base).min(all_raw.len());
-            let tail_lead = if st.seg_start > 0 && !no_segments { audio::overlap_samples(16000).min(committed_at) } else { 0 };
+            let (from, tail_lead) = st.tail_start(base, all_raw.len(), 16000);
             let request = [st.id, st.seg_start as u64];
-            let mut parts = st.committed_aliased.clone();
-            let mut raw_parts = st.raw_parts.clone();
-            match decode_piece(&all_raw[committed_at - tail_lead..], |p| engine.transcribe(p, style, request)) {
+            match decode_piece(&all_raw[from..], |p| engine.transcribe(p, style, request)) {
                 Ok(Some(piece)) => {
                     pieces.push(serde_json::json!([piece.text, tail_lead > 0]));
                     asr_ms += piece.ms;
-                    let seg = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0));
-                    raw_parts.push(seg.raw);
-                    let aliased = seg.aliased;
-                    if !aliased.trim().is_empty() {
-                        parts.push(aliased);
-                    }
+                    st.commit_tail(piece, tail_lead > 0, 0.0);
                 }
                 Ok(None) => {}
                 Err(e) => error = Some(e),
             }
-            let faithful = text::join_parts(&parts);
+            let parts = &st.committed_aliased;
+            let faithful = text::join_parts(parts);
             let terms = dict::with(|d| pipeline::terms(d, &faithful));
             println!("{wav}: {} 段 {faithful}", parts.len());
             lines.push(serde_json::json!({
@@ -1772,7 +1755,7 @@ mod pipeline_tests {
                 "segments": parts.len(),
                 "defer_tail": st.defer_tail,
                 "error": error,
-                "raw": raw_parts.join(""),
+                "raw": st.raw_parts.join(""),
                 "faithful": faithful,
                 "terms": terms,
                 "pieces": pieces,
