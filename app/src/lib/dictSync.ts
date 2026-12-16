@@ -2,7 +2,6 @@ import { useSyncExternalStore } from 'react'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { invoke } from '@tauri-apps/api/core'
 import source from '@/data/typeless-dictionary.json'
-import seed from '@/data/seed-aliases.json'
 import { triage } from '@/lib/triage'
 import { isTauri } from '@/lib/config'
 
@@ -42,9 +41,6 @@ export function useDecisions() {
   return useSyncExternalStore(subscribe, () => snapshot)
 }
 
-/** 常被写歪的写法（seed-aliases.json），永远生效。 */
-export const SEED_ENTRIES: AliasEntry[] = seed.entries
-
 /** 迁移和展示共用一份分拣结果。新版词典直接打开听写页时无需计算。 */
 export function dictionaryItems(canonical: DictionaryDecisions['canonical']) {
   base ??= triage(source.entries.map(e => e.term))
@@ -59,7 +55,6 @@ export function buildActiveEntries(d: DictionaryDecisions): AliasEntry[] {
   return dictionaryItems(d.canonical)
     .filter((it) => (it.pile === 'review' ? d.accept[it.id] === true : true))
     .map((it) => ({ canonical: it.canonical, aliases: it.aliases }))
-    .concat(SEED_ENTRIES)
 }
 
 async function persist(decisions: DictionaryDecisions) {
@@ -83,6 +78,8 @@ async function initialize() {
   const saved = isTauri() ? await invoke<DictionaryDecisions | null>('get_decisions') : null
   if (saved) {
     publish(saved)
+    // 旧版把内置别名也拼进了词条；空闲时按当前分拣重推一次，后端没变化就不写盘。
+    requestIdleCallback(() => { void updateDecisions(d => ({ ...d })) })
     return
   }
   const raw = localStorage.getItem(key)

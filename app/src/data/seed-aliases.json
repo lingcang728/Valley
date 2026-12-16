@@ -1,5 +1,5 @@
 {
-  "_说明": "常被识别写歪的写法与个人高频专名，和 Typeless 迁出的词典合在一起生效。新加词放这里，不要改 typeless-dictionary.json。",
+  "_说明": "常被识别写歪的写法（entries）和中文语境词组（context：原文出现任一 triggers，就把 terms 放进整理的 <terms>）。这里是程序自带的默认值：山谷第一次启动时写进数据目录 vocab.json，之后以数据目录那份为准，改完重启山谷生效。不要改 typeless-dictionary.json。",
   "entries": [
     {
       "canonical": "Typeless",

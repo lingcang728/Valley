@@ -1,7 +1,7 @@
 //! 个人词典的匹配与召回（纯计算，不读写文件、不放全局状态）：
 //! - 别名匹配器：按首字符建哈希索引（O(N) 而非 O(N×M)），拉丁整词不分大小写、空格/连字符/下划线可有可无、中文按子串、同位置取最长。
 //! - 读音/音近候选检索（candidates_for）：为没有词表提示的 Cohere 识别原文召回词典中读音/拼写相近的术语，作为 `<terms>` 交给云端整理结合上下文纠正。
-//! - `Dict`：词典 + 学到的词 + 内置别名（seed-aliases.json）合成的一份，`valley` 和评测都用它。
+//! - `Dict`：词典 + 学到的词 + `Vocab`（内置别名和语境词组，数据目录 vocab.json）合成的一份，`valley` 和评测都用它。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -401,7 +401,7 @@ pub struct ContextGroup {
     pub terms: Vec<String>,
 }
 
-/// 内置别名（常被写歪的写法）和语境词组，默认值是 `app/src/data/seed-aliases.json`。
+/// 内置别名（常被写歪的写法）和语境词组。生效的是数据目录的 `vocab.json`，程序自带的默认值是 `app/src/data/seed-aliases.json`。
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Vocab {
@@ -500,22 +500,21 @@ pub struct Dict {
 
 impl Dict {
     /// 合并顺序：学到的词 → 分拣后的词条 → 内置别名（只补还没有的写法，保留学词和用户指定写法的优先级）。
-    pub fn build(base: &[AliasEntry], learned: &LearnedStore) -> Self {
+    pub fn build(base: &[AliasEntry], learned: &LearnedStore, vocab: &Vocab) -> Self {
         let mut all = learned.learned.iter().map(|l| AliasEntry {
             canonical: l.canonical.clone(), aliases: l.aliases.clone(),
         }).collect::<Vec<_>>();
         all.extend(base.iter().cloned());
-        let vocab = Vocab::builtin();
-        for mut entry in vocab.entries {
+        for mut entry in vocab.entries.iter().cloned() {
             entry.aliases.retain(|alias| !all.iter().any(|e| e.aliases.contains(alias)));
             if !entry.aliases.is_empty() || !all.iter().any(|e| e.canonical == entry.canonical) {
                 all.push(entry);
             }
         }
-        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context }
+        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
     }
 
-    /// 从数据目录读 `dictionary-v2.json` 和 `learned.json`，文件不存在当空。
+    /// 从数据目录读 `dictionary-v2.json`、`learned.json` 和 `vocab.json`；前两个不存在当空，`vocab.json` 不存在用程序自带的默认值。
     pub fn load(dir: &Path) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct DictionaryFile { entries: Vec<AliasEntry> }
@@ -536,7 +535,11 @@ impl Dict {
             Some(data) => serde_json::from_slice(&data).map_err(|_| parse("learned.json", &data))?,
             None => LearnedStore::default(),
         };
-        Ok(Self::build(&base, &learned))
+        let vocab = match read("vocab.json")? {
+            Some(data) => serde_json::from_slice(&data).map_err(|_| parse("vocab.json", &data))?,
+            None => Vocab::builtin(),
+        };
+        Ok(Self::build(&base, &learned, &vocab))
     }
 
     /// 只换学词待确认建议，不重建匹配器。
@@ -746,6 +749,29 @@ mod tests {
         // 纯英文词边界精确命中
         let en = super::mistake_hints_for("打开 zap 应用", &live, 4);
         assert_eq!(en, vec!["zap→Zepp"]);
+    }
+
+    #[test]
+    fn vocab_file_replaces_builtin_without_rebuild() {
+        let dir = std::env::temp_dir().join(format!("valley-vocab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut vocab = Vocab::builtin();
+        vocab.entries.push(AliasEntry { canonical: "山谷Valley".into(), aliases: vec!["山谷测试误听".into()] });
+        vocab.context = vec![ContextGroup { triggers: vec!["测试触发".into()], terms: vec!["测试词".into()] }];
+        std::fs::write(dir.join("vocab.json"), serde_json::to_vec(&vocab).unwrap()).unwrap();
+        let dict = Dict::load(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+        let dict = dict.unwrap();
+        assert_eq!(dict.apply("打开山谷测试误听").0, "打开山谷Valley");
+        assert!(dict.candidates_for("测试触发一下", 8).contains(&"测试词".to_owned()));
+        // 语境词组整份换成文件里的，自带的那几组不再生效
+        assert!(!dict.candidates_for("山谷录音", 8).contains(&"Typeless".to_owned()));
+        // 目录里没有 vocab.json 就用自带的默认值
+        let empty = std::env::temp_dir().join(format!("valley-vocab-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let fallback = Dict::load(&empty);
+        std::fs::remove_dir_all(&empty).ok();
+        assert!(fallback.unwrap().candidates_for("山谷录音", 8).contains(&"Typeless".to_owned()));
     }
 
 }

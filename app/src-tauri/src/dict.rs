@@ -1,6 +1,7 @@
 //! 个人词典与纠错学习存储：
 //! - dictionary-v2.json：前端分拣页确认的词条和分拣决定，由前端同步过来。
 //! - learned.json：纠错学习产生的待确认建议和已学到的词（规则见 docs/decisions.md「学词」）。
+//! - vocab.json：内置别名和中文语境词组。第一次启动时按程序自带的默认值写一份，之后以它为准，手改后重启生效。
 //! - 别名匹配器：按首字符建哈希索引（O(N) 而非 O(N×M)），拉丁整词不分大小写、空格/连字符/下划线可有可无、中文按子串、同位置取最长。
 //! - 读音/音近候选检索（candidates_for）：为没有词表提示的 Cohere 识别原文召回词典中读音/拼写相近的术语，作为 `<terms>` 交给云端整理结合上下文纠正。
 
@@ -10,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub use valley_text::dict::{AliasEntry, Dict, LearnedEntry, LearnedStore, Matcher, PreviewPart, Suggestion};
+pub use valley_text::dict::{AliasEntry, Dict, LearnedEntry, LearnedStore, Matcher, PreviewPart, Suggestion, Vocab};
 pub use valley_text::phonetic::{levenshtein_ascii, norm_key, phonetic_skeleton};
 
 // ------------------------------------------------------------------ 全局状态与持久化
@@ -38,7 +39,7 @@ fn now_iso() -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Decisions {
     accept: HashMap<String, bool>,
     canonical: HashMap<String, String>,
@@ -50,18 +51,29 @@ struct DictionaryFile {
     decisions: Decisions,
 }
 
-#[derive(Default)]
 struct State {
     decisions: Option<Decisions>,
     load_error: Option<String>,
     base: Vec<AliasEntry>,
     learned: LearnedStore,
+    vocab: Vocab,
     dict: Dict,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let mut st = Self {
+            decisions: None, load_error: None, base: Vec::new(),
+            learned: LearnedStore::default(), vocab: Vocab::builtin(), dict: Dict::default(),
+        };
+        st.rebuild();
+        st
+    }
 }
 
 impl State {
     fn rebuild(&mut self) {
-        self.dict = Dict::build(&self.base, &self.learned);
+        self.dict = Dict::build(&self.base, &self.learned, &self.vocab);
     }
 }
 
@@ -87,10 +99,20 @@ pub fn init() {
             st.decisions = Some(file.decisions);
         }
         st.learned = read_json("learned.json")?.unwrap_or_default();
+        st.vocab = read_json("vocab.json")?.unwrap_or_else(Vocab::builtin);
         Ok(())
     })();
     st.load_error = loaded.err();
     st.rebuild();
+}
+
+/// 正式版启动时调用：数据目录里还没有 vocab.json 就按程序自带的默认值写一份。
+/// 不放进 `init`：黄金回放也调 `init`，不能往词典快照目录里写文件。
+pub fn write_default_vocab() -> Result<(), String> {
+    if crate::config::dir().join("vocab.json").exists() {
+        return Ok(());
+    }
+    replace_json("vocab.json", &Vocab::builtin())
 }
 
 // All writers hold STATE's write lock. Publish the in-memory version only
@@ -138,6 +160,9 @@ pub fn get_decisions() -> Result<Option<Decisions>, String> {
 pub fn set_dictionary(entries: Vec<AliasEntry>, decisions: Decisions) -> Result<(), String> {
     let mut st = cell().write().unwrap();
     st.ensure_loaded()?;
+    if st.base == entries && st.decisions.as_ref() == Some(&decisions) {
+        return Ok(());
+    }
     let file = DictionaryFile { entries, decisions };
     replace_json("dictionary-v2.json", &file)?;
     st.decisions = Some(file.decisions);

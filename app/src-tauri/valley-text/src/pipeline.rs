@@ -79,7 +79,7 @@ mod tests {
 
     #[test]
     fn faithful_drops_overlap_normalizes_and_aliases() {
-        let dict = Dict::build(&[AliasEntry { canonical: "VioRelay".into(), aliases: vec!["BioRelay".into()] }], &LearnedStore::default());
+        let dict = Dict::build(&[AliasEntry { canonical: "VioRelay".into(), aliases: vec!["BioRelay".into()] }], &LearnedStore::default(), &crate::dict::Vocab::builtin());
         let f = faithful(&dict, &[
             ("嗯，我们打开BioRelay看看效果".into(), false),
             ("看看效果怎么样".into(), true),
