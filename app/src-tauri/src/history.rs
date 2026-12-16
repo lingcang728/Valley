@@ -28,18 +28,33 @@ fn open(path: &Path) -> Result<Connection> {
     if version < PAIRS_VERSION {
         db.execute_batch(&format!("PRAGMA user_version={PAIRS_VERSION};"))?;
     }
-    let has_meta: bool = db
+    let columns: Vec<String> = db
         .prepare("PRAGMA table_info(entries)")?
         .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|r| r.ok())
-        .any(|c| c == "meta_json");
-    if !has_meta {
-        db.execute(
-            "ALTER TABLE entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
+        .collect::<rusqlite::Result<_>>()?;
+    // 同步字段：updated 是修改时间（毫秒），owner / device 是所属人和来源设备。
+    for (name, ddl) in [
+        ("meta_json", "meta_json TEXT NOT NULL DEFAULT ''"),
+        ("updated", "updated INTEGER NOT NULL DEFAULT 0"),
+        ("owner", "owner TEXT NOT NULL DEFAULT ''"),
+        ("device", "device TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !columns.iter().any(|c| c == name) {
+            db.execute(&format!("ALTER TABLE entries ADD COLUMN {ddl}"), [])?;
+            if name == "updated" {
+                db.execute("UPDATE entries SET updated=started+ms WHERE updated=0", [])?;
+            }
+        }
+    }
+    let (owner, device) = config::identity();
+    if !device.is_empty() {
+        db.execute("UPDATE entries SET owner=?1, device=?2 WHERE source='valley' AND device=''", [&owner, &device])?;
     }
     Ok(db)
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 fn database() -> Result<Connection> {
@@ -116,9 +131,10 @@ fn insert(db: &mut Connection, item: Dictation) -> Result<()> {
         return Err("记录为空".into());
     }
     let id = format!("v-{}", item.started);
+    let (owner, device) = config::identity();
     db.execute(
-        "INSERT OR REPLACE INTO entries(id,source,kind,started,ms,raw,draft,body,has_audio,meta_json)
-        VALUES(?1,'valley',?2,?3,?4,?5,?6,?7,0,?8)",
+        "INSERT OR REPLACE INTO entries(id,source,kind,started,ms,raw,draft,body,has_audio,meta_json,updated,owner,device)
+        VALUES(?1,'valley',?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11)",
         params![
             id,
             item.mode,
@@ -127,7 +143,10 @@ fn insert(db: &mut Connection, item: Dictation) -> Result<()> {
             item.raw,
             item.draft,
             item.text,
-            item.meta_json
+            item.meta_json,
+            now_ms(),
+            owner,
+            device
         ],
     )?;
     Ok(())
@@ -705,10 +724,15 @@ pub async fn history_download(app: AppHandle, id: String) -> std::result::Result
 }
 
 fn remove(db: &mut Connection, id: &str) -> Result<()> {
+    let (owner, device) = config::identity();
     let tx = db.transaction()?;
     tx.execute(
         "INSERT OR IGNORE INTO omitted SELECT id FROM entries WHERE id=?1 AND source='typeless'",
         [id],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO tombstones SELECT id,?2,?3,?4 FROM entries WHERE id=?1 AND source='valley'",
+        params![id, now_ms(), owner, device],
     )?;
     tx.execute("DELETE FROM entries WHERE id=?1", [id])?;
     tx.commit()?;

@@ -156,9 +156,10 @@ pub(super) fn import(db: &mut Connection, dir: &Path, full: bool) -> Result<usiz
             let mut omitted = tx.prepare_cached("SELECT 1 FROM omitted WHERE id=?1")?;
             let mut known_audio = tx.prepare_cached("SELECT has_audio FROM entries WHERE id=?1")?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO entries(id,source,kind,started,ms,body,has_audio)
-                VALUES(?1,'typeless',?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
-                started=excluded.started,ms=excluded.ms,body=excluded.body,has_audio=excluded.has_audio
+                "INSERT INTO entries(id,source,kind,started,ms,body,has_audio,updated)
+                VALUES(?1,'typeless',?2,?3,?4,?5,?6,?3+?4) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
+                started=excluded.started,ms=excluded.ms,body=excluded.body,has_audio=excluded.has_audio,
+                updated=CAST(unixepoch('subsec')*1000 AS INTEGER)
                 WHERE (kind,started,ms,body,has_audio)<>(excluded.kind,excluded.started,excluded.ms,excluded.body,excluded.has_audio)",
             )?;
             for row in batch {

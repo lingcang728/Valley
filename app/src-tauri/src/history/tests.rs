@@ -26,8 +26,39 @@ fn stores_text_and_meta_without_local_audio() -> Result<()> {
         assert!(p.items[0].meta_json.contains("tidy-v1"));
     }
     assert!(audio_bytes("v-10000").is_err());
+    let updated: i64 = db.query_row("SELECT updated FROM entries WHERE id='v-10000'", [], |r| r.get(0))?;
+    assert!(updated > 0);
     remove(&mut db, "v-10000")?;
     assert_eq!(list(&db, "valley", "", 0)?.total, 0);
+    // 删掉的山谷记录只留空白标记：编号和删除时间，正文不留
+    let (gone, at): (String, i64) = db.query_row("SELECT id,updated FROM tombstones", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!(gone, "v-10000");
+    assert!(at >= updated);
+    assert_eq!(db.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))?, 0);
+    Ok(())
+}
+
+#[test]
+fn old_database_gets_sync_columns() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("valley-history-old-{}.sqlite3", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Connection::open(&path)?;
+        db.execute_batch(
+            "CREATE TABLE entries(id TEXT PRIMARY KEY, source TEXT NOT NULL, kind TEXT NOT NULL,
+              started INTEGER NOT NULL, ms INTEGER NOT NULL, body TEXT NOT NULL, raw TEXT NOT NULL DEFAULT '',
+              draft TEXT NOT NULL DEFAULT '', has_audio INTEGER NOT NULL, approved_id TEXT);
+            INSERT INTO entries(id,source,kind,started,ms,body,has_audio) VALUES('v-5000','valley','deep',5000,1500,'旧记录',0);",
+        )?;
+    }
+    let result = (|| -> Result<(i64, String)> {
+        let db = open(&path)?;
+        Ok(db.query_row("SELECT updated,body FROM entries WHERE id='v-5000'", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    })();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    assert_eq!(result?, (6500, "旧记录".to_owned()));
     Ok(())
 }
 
