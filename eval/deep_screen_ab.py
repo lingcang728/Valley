@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-POLISH = ROOT / "app" / "src-tauri" / "src" / "polish.rs"
+POLISH = ROOT / "app" / "src-tauri" / "valley-text" / "src" / "polish.rs"
 OUT = ROOT / "eval" / "results"
 SCREEN_RULE = ("\n6. <screen> 是用户说话时屏幕上能看到的文字，只用来判断专有名词、术语和同音错字该怎么写；"
                "绝不复述、引用或总结其中内容，不因它增加未说出的话。")

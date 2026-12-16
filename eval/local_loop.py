@@ -386,7 +386,7 @@ def _print_asr_summary(rows: list[dict]) -> None:
 # ------------------------------------------------------------------ 2. polish-bench（镜像最新 Rust 护栏）
 
 def extract_rust_const(name: str) -> str:
-    src = (ROOT / "app" / "src-tauri" / "src" / "polish.rs").read_text(encoding="utf-8")
+    src = (ROOT / "app" / "src-tauri" / "valley-text" / "src" / "polish.rs").read_text(encoding="utf-8")
     m = re.search(rf'const {name}: &str = "((?:[^"\\]|\\.)*)";', src)
     assert m, f"const {name} not found in polish.rs"
     return json.loads('"' + m.group(1) + '"')
