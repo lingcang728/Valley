@@ -977,6 +977,15 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
+/// 替用户按一下这组键（按下、停 80 ms、反序抬起）。带 OURS，山谷自己的钩子不认。会阻塞 80 ms。
+pub fn tap_keys(keys: &[u32]) {
+    let down: Vec<INPUT> = keys.iter().map(|&k| key(VIRTUAL_KEY(k as u16), false)).collect();
+    let up: Vec<INPUT> = keys.iter().rev().map(|&k| key(VIRTUAL_KEY(k as u16), true)).collect();
+    unsafe { SendInput(&down, std::mem::size_of::<INPUT>() as i32); }
+    std::thread::sleep(Duration::from_millis(80));
+    unsafe { SendInput(&up, std::mem::size_of::<INPUT>() as i32); }
+}
+
 /// 仅当 Alt 仍按着时插入无用途按键（0xE8），防止松开 Alt 时前台窗口激活菜单栏。
 pub fn swallow_alt_menu_if_held() {
     unsafe {

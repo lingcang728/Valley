@@ -873,7 +873,7 @@ impl Controller {
                 }
             }
             Ev::CapsuleCancel => {
-                if self.recording.is_some() { self.cancel(); } else { hide(&self.app); }
+                if self.recording.is_some() { self.cancel(true); } else { hide(&self.app); }
             }
             Ev::CapsuleDone(at) => self.finish(at),
             Ev::Key(k, at) => self.on_key(k, at),
@@ -911,9 +911,9 @@ impl Controller {
                 }
             }
             Key::TalkAbort => {
-                if hold || self.recording.as_ref().is_some_and(|st| st.fresh) { self.cancel(); }
+                if hold || self.recording.as_ref().is_some_and(|st| st.fresh) { self.cancel(false); }
             }
-            Key::Esc => self.cancel(),
+            Key::Esc => self.cancel(true),
             Key::PasteLast => self.paste_last(),
         }
     }
@@ -998,10 +998,14 @@ impl Controller {
         Some(st)
     }
 
-    fn cancel(&mut self) {
+    /// `by_user`：用户按了 × 或 Esc（不是说话键带上了别的键）。
+    fn cancel(&mut self, by_user: bool) {
         let Some(st) = self.recording.take() else { return };
         st.screen.stop();
         typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        if by_user && !st.from_ball && st.cfg.trigger == Trigger::Toggle {
+            typeless::stop_recording(st.cfg.talk_keys.clone());
+        }
         log_keys(&self.app, "取消");
         let _ = self.rec.stop_raw();
         hide(&self.app);
