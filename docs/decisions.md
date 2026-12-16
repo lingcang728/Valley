@@ -47,6 +47,16 @@
 - **错音记忆停读并删除**（用户 2026-12-16 定）：后端不再读 `mistake-memory.json`，数据目录里的文件已备份后删除。整理时的 `<terms>` 仍带学词待确认建议（`learned.suggestions`）里在原文命中的「错→对」（`dict::candidates_for`）。
 - 个人用词表同音提示（`eval/vocab_hints.py`，第①层）2026-12-15 在 bench_ls200 实测无净收益（cer_core 27.27→27.86，好 14 条坏 13 条），不上线。
 
+## 用词数据与同步字段（阶段 4，2026-12-16）
+
+- **个人用词只剩数据目录里的三份**（`%APPDATA%\local.valley.voice\`）：`dictionary-v2.json`（前端分拣出的词条和分拣决定）、`learned.json`（学到的词和待确认建议）、`vocab.json`（内置别名和中文语境词组，用户 2026-12-16 定放数据目录）。`vocab.json` 第一次启动正式版时按程序自带的 `app/src/data/seed-aliases.json` 写一份，之后以数据目录那份为准；加一条误听改它、重启山谷生效，不用重新编译。语境词组（原文出现任一 `triggers` 就把 `terms` 放进 `<terms>`）原来写死在 Rust 里，现在是它的 `context` 段。旧 `dict.json` 不再读（文件留着）。前端不再打包别名表，也不再把它拼进推给后端的词条。
+- **同步字段**（还没有同步，先把数据备好）：
+  - `config.json` 的 `owner_id`（所属人）、`device_id`（这台设备），第一次启动正式版时随机生成，前端改不了。
+  - `learned.json` 每个学到的词有 `id`、`updated`（毫秒）、`deleted`、`owner`、`device`。
+  - `dictionary-v2.json` 的 `decisions.stamps` 按词条编号记最后一次改决定的时间和来源，后端对比新旧决定自动记。词条列表本身是从 Typeless 词典原件和决定算出来的，不单独同步。
+  - `history.sqlite3` 的 `entries` 加 `updated`、`owner`、`device` 三列（旧行 `updated` = 开始 + 时长）；编号照旧 `v-开始毫秒`。
+- **删除留空白标记**（用户 2026-12-16 定）：删学到的词，条目留着但别名清空、标 `deleted`，匹配和词典页都不看它，再学到同一个词就复活、编号不变；删山谷历史记录，原行照旧删掉，`tombstones` 表只记编号、删除时间和来源，正文不留。Typeless 导入的记录不同步，删除照旧。
+- 改结构前的备份在数据目录 `backup-stage4-20261216`。
 ## 悬浮球
 
 - 设置 → 听写 → 「晃动鼠标呼出悬浮球」，默认开（`config.shake_ball`）。快速左右或上下大幅晃动鼠标三个来回，球出现在当前屏幕正中央；点球开始录音，再点完成，右键取消。山谷正在处理上一段录音时不呼出。

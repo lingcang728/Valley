@@ -45,7 +45,7 @@
 | `AGENTS.md` | 本文 | 用户同意后改 |
 | `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例） | 正常开发 |
 | `app/src/components/liquid-glass/` | 玻璃组件库原样拷贝 | **不许改** |
-| `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；新的写歪写法加到 `seed-aliases.json` |
+| `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；新的写歪写法加到数据目录的 `vocab.json`（`%APPDATA%\local.valley.voice\`，重启山谷生效）；同目录的 `seed-aliases.json` 只是新装时的默认值 |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
 | `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/corpus/` 是本人语料和 bench_ls200（2026-12-15 从 `G:\ValleyCorpus` 搬来，不进 git），`eval/results/` 是结果 | 脚本可改，数据不删 |
 | `icons/` | 品牌图标 PNG（深色、浅色、多尺寸）。程序实际用的在 `app/public/` 和 `app/src-tauri/icons/` | 换图标时三处一起换 |

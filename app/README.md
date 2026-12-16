@@ -23,4 +23,4 @@ pnpm exec tauri build --no-bundle  # 出 release 版 valley.exe
 | `src/lib/hotkey.ts` | 改快捷键：网页按键和后端键盘钩子两路一起录 |
 | `src/lib/level.ts` | 自适应电平（和 `src-tauri/src/audio.rs` 同一套算法）、轻声测试 |
 | `src/lib/triage.ts`、`dictSync.ts` | 词典分拣、同步给后端（别名替换在 Rust 的 `dict.rs`） |
-| `src/data/` | Typeless 词典原件（不改）和 `seed-aliases.json`（新的写歪写法加这里） |
+| `src/data/` | Typeless 词典原件（不改）和 `seed-aliases.json`（内置别名和语境词组的默认值；生效的是数据目录的 `vocab.json`，新的写歪写法加那里） |
