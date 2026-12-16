@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { FilterIcon, Layers01Icon } from '@hugeicons/core-free-icons'
 import { GlassButtonGroup, GlassButtonGroupItem } from '@/components/liquid-glass'
+import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { GlassSearch, type GlassSearchLayer } from '@/components/liquid-glass/glass-search'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { isTauri, useConfig } from '@/lib/config'
@@ -159,8 +160,28 @@ function PendingCard({ store, items, d, decide, act }: {
           setAdding(false)
         }
       }}>
-        <input className="well h-10 min-w-32 flex-1 px-3 text-label" aria-label="标准写法" placeholder="标准写法" value={right} maxLength={80} onChange={e => setRight(e.target.value)} />
-        <input className="well h-10 min-w-32 flex-1 px-3 text-label" aria-label="听成了什么" placeholder="听成了什么（可选）" value={wrong} maxLength={80} onChange={e => setWrong(e.target.value)} />
+        <GlassInput
+          className="glass-fallback min-w-36 flex-1 w-auto !shrink"
+          inputClassName="text-label"
+          size="md"
+          clearLabel="清空"
+          aria-label="标准写法"
+          placeholder="标准写法"
+          value={right}
+          maxLength={80}
+          onValueChange={setRight}
+        />
+        <GlassInput
+          className="glass-fallback min-w-36 flex-1 w-auto !shrink"
+          inputClassName="text-label"
+          size="md"
+          clearLabel="清空"
+          aria-label="听成了什么"
+          placeholder="听成了什么（可选）"
+          value={wrong}
+          maxLength={80}
+          onValueChange={setWrong}
+        />
         <CardButton type="submit" disabled={!right.trim()} size="sm">保存</CardButton>
       </form>}
 
@@ -360,11 +381,15 @@ function TryCard({ revision }: { revision: unknown[] }) {
   const changed = parts.filter(s => s.hit && s.hit !== s.text).length
   return (
     <Card title="试一句" aside={text && !error && <Tag tone={changed ? 'green' : 'neutral'}>{changed ? `改了 ${changed} 处` : '没有要改的'}</Tag>}>
-      <input
-        value={text}
-        onChange={(e) => setText(e.target.value)}
+      <GlassInput
+        className="glass-fallback w-full"
+        inputClassName="text-label"
+        size="lg"
+        clearLabel="清空"
+        aria-label="试一句"
         placeholder="写一句识别出来的原话"
-        className="h-11 w-full rounded-xl bg-surface px-4 text-label text-ink shadow-[inset_0_0_0_1px_var(--color-line-strong)] outline-none placeholder:text-faint focus:shadow-[inset_0_0_0_1.5px_var(--color-brand)]"
+        value={text}
+        onValueChange={setText}
       />
       <div className="well mt-3 flex flex-1 flex-col px-4 py-4">
         {text ? (

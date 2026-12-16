@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Analytics01Icon, ArrowDown01Icon, Mic01Icon, TransactionHistoryIcon } from '@hugeicons/core-free-icons'
 import { History } from './History'
 import { InsightsPage } from './Insights'
 import { runPageTransition } from '@/lib/theme'
+import { GlassInput } from '@/components/liquid-glass/glass-input'
 import {
   GlassMenu,
   GlassMenuContent,
@@ -146,18 +147,23 @@ function Field({
   type?: string
   className?: string
 }) {
+  const id = useId()
   return (
-    <label className={className}>
-      <span className="mb-1.5 block text-hint font-medium text-ink-2">{label}</span>
-      <input
+    <div className={className}>
+      <label htmlFor={id} className="mb-1.5 block text-hint font-medium text-ink-2">{label}</label>
+      <GlassInput
+        id={id}
         type={type}
+        size="md"
+        clearLabel={`清空${label}`}
         value={value}
-        onChange={(e) => onChange(e.target.value)}
+        onValueChange={onChange}
         onBlur={onBlur}
         placeholder={placeholder}
-        className="h-10 w-full rounded-xl bg-surface px-3.5 text-body text-ink shadow-[inset_0_0_0_1px_var(--color-line-strong)] outline-none placeholder:text-faint focus:shadow-[inset_0_0_0_1.5px_var(--color-brand)]"
+        className="glass-fallback w-full"
+        inputClassName="text-body"
       />
-    </label>
+    </div>
   )
 }
 

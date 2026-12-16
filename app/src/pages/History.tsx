@@ -198,13 +198,16 @@ function SummaryBar({ s, onPickIssues }: { s: Summary; onPickIssues: () => void 
   return (
     <div className="well mb-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5 text-hint tabular-nums">
       <span className="text-ink-2">双录 <strong className="font-semibold text-ink">{s.total_pairs}</strong></span>
-      <button
-        type="button"
+      <CardButton
+        size="sm"
         onClick={onPickIssues}
-        className="cursor-pointer text-ink-2 transition-colors hover:text-ink"
+        className="!h-7 !px-3 !text-hint !font-normal"
       >
-        需关注 <strong className={issues ? 'font-semibold text-danger' : 'font-semibold text-brand-strong'}>{issues}</strong>
-      </button>
+        <span className="inline-flex items-center gap-1 text-ink-2">
+          需关注
+          <strong className={issues ? 'font-semibold text-danger' : 'font-semibold text-brand-strong'}>{issues}</strong>
+        </span>
+      </CardButton>
       <span className="text-muted">润色改偏 <strong className="font-medium text-ink-2">{s.polish_drift}</strong></span>
       <span className="text-muted">护栏退回 <strong className="font-medium text-ink-2">{s.guard_fallback}</strong></span>
       <span className="text-muted">识别差异 <strong className="font-medium text-ink-2">{s.asr_gap}</strong></span>
