@@ -42,6 +42,9 @@ pub struct Config {
     pub api_base: String,
     pub api_key: String,
     pub api_model: String,
+    /// 识别运行库目录和模型文件，空着就用 runtime 里的默认值（见 engine::default_paths）。换模型或挪了运行库时填绝对路径，不用重新编译。
+    pub asr_runtime: String,
+    pub asr_model: String,
 }
 
 impl Default for Config {
@@ -62,6 +65,8 @@ impl Default for Config {
             api_base: String::new(),
             api_key: String::new(),
             api_model: String::new(),
+            asr_runtime: String::new(),
+            asr_model: String::new(),
         }
     }
 }
@@ -129,12 +134,19 @@ pub fn patch(p: serde_json::Value) -> Result<Config, String> {
     Ok(c)
 }
 
-/// 山谷要用的外部文件（识别运行库和模型）所在的 runtime 目录。打包时可通过 VALLEY_ASSETS 覆盖。
+/// 山谷要用的外部文件（识别运行库和模型）所在的 runtime 目录。
+/// 顺序：环境变量 VALLEY_ASSETS → 程序旁边的 runtime（正式版 app/release/runtime 是指向项目 runtime 的链接）→ 编译时的项目目录。
+/// 这样项目文件夹改名或移动后，正式版照样找得到模型。
 pub fn assets_root() -> PathBuf {
     if let Some(p) = std::env::var_os("VALLEY_ASSETS") {
         // 旧约定：VALLEY_ASSETS 指向 transcribe.cpp 目录。
         let p = PathBuf::from(p);
         return if p.ends_with("transcribe.cpp") { p.parent().map(PathBuf::from).unwrap_or(p) } else { p };
+    }
+    if let Some(beside) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("runtime"))) {
+        if beside.join("transcribe.cpp").is_dir() {
+            return beside;
+        }
     }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("runtime")
 }

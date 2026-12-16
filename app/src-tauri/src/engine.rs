@@ -39,12 +39,14 @@ pub struct Reply {
     pub error: String,
 }
 
-/// 识别运行库和模型的位置。开发期指向项目里的 runtime，打包时可通过 VALLEY_ASSETS 覆盖。
+/// 识别运行库和模型的位置：设置里的 asr_runtime / asr_model 优先，空着就用 runtime 里的默认值（见 config::assets_root）。
 pub fn default_paths() -> (PathBuf, PathBuf) {
     let base = crate::config::assets_root().join("transcribe.cpp");
+    let cfg = crate::config::get();
+    let pick = |set: &str, default: PathBuf| if set.trim().is_empty() { default } else { PathBuf::from(set.trim()) };
     (
-        base.join("transcribe-native-windows-x86_64-cuda"),
-        base.join("models").join("cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf"),
+        pick(&cfg.asr_runtime, base.join("transcribe-native-windows-x86_64-cuda")),
+        pick(&cfg.asr_model, base.join("models").join("cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf")),
     )
 }
 
