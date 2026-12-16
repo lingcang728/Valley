@@ -541,27 +541,12 @@ pub fn preview(text: &str) -> Vec<PreviewPart> {
     parts
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ConfusionPair {
-    pub wrong: String,
-    pub right: String,
-    #[serde(default)]
-    pub count: u32,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct MistakeMemoryFile {
-    #[serde(default)]
-    confusions: Vec<ConfusionPair>,
-}
-
 #[derive(Default)]
 struct State {
     decisions: Option<Decisions>,
     load_error: Option<String>,
     base: Vec<AliasEntry>,
     learned: LearnedStore,
-    mistake_memory: Vec<ConfusionPair>,
     matcher: Matcher,
 }
 
@@ -611,9 +596,6 @@ pub fn init() {
             st.base = read_json("dict.json")?.unwrap_or_default();
         }
         st.learned = read_json("learned.json")?.unwrap_or_default();
-        // 本地动态错音记忆库（可选文件，缺省为空，不阻塞词典加载）
-        let memory = read_json::<MistakeMemoryFile>("mistake-memory.json").ok().flatten().unwrap_or_default();
-        st.mistake_memory = memory.confusions;
         Ok(())
     })();
     st.load_error = loaded.err();
@@ -736,15 +718,9 @@ fn contains_trigger(text_low: &str, needle_low: &str) -> bool {
     false
 }
 
-/// 本地动态错音记忆检索（零显存 RAG）：
-/// 1. 最高优先级：实时学词队列 `learned.suggestions`（昨天在输入框手动改过一次，今天立刻动态提醒模型）
-/// 2. 次优先级：离线从本人历史录音挖掘的 `mistake-memory.json`（语境敏感同音混淆对）
-fn mistake_hints_for(
-    text: &str,
-    suggestions: &[Suggestion],
-    memory: &[ConfusionPair],
-    max_hints: usize,
-) -> Vec<String> {
+/// 动态错音提示：学词待确认队列 `learned.suggestions` 里在原文命中的「错→对」
+/// （昨天在输入框手动改过一次，今天整理时就提醒模型）。
+fn mistake_hints_for(text: &str, suggestions: &[Suggestion], max_hints: usize) -> Vec<String> {
     if text.is_empty() || max_hints == 0 {
         return Vec::new();
     }
@@ -773,9 +749,6 @@ fn mistake_hints_for(
     for s in suggestions {
         push_pair(&s.wrong, &s.right);
     }
-    for m in memory {
-        push_pair(&m.wrong, &m.right);
-    }
     out
 }
 
@@ -784,7 +757,7 @@ pub fn candidates_for(text: &str, max_terms: usize) -> Vec<String> {
         return Vec::new();
     }
     let st = cell().read().unwrap();
-    let rag = mistake_hints_for(text, &st.learned.suggestions, &st.mistake_memory, 4);
+    let rag = mistake_hints_for(text, &st.learned.suggestions, 4);
     let ctx = context_terms_for(text);
     // 为命中的动态错音 RAG 提示和中文语境高频词预留名额，避免被低分拉丁近音候选挤出截断线。
     let reserved = (rag.len() + ctx.len()).min(max_terms.min(8));
@@ -1071,26 +1044,19 @@ mod tests {
     }
 
     #[test]
-    fn mistake_memory_and_live_suggestions_recall_dynamic_hints() {
-        let live = vec![Suggestion {
-            wrong: "白板".into(),
-            right: "排版".into(),
-            count: 1,
-            last: String::new(),
-            app: "test".into(),
-        }];
-        let mem = vec![
-            super::ConfusionPair { wrong: "绘画".into(), right: "会话".into(), count: 12 },
-            super::ConfusionPair { wrong: "zap".into(), right: "Zepp".into(), count: 17 },
-        ];
-        // 昨天手动改过一次的白板→排版，以及离线记忆的绘画→会话都立刻命中；pizza 不该误触发 zap
-        let hints = super::mistake_hints_for("这个绘画里的白板样式像 pizza 一样乱", &live, &mem, 4);
+    fn live_suggestions_recall_dynamic_hints() {
+        let live = ["白板→排版", "绘画→会话", "zap→Zepp"].map(|pair| {
+            let (wrong, right) = pair.split_once('→').unwrap();
+            Suggestion { wrong: wrong.into(), right: right.into(), count: 1, last: String::new(), app: "test".into() }
+        });
+        // 学词待确认里的错→对在原文出现就提示；pizza 不该误触发 zap
+        let hints = super::mistake_hints_for("这个绘画里的白板样式像 pizza 一样乱", &live, 4);
         assert_eq!(hints, vec!["白板→排版", "绘画→会话"]);
         // 若原文已经出现正确词，则不重复提示
-        let no_dup = super::mistake_hints_for("这个会话里讨论绘画", &live, &mem, 4);
+        let no_dup = super::mistake_hints_for("这个会话里讨论绘画", &live, 4);
         assert!(no_dup.is_empty(), "no_dup={no_dup:?}");
         // 纯英文词边界精确命中
-        let en = super::mistake_hints_for("打开 zap 应用", &live, &mem, 4);
+        let en = super::mistake_hints_for("打开 zap 应用", &live, 4);
         assert_eq!(en, vec!["zap→Zepp"]);
     }
 

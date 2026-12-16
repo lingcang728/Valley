@@ -43,7 +43,7 @@
   - 型号用 `deepseek-flash`（2026-12-15 从 deepseek-chat 换过来）：flash 默认先思考，不关会慢、贵、被截断（蒸馏时 40 块截断 36 块），山谷对官方端点一律带 `thinking: disabled`。关思考后 8 条实测：flash 和 chat 输出相似度 0.89～1.0，chat 自己跑两次 0.92～1.0，输出 token 几乎一样、没有思考 token，返回的 `model` 都是 deepseek-flash——chat 只是旧名字的映射。
   - A/B（`eval/deep_screen_ab.py`，今天 8 条真实口述，屏幕用 Claude 会话还原约 4800 字）：带屏幕后长口述明显更准（例如 decision点mdcloud.exe→decisions.md、claude.exe），短句和不带差不多；每次多约 2,100 token。
   - 成本：带 6000 字以内的屏幕文字约为不带的 5 倍，按日常用量每月约 9～11 元。
-- 错音记忆（`mistake-memory.json`）照旧读：`dict::candidates_for` 把命中的「错→对」作为 `<terms>` 发给 DeepSeek。
+- **错音记忆停读并删除**（用户 2026-12-16 定）：后端不再读 `mistake-memory.json`，数据目录里的文件已备份后删除。整理时的 `<terms>` 仍带学词待确认建议（`learned.suggestions`）里在原文命中的「错→对」（`dict::candidates_for`）。
 - 个人用词表同音提示（`eval/vocab_hints.py`，第①层）2026-12-15 在 bench_ls200 实测无净收益（cer_core 27.27→27.86，好 14 条坏 13 条），不上线。
 
 ## 悬浮球

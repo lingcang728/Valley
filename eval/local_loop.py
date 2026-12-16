@@ -383,7 +383,7 @@ def _print_asr_summary(rows: list[dict]) -> None:
         )
 
 
-# ------------------------------------------------------------------ 2. polish-bench（镜像最新 Rust 护栏 + 可选本地动态错音记忆 RAG）
+# ------------------------------------------------------------------ 2. polish-bench（镜像最新 Rust 护栏）
 
 def extract_rust_const(name: str) -> str:
     src = (ROOT / "app" / "src-tauri" / "src" / "polish.rs").read_text(encoding="utf-8")
