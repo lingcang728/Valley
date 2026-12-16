@@ -2,7 +2,7 @@
 
 Reads Valley's lightweight text/diagnostic SQLite database and copies referenced Typeless
 Recordings directly from %APPDATA%\\Typeless.exe\\Recordings into an independent archive
-directory (e.g. G:\\ValleyCorpus) so corpora and benchmarks survive future Typeless cleanups.
+directory (e.g. eval\\corpus) so corpora and benchmarks survive future Typeless cleanups.
 
 Outputs:
   - history.jsonl    : full entries metadata
@@ -11,8 +11,8 @@ Outputs:
   - distill.jsonl    : SFT / QLoRA-ready chat format (raw/draft -> Typeless refined)
 
 Usage:
-  python -I eval/export_history.py --out G:\\ValleyCorpus
-  python -I eval/export_history.py --no-sync --pairs-only --out G:\\ValleyCorpus
+  python -I eval/export_history.py --out eval\\corpus
+  python -I eval/export_history.py --no-sync --pairs-only --out eval\\corpus
 """
 import argparse
 from contextlib import closing
@@ -162,7 +162,7 @@ def main() -> None:
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--no-sync", action="store_true")
     parser.add_argument("--pairs-only", action="store_true", help="仅归档双录配对涉及的音频")
-    parser.add_argument("--out", type=Path, default=Path("G:/ValleyCorpus"))
+    parser.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "corpus")
     args = parser.parse_args()
     previous = None
     print(args.out, flush=True)

@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 import local_loop as ll  # noqa: E402
 
 DB = Path(os.path.expandvars(r"%APPDATA%\local.valley.voice\history.sqlite3"))
-BENCH = Path("G:/ValleyCorpus/bench_ls200")
+BENCH = Path(__file__).resolve().parent / "corpus" / "bench_ls200"
 HAN = re.compile(r"[\u4e00-\u9fff]+")
 MIN_RIGHT = 5      # 正确写法至少在历史里出现这么多次
 MAX_WRONG = 0      # 误写在历史里最多出现这么多次
