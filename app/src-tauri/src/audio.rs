@@ -916,7 +916,7 @@ mod tests {
             }).unwrap() {
                 println!("{:.2}..{:.2}s +{:.1}dB {}ms {}", start as f32 / 16000.,
                          cursor as f32 / 16000., piece.gain_db, piece.ms, piece.text);
-                transcripts.push(dict::apply(&text::normalize(&piece.text)).0);
+                transcripts.push(dict::with(|d| valley_text::pipeline::segment(d, "", &piece.text, false)).aliased);
             }
         }
         assert_eq!(cursor * 2, bytes.len() - 44);

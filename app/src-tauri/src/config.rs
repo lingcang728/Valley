@@ -67,6 +67,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 整理用的接口配置。
+    pub fn deep_api(&self) -> valley_text::polish::DeepApi {
+        valley_text::polish::DeepApi { base: self.api_base.clone(), key: self.api_key.clone(), model: self.api_model.clone() }
+    }
+
     pub fn api_ready(&self) -> bool {
         !self.api_base.trim().is_empty() && !self.api_model.trim().is_empty()
     }

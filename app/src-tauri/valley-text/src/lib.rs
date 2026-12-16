@@ -5,5 +5,6 @@ pub mod text;
 pub mod dict;
 pub mod guard;
 pub mod phonetic;
+pub mod pipeline;
 pub mod polish;
 pub mod screen;

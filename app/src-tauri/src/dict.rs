@@ -151,6 +151,11 @@ pub fn set_dictionary(entries: Vec<AliasEntry>, decisions: Decisions) -> Result<
     Ok(())
 }
 
+/// 用当前词典算一次（读锁，别在里面做慢事，比如网络请求）。
+pub fn with<R>(f: impl FnOnce(&Dict) -> R) -> R {
+    f(&cell().read().unwrap().dict)
+}
+
 pub fn apply(text: &str) -> (String, Vec<String>) {
     cell().read().unwrap().dict.apply(text)
 }

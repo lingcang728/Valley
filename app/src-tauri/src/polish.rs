@@ -14,8 +14,7 @@ pub fn run_deep(
     candidate_terms: &[String],
     screen: &str,
 ) -> (PolishOutcome, Option<ApiUsage>) {
-    let api = DeepApi { base: cfg.api_base.clone(), key: cfg.api_key.clone(), model: cfg.api_model.clone() };
-    valley_text::polish::run_deep(&api, text, dict_hits, candidate_terms, screen)
+    valley_text::polish::run_deep(&cfg.deep_api(), text, dict_hits, candidate_terms, screen)
 }
 
 /// 评测用（`valley.exe --guard`）：每行读 `{"src","out","dict","allowed"}`，

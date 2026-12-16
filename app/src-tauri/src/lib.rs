@@ -17,7 +17,7 @@ pub mod learn;
 mod perf;
 pub mod polish;
 mod shake;
-pub use valley_text::text;
+pub use valley_text::{pipeline, text};
 #[cfg(windows)]
 pub mod win;
 
@@ -426,12 +426,9 @@ impl Recording {
         match result {
             Ok(Some(mut piece)) => {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
-                let full = piece.text.clone();
-                if lead > 0 {
-                    piece.text = text::drop_overlap(&self.last_raw, &full).to_string();
-                }
-                self.last_raw = full;
-                let (aliased, hits) = dict::apply(&text::normalize(&piece.text));
+                let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, lead > 0));
+                self.last_raw = std::mem::replace(&mut piece.text, seg.raw);
+                let (aliased, hits) = (seg.aliased, seg.hits);
                 if self.cfg.mode == "deep" {
                     for h in &hits {
                         if !self.committed_hits.contains(h) {
@@ -883,8 +880,8 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             Ok(Some(piece)) => {
                 asr_ms = piece.ms;
                 st.max_gain_db = st.max_gain_db.max(piece.gain_db);
-                let tail_text = if tail_lead > 0 && !test_override { text::drop_overlap(&st.last_raw, &piece.text) } else { piece.text.as_str() };
-                (tail_aliased, tail_hits) = dict::apply(&text::normalize(tail_text));
+                let seg = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0 && !test_override));
+                (tail_aliased, tail_hits) = (seg.aliased, seg.hits);
                 if cfg.keep_history { st.raw_parts.push(piece.text.clone()); }
                 if st.diag || cfg.keep_history {
                     let r = rate.max(1) as f64;
@@ -979,19 +976,16 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             std::thread::Builder::new()
                 .name("polish-deep".into())
                 .spawn(move || {
-                    let candidates = if cfg_clone.api_ready() {
-                        dict::candidates_for(&src_clone, 15)
-                    } else {
-                        Vec::new()
-                    };
-                    let _ = ptx.send(polish::run_deep(&cfg_clone, &src_clone, &hits, &candidates, &screen_text));
+                    let api = cfg_clone.deep_api();
+                    let candidates = if api.ready() { dict::with(|d| pipeline::terms(d, &src_clone)) } else { Vec::new() };
+                    let _ = ptx.send(pipeline::deep(&api, &src_clone, &hits, &candidates, &screen_text));
                 })
                 .ok();
 
             match control.wait(&prx, true) {
                 Ok(Some((out, usage))) => {
                     deep_usage = usage;
-                    final_text = text::normalize(&out.text);
+                    final_text = out.text.clone();
                     guard_reasons = out.guard_reasons;
                     for t in &out.terms_candidates {
                         if !all_terms_candidates.contains(t) { all_terms_candidates.push(t.clone()); }
@@ -1742,8 +1736,7 @@ mod pipeline_tests {
             let mut raw_parts = st.raw_parts.clone();
             match decode_piece(&all_raw[committed_at - tail_lead..], |p| engine.transcribe(p, style, request)) {
                 Ok(Some(piece)) => {
-                    let tail = if tail_lead > 0 { text::drop_overlap(&st.last_raw, &piece.text) } else { piece.text.as_str() };
-                    let (aliased, _) = dict::apply(&text::normalize(tail));
+                    let aliased = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0)).aliased;
                     raw_parts.push(piece.text.clone());
                     if !aliased.trim().is_empty() {
                         parts.push(aliased);
@@ -1753,7 +1746,7 @@ mod pipeline_tests {
                 Err(e) => error = Some(e),
             }
             let faithful = text::join_parts(&parts);
-            let terms = dict::candidates_for(&faithful, 15);
+            let terms = dict::with(|d| pipeline::terms(d, &faithful));
             println!("{wav}: {} 段 {faithful}", parts.len());
             lines.push(serde_json::json!({
                 "wav": wav,
