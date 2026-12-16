@@ -1078,6 +1078,7 @@ impl Controller {
         let total_audio_s = (base + all_raw.len()) as f64 / rate.max(1) as f64;
         let saved_audio = st.diag.then_some(all_raw);
         if st.committed_aliased.is_empty() && st.seg_start == 0 && tail_16k.len() < 4800 {
+            typeless::allow_paste();
             hide(app);
             return None;
         }
@@ -1112,6 +1113,7 @@ impl Controller {
             }
             Ok(None) => {}
             Err(error) => {
+                typeless::allow_paste();
                 let partial = text::join_parts(&st.committed_aliased);
                 let message = if partial.is_empty() {
                     Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
@@ -1126,6 +1128,7 @@ impl Controller {
         }
         let faithful = text::join_parts(&st.committed_aliased);
         if faithful.trim().is_empty() {
+            typeless::allow_paste();
             let g = show(app, st.target, Capsule { state: CapsuleState::Error, text: "没有听到说话".into(), ..Default::default() });
             hide_later(app, g, Duration::from_millis(1500));
             return None;
