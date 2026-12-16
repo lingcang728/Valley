@@ -82,7 +82,6 @@ interface EntryMeta {
   prompt_ver?: string
   focus_app?: string
   gain_db?: number
-  early_reused?: boolean
   esc_raw?: boolean
   segments?: Array<{ kind?: string; start_s?: number; end_s?: number; asr_ms?: number; gain_db?: number; raw_asr?: string }>
   terms_hit?: string[]
@@ -343,7 +342,6 @@ function EntryCard({
                 {meta.focus_app && <Tag>{meta.focus_app}</Tag>}
                 {typeof meta.gain_db === 'number' && <Tag>增益 +{meta.gain_db.toFixed(1)} dB</Tag>}
                 {meta.segments && meta.segments.length > 0 && <Tag>{meta.segments.length} 段</Tag>}
-                {meta.early_reused && <Tag tone="blue">命中试算</Tag>}
                 {meta.esc_raw && <Tag tone="amber">Esc 用原文</Tag>}
               </div>
             )}

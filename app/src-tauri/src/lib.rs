@@ -482,9 +482,7 @@ impl Recording {
             Cut::Audio { samples, rate, lead } => {
                 self.diag_rate = rate;
                 self.lead = lead;
-                self.pending = Some(decoder.submit(
-                    samples, rate, asr_style_for(&self.cfg.mode), [self.id, self.seg_start as u64],
-                ));
+                self.pending = Some(decoder.submit(samples, rate, ASR_STYLE, [self.id, self.seg_start as u64]));
             }
         }
     }
@@ -564,10 +562,8 @@ fn decode_piece(
     Ok(Some(Piece { text, ms: start.elapsed().as_millis() as u64, gain_db: 0.0 }))
 }
 
-fn asr_style_for(_mode: &str) -> Style {
-    // 41 条个人长短集实测：Cohere 2.0 Clean 相对 Verbatim 在长段 8 胜 22 平 0 负、覆盖率与相似度双升且略快。
-    Style::Clean
-}
+/// 两种模式都用 Clean：41 条个人长短集实测，Cohere 2.0 Clean 相对 Verbatim 在长段 8 胜 22 平 0 负、覆盖率与相似度双升且略快。
+const ASR_STYLE: Style = Style::Clean;
 
 /// 把文字按 UI 自动化焦点状态交付到 `target`，返回交付方式标签和焦点描述。
 fn deliver_final(
@@ -867,7 +863,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
         let stop_ms = released.elapsed().as_millis();
 
-        let style = asr_style_for(&cfg.mode);
+        let style = ASR_STYLE;
         let mut asr_ms = 0u64;
         let mut tail_aliased = String::new();
         let mut tail_hits: Vec<String> = Vec::new();
@@ -1725,7 +1721,7 @@ mod pipeline_tests {
         for wav in std::fs::read_to_string(list).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()) {
             let pcm = wav_pcm16k(wav);
             let mut st = empty_recording();
-            let style = asr_style_for(&st.cfg.mode);
+            let style = ASR_STYLE;
             let mut cap = audio::ReplayCapture::new();
             let mut error = None;
             for chunk in pcm.chunks(3200) {

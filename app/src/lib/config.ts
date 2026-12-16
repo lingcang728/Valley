@@ -50,7 +50,8 @@ function readLocalConfig(): Config {
     const raw = localStorage.getItem(LS_KEY)
     if (!raw) return DEFAULT_CONFIG
     const saved = JSON.parse(raw) as Partial<Config>
-    // 本地副本只为首屏不闪，真值在 Rust。旧副本里的 tidy 当整理，留下的 API key 不再读。
+    // 本地副本只为首屏不闪，真值在 Rust。读出来的 API key 一律清空：publishConfig 遇到相同配置不重写，
+    // 不清空的话，旧副本里残留的 key 会一直留在 WebView 存储里。
     return { ...DEFAULT_CONFIG, ...saved, mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
   } catch {
     return DEFAULT_CONFIG

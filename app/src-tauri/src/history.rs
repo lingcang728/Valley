@@ -653,31 +653,18 @@ pub async fn history_sync() -> std::result::Result<usize, String> {
     .await
 }
 
-fn legacy_audio_bytes(db: &Connection, id: &str) -> Option<Vec<u8>> {
-    if !db.table_exists(None, "audio").ok()? {
-        return None;
-    }
-    db.query_row("SELECT content FROM audio WHERE id=?1", [id], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten()
-}
-
-fn audio_bytes(db: &Connection, id: &str) -> Result<Vec<u8>> {
+fn audio_bytes(id: &str) -> Result<Vec<u8>> {
     if typeless::is_uuid(id) {
         if let Ok(data) = typeless::read_recording(id) {
             return Ok(data);
         }
-    }
-    if let Some(data) = legacy_audio_bytes(db, id) {
-        return Ok(data);
     }
     Err("找不到原音文件（仅配对的 Typeless 记录支持播放原音）".into())
 }
 
 #[tauri::command]
 pub async fn history_audio(id: String) -> std::result::Result<tauri::ipc::Response, String> {
-    work(move || Ok(tauri::ipc::Response::new(audio_bytes(&database()?, &id)?))).await
+    work(move || Ok(tauri::ipc::Response::new(audio_bytes(&id)?))).await
 }
 
 #[tauri::command]
@@ -695,7 +682,7 @@ pub async fn history_download(app: AppHandle, id: String) -> std::result::Result
         } else {
             ("Typeless", "ogg")
         };
-        let data = audio_bytes(&db, &id)?;
+        let data = audio_bytes(&id)?;
         let path = app
             .path()
             .download_dir()?

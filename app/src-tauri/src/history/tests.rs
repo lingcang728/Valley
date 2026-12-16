@@ -25,7 +25,7 @@ fn stores_text_and_meta_without_local_audio() -> Result<()> {
         assert_eq!(p.total, 1);
         assert!(p.items[0].meta_json.contains("tidy-v1"));
     }
-    assert!(audio_bytes(&db, "v-10000").is_err());
+    assert!(audio_bytes("v-10000").is_err());
     remove(&mut db, "v-10000")?;
     assert_eq!(list(&db, "valley", "", 0)?.total, 0);
     Ok(())
