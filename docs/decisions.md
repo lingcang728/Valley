@@ -20,7 +20,7 @@
 ## 评测
 
 - 集合：`bench_ls200`（200 条，长短各 100），语料在 `eval/corpus/`（不进 git）。参考稿是整理稿，不是逐字稿，所以绝对值偏高，只适合比相对好坏。
-- 指标：`cer_core`（两边去口癖、去标点、数字归一后的字错率）、`term_recall`（参考稿里词典词和 3 字母以上英文词的命中率），与旧的 sim/cov 并列输出。`python -I eval/local_loop.py score` 只读已有 JSONL 重新打分；`asr-bench --model` 换识别模型，`polish-bench` 跑云端整理并记严格护栏原因。
+- 指标：`cer_core`（两边去口癖、去标点、数字归一后的字错率）、`term_recall`（参考稿里词典词和 3 字母以上英文词的命中率），与旧的 sim/cov 并列输出。`python -I eval/local_loop.py score` 只读已有 JSONL 重新打分；`asr-bench`（`--model` 换识别模型）走正式版代码（Rust `golden_replay`），`polish-bench` 走 `valley.exe --pipeline` 跑云端整理并记严格护栏原因。2026-12-16 起评测不再在 Python 里仿写切段、规范化、词典和护栏；`cer_core` 的归一是指标的一部分，冻结不追生产。
 - 2026-12-15 基线（满血）：识别原文 cer_core 28.06 / term_recall 81.00；接 DeepSeek 整理 27.92 / 86.68，退回 7。
 
 ## 学词
