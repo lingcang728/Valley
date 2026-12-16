@@ -1,7 +1,7 @@
 // 页面共用的卡片框架、行、标签、问号与玻璃控件封装。
 // 玻璃只用在控件和浮层上，卡片本体是普通元素。
 // 所有玻璃控件始终保持挂载，不在翻卡起止时切换静态壳与真玻璃，彻底消除翻卡时的问号、开关与按钮闪烁。
-import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, Fragment, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Cancel01Icon, HelpCircleIcon } from '@hugeicons/core-free-icons'
 import { GlassButton, GlassTabs, type GlassButtonProps, type GlassTabsProps } from '@/components/liquid-glass'
@@ -17,9 +17,13 @@ export interface CardContextValue {
 export const CardContext = createContext<CardContextValue>({ centered: true })
 export const useCardState = () => useContext(CardContext)
 
-/** 按当前主题返回山谷品牌绿十六进制（Switch 只接受色值，不接受 CSS 变量）。 */
+/** 按当前主题从 --color-brand token 读取山谷品牌绿（Switch 只接受色值，不接受 CSS 变量）。 */
 export function useBrandColor(): string {
-  return useResolvedTheme() === 'dark' ? '#3f916e' : '#2f7a5d'
+  const theme = useResolvedTheme()
+  return useMemo(() => {
+    if (typeof document === 'undefined') return ''
+    return getComputedStyle(document.documentElement).getPropertyValue('--color-brand').trim()
+  }, [theme])
 }
 
 /** 一张卡的完整内容：标题、问号、右上角状态/控件直接挂在标题栏里，下面是撑满剩余高度的正文区。 */
