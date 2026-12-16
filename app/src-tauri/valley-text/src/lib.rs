@@ -2,5 +2,6 @@
 //! 不依赖 Tauri、`windows`、窗口、热键、UIA，也不放全局单例，电脑端、评测和以后的安卓端共用。
 
 pub mod text;
+pub mod dict;
 pub mod guard;
 pub mod phonetic;
