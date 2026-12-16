@@ -1,6 +1,6 @@
 # 山谷 Valley · app
 
-Tauri 2 常驻程序：`src-tauri/` 是 Rust 核心（热键、录音、识别、粘贴、学词），`src/` 是设置窗口和胶囊的网页界面。动手前先读根目录的 `AGENTS.md`。
+Tauri 2 常驻程序：`src-tauri/` 是 Rust 核心（热键、录音、识别、云端整理、粘贴、学词），`src/` 是设置窗口和胶囊的网页界面。动手前先读根目录的 `AGENTS.md`。
 
 ```
 pnpm install
@@ -14,9 +14,10 @@ pnpm exec tauri build --no-bundle  # 出 release 版 valley.exe
 | --- | --- |
 | `src/components/liquid-glass/` | [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass) 原样拷入（MIT）。**不许改**，只用 props 和 className |
 | `src/App.tsx` | 顶栏和三页导航：听写 / 词典 / 设置 |
-| `src/pages/Dictation.tsx` | 模式、快捷键、麦克风与轻声测试 |
+| `src/pages/Dictation.tsx` | 两种模式（忠实听写 / 整理）、快捷键、麦克风与轻声测试；模式卡进「洞察」`Insights.tsx` 和「历史记录」`History.tsx` |
 | `src/pages/Dictionary.tsx` | 学词、试一句、词条分拣 |
-| `src/pages/Settings.tsx` | 胶囊预览、评测（`Eval.tsx`）、关于 |
+| `src/pages/Settings.tsx` | 胶囊预览、关于 |
+| `src/pages/deck.tsx` | 听写、词典两页的卡叠（coverflow） |
 | `src/pages/ui.tsx` | 面板、行、问号说明、标签这些普通元素 |
 | `src/capsule/` | 录音胶囊：左 ×、中间波形、右 ✓ |
 | `src/lib/hotkey.ts` | 改快捷键：网页按键和后端键盘钩子两路一起录 |

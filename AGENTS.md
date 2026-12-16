@@ -46,8 +46,8 @@
 | `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心 | 正常开发 |
 | `app/src/components/liquid-glass/` | 玻璃组件库原样拷贝 | **不许改** |
 | `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；新的写歪写法加到 `seed-aliases.json` |
-| `runtime/` | 识别运行库和模型（`transcribe.cpp/`）、`llama.cpp/`、润色模型（`polish/`），约 6 GB | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
-| `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/results/` 是结果 | 脚本可改，数据不删 |
+| `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
+| `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/corpus/` 是本人语料和 bench_ls200（2026-12-15 从 `G:\ValleyCorpus` 搬来，不进 git），`eval/results/` 是结果 | 脚本可改，数据不删 |
 | `icons/` | 品牌图标 PNG（深色、浅色、多尺寸）。程序实际用的在 `app/public/` 和 `app/src-tauri/icons/` | 换图标时三处一起换 |
 
 不要再往项目根目录放调研、拆解、聊天记录、下载原件这类文档；和项目无关的材料不进这个文件夹。
@@ -56,7 +56,7 @@
 
 - **一次只跑一件重活**：编译、模型推理、评测、视频处理不要并行。2026-12-10 叠加负载时机器直接断电过。
 - 不做视频全帧解码、不做硬字幕 OCR。看视频只抽单帧（CPU 软解，`-ss` 在 `-i` 前，`-frames:v 1`，`-threads 2`）。
-- 显存 8 GB：识别模型常驻约 1.7 GB，Qwen3.5-4B 润色约 2.2 GB，余量只有约 0.4 GB。不要再往显卡上加第三个模型。
+- 显存 8 GB：只常驻识别模型（约 1.7 GB），整理走云端。不要再往显卡上加本地润色模型。
 - 中文路径用 Python / Node 的文件接口读写，PowerShell 管道容易把中文弄乱。
 
 ## 6. 常用命令
