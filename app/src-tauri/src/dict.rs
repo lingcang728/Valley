@@ -39,6 +39,18 @@ fn now_iso() -> String {
     format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// 改了就记修改时间和来源（编号只在新建时给）。
+fn touch(entry: &mut LearnedEntry) {
+    let (owner, device) = crate::config::identity();
+    entry.updated = now_ms();
+    entry.owner = owner;
+    entry.device = device;
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Decisions {
     accept: HashMap<String, bool>,
@@ -106,13 +118,26 @@ pub fn init() {
     st.rebuild();
 }
 
-/// 正式版启动时调用：数据目录里还没有 vocab.json 就按程序自带的默认值写一份。
+/// 正式版启动时调用（在 `config::ensure_identity` 之后、`init` 之前）：
+/// 数据目录里还没有 vocab.json 就按程序自带的默认值写一份；learned.json 里旧格式的词补上编号、修改时间和来源。
 /// 不放进 `init`：黄金回放也调 `init`，不能往词典快照目录里写文件。
-pub fn write_default_vocab() -> Result<(), String> {
-    if crate::config::dir().join("vocab.json").exists() {
-        return Ok(());
+pub fn prepare_files() -> Result<(), String> {
+    if !crate::config::dir().join("vocab.json").exists() {
+        replace_json("vocab.json", &Vocab::builtin())?;
     }
-    replace_json("vocab.json", &Vocab::builtin())
+    let Some(mut store) = read_json::<LearnedStore>("learned.json")? else { return Ok(()) };
+    let mut changed = false;
+    for entry in store.learned.iter_mut().filter(|l| l.id.is_empty() || l.updated == 0) {
+        if entry.id.is_empty() {
+            entry.id = crate::config::new_id();
+        }
+        touch(entry);
+        changed = true;
+    }
+    if changed {
+        replace_json("learned.json", &store)?;
+    }
+    Ok(())
 }
 
 // All writers hold STATE's write lock. Publish the in-memory version only
@@ -223,7 +248,7 @@ fn note_correction(next: &mut LearnedStore, wrong: &str, right: &str, app: &str,
     if wk.is_empty() || rk.is_empty() || wrong == right {
         return (false, None);
     }
-    if next.learned.iter().any(|l| l.canonical == right &&
+    if next.learned.iter().any(|l| !l.deleted && l.canonical == right &&
         (norm_key(&l.canonical) == wk || l.aliases.iter().any(|a| norm_key(a) == wk))) {
         return (false, None);
     }
@@ -246,20 +271,41 @@ fn promote_into_learned(list: &mut Vec<LearnedEntry>, canonical: &str, alias: &s
     let ck = norm_key(canonical);
     let ak = norm_key(alias);
     if let Some(existing) = list.iter_mut().find(|l| norm_key(&l.canonical) == ck) {
-        if !ak.is_empty() && !existing.aliases.iter().any(|a| norm_key(a) == ak) && ak != ck {
+        let revive = existing.deleted;
+        if revive {
+            existing.deleted = false;
+            existing.aliases.clear();
+            existing.added = added.to_string();
+        }
+        let add = !ak.is_empty() && !existing.aliases.iter().any(|a| norm_key(a) == ak) && ak != ck;
+        if add {
             existing.aliases.push(alias.to_string());
+        }
+        if revive || add {
+            touch(existing);
         }
         return;
     }
     let aliases = if ak.is_empty() || ak == ck { Vec::new() } else { vec![alias.to_string()] };
-    list.insert(
-        0,
-        LearnedEntry {
-            canonical: canonical.to_string(),
-            aliases,
-            added: added.to_string(),
-        },
-    );
+    let mut entry = LearnedEntry {
+        id: crate::config::new_id(),
+        canonical: canonical.to_string(),
+        aliases,
+        added: added.to_string(),
+        updated: 0,
+        deleted: false,
+        owner: String::new(),
+        device: String::new(),
+    };
+    touch(&mut entry);
+    list.insert(0, entry);
+}
+
+/// 删掉一个学到的词：留空白标记，同步时另一台设备才知道它删了。
+fn bury(entry: &mut LearnedEntry) {
+    entry.aliases.clear();
+    entry.deleted = true;
+    touch(entry);
 }
 
 pub fn accept_suggestion(wrong: &str, right: &str) -> Result<LearnedStore, String> {
@@ -276,7 +322,11 @@ pub fn accept_suggestion(wrong: &str, right: &str) -> Result<LearnedStore, Strin
     next.suggestions.retain(|s| norm_key(&s.wrong) != wk || norm_key(&s.right) != rk);
     if !wk.is_empty() && wk != rk {
         for word in &mut next.learned {
+            let before = word.aliases.len();
             word.aliases.retain(|alias| norm_key(alias) != wk);
+            if word.aliases.len() != before {
+                touch(word);
+            }
         }
     }
     promote_into_learned(&mut next.learned, right, wrong, &now_iso());
@@ -298,10 +348,15 @@ pub fn undo_correction(wrong: &str, right: &str) -> Result<LearnedStore, String>
     let mut st = cell().write().unwrap();
     let mut next = st.learned.clone();
     let (wk, rk) = (norm_key(wrong), norm_key(right));
-    for entry in next.learned.iter_mut().filter(|l| norm_key(&l.canonical) == rk) {
+    for entry in next.learned.iter_mut().filter(|l| !l.deleted && norm_key(&l.canonical) == rk) {
+        let before = entry.aliases.len();
         entry.aliases.retain(|a| norm_key(a) != wk);
+        if entry.aliases.is_empty() {
+            bury(entry);
+        } else if entry.aliases.len() != before {
+            touch(entry);
+        }
     }
-    next.learned.retain(|l| norm_key(&l.canonical) != rk || !l.aliases.is_empty());
     st.commit_learned(next)?;
     Ok(st.learned.clone())
 }
@@ -310,7 +365,9 @@ pub fn remove_learned(canonical: &str) -> Result<LearnedStore, String> {
     let mut st = cell().write().unwrap();
     let mut next = st.learned.clone();
     let ck = norm_key(canonical);
-    next.learned.retain(|l| norm_key(&l.canonical) != ck);
+    for entry in next.learned.iter_mut().filter(|l| !l.deleted && norm_key(&l.canonical) == ck) {
+        bury(entry);
+    }
     st.commit_learned(next)?;
     Ok(st.learned.clone())
 }
@@ -361,5 +418,31 @@ mod tests {
         for _ in 0..3 { note_correction(&mut store, "扁肉", "扁食", "test", false); }
         assert!(store.learned.is_empty());
         assert_eq!(store.suggestions[0].count, 3);
+    }
+
+    #[test]
+    fn removed_word_leaves_blank_marker_and_revives() {
+        let mut store = LearnedStore::default();
+        note_correction(&mut store, "柯德克斯", "Kodexx", "test", true);
+        let id = store.learned[0].id.clone();
+        assert_eq!(id.len(), 32);
+        assert!(store.learned[0].updated > 0);
+        bury(&mut store.learned[0]);
+        assert!(store.learned[0].deleted && store.learned[0].aliases.is_empty());
+        let mut state = State { learned: store.clone(), ..Default::default() };
+        state.rebuild();
+        assert_eq!(state.dict.apply("用柯德克斯").0, "用柯德克斯");
+        assert!(!state.dict.is_canonical("Kodexx"));
+        // 删掉的标记不挡住再学：同一个词复活，编号不变
+        assert_eq!(note_correction(&mut store, "柯德克斯", "Kodexx", "test", true).1.as_deref(), Some("Kodexx"));
+        assert_eq!(store.learned.len(), 1);
+        assert_eq!(store.learned[0].id, id);
+        assert!(!store.learned[0].deleted);
+        state.learned = store;
+        state.rebuild();
+        assert_eq!(state.dict.apply("用柯德克斯").0, "用Kodexx");
+        // 旧格式（没有同步字段）照样读得进来
+        let old: LearnedStore = serde_json::from_str(r#"{"learned":[{"canonical":"改写","aliases":["感谢"],"added":"2026-12-16 14:04"}]}"#).unwrap();
+        assert!(old.learned[0].id.is_empty() && !old.learned[0].deleted);
     }
 }

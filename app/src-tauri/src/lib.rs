@@ -1508,7 +1508,7 @@ pub fn run() {
             if let Err(e) = config::ensure_identity() {
                 eprintln!("{e}");
             }
-            if let Err(e) = dict::write_default_vocab() {
+            if let Err(e) = dict::prepare_files() {
                 eprintln!("{e}");
             }
             dict::init();

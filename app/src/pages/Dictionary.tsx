@@ -28,6 +28,7 @@ interface LearnedEntry {
   canonical: string
   aliases: string[]
   added: string
+  deleted?: boolean
 }
 interface LearnedStore {
   suggestions: Suggestion[]
@@ -262,7 +263,7 @@ const TermsCard = memo(function TermsCard({ items, d, learned, decide, act }: {
       else if (d.accept[it.id] === true) groups.proper.push(row)
       else if (d.accept[it.id] === false) groups.ignored.push(row)
     }
-    for (const l of learned) groups.learned.push({ id: 'learned:' + l.canonical, canonical: l.canonical, aliases: l.aliases })
+    for (const l of learned) if (!l.deleted) groups.learned.push({ id: 'learned:' + l.canonical, canonical: l.canonical, aliases: l.aliases })
     return groups
   }, [items, d.accept, learned])
   const shown = groups[shelf]

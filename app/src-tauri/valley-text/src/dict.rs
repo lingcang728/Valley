@@ -27,13 +27,25 @@ pub struct Suggestion {
     pub app: String,
 }
 
+/// 学到的词。`id`、`updated`（毫秒）、`deleted`、`owner`、`device` 是同步用的；
+/// 删掉的词留空白标记（别名清空、`deleted`），匹配和界面都不看它，同一个词再学到就复活。
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LearnedEntry {
+    #[serde(default)]
+    pub id: String,
     pub canonical: String,
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default)]
     pub added: String,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub device: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -501,7 +513,7 @@ pub struct Dict {
 impl Dict {
     /// 合并顺序：学到的词 → 分拣后的词条 → 内置别名（只补还没有的写法，保留学词和用户指定写法的优先级）。
     pub fn build(base: &[AliasEntry], learned: &LearnedStore, vocab: &Vocab) -> Self {
-        let mut all = learned.learned.iter().map(|l| AliasEntry {
+        let mut all = learned.learned.iter().filter(|l| !l.deleted).map(|l| AliasEntry {
             canonical: l.canonical.clone(), aliases: l.aliases.clone(),
         }).collect::<Vec<_>>();
         all.extend(base.iter().cloned());
