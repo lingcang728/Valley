@@ -11,14 +11,55 @@ pub const VK_LMENU: u32 = 0xA4;
 pub const VK_RSHIFT: u32 = 0xA1;
 pub const VK_V: u32 = 0x56;
 
+/// 听写模式。`config.json` 和前端里是 "deep" / "faithful"。
+/// 只剩这两种：本地整理 2026-12-15 删了，旧配置里的 tidy、rewrite 和其它未知值都当整理。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase", from = "String")]
+pub enum Mode {
+    /// 整理（云端文本 API）
+    #[default]
+    Deep,
+    /// 忠实听写（纯本地）
+    Faithful,
+}
+
+impl From<String> for Mode {
+    fn from(s: String) -> Self {
+        if s == "faithful" { Mode::Faithful } else { Mode::Deep }
+    }
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Deep => "deep",
+            Mode::Faithful => "faithful",
+        }
+    }
+}
+
+/// 说话键怎么用。`config.json` 和前端里是 "toggle" / "hold"，未知值当 toggle。
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase", from = "String")]
+pub enum Trigger {
+    /// 按一下开始、再按一下结束
+    #[default]
+    Toggle,
+    /// 按住说话、松开结束
+    Hold,
+}
+
+impl From<String> for Trigger {
+    fn from(s: String) -> Self {
+        if s == "hold" { Trigger::Hold } else { Trigger::Toggle }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
-    /// faithful 忠实听写（纯本地）/ deep 整理（云端文本 API）。
-    /// 本地整理 2026-12-15 删了，旧配置里的 tidy 读的时候当成 deep（见 `normalize`）。
-    pub mode: String,
-    /// toggle：按一下开始、再按一下结束；hold：按住说话、松开结束
-    pub trigger: String,
+    pub mode: Mode,
+    pub trigger: Trigger,
     /// 说话键：一组虚拟键码（区分左右），全部按下时触发。
     pub talk_keys: Vec<u32>,
     /// 粘贴上一条。
@@ -50,8 +91,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: "deep".into(),
-            trigger: "toggle".into(),
+            mode: Mode::Deep,
+            trigger: Trigger::Toggle,
             talk_keys: vec![VK_LCONTROL, VK_LMENU],
             paste_keys: vec![VK_LCONTROL, VK_RSHIFT, VK_V],
             esc_raw: true,
@@ -81,10 +122,8 @@ impl Config {
         !self.api_base.trim().is_empty() && !self.api_model.trim().is_empty()
     }
 
-    /// 只剩两种模式：忠实（faithful）和整理（deep）。旧的自然整理（tidy）和其它未知值都当整理。
-    /// 选区改写的 rewrite_selection 字段已删，旧配置里有也会被忽略。
+    /// 选区改写的 rewrite_selection 字段已删，旧配置里有也会被忽略。旧模式名在 `Mode::from` 里映射。
     fn normalize(&mut self) {
-        if self.mode != "faithful" { self.mode = "deep".into(); }
         self.sync_typeless = self.keep_history;
     }
 }
@@ -155,11 +194,17 @@ pub fn assets_root() -> PathBuf {
 mod tests {
     #[test]
     fn old_modes_map_to_the_two_left() {
-        for (old, now) in [("tidy", "deep"), ("deep", "deep"), ("faithful", "faithful"), ("rewrite", "deep")] {
+        use super::{Mode, Trigger};
+        for (old, now) in [("tidy", Mode::Deep), ("deep", Mode::Deep), ("faithful", Mode::Faithful), ("rewrite", Mode::Deep)] {
             let mut c: super::Config = serde_json::from_str(&format!(r#"{{"mode":"{old}","rewrite_selection":false}}"#)).unwrap();
             c.normalize();
             assert_eq!(c.mode, now);
         }
-        assert_eq!(super::Config::default().mode, "deep");
+        assert_eq!(super::Config::default().mode, Mode::Deep);
+        // 存回去还是原来的字符串，前端和旧版读得懂。
+        let c: super::Config = serde_json::from_str(r#"{"mode":"faithful","trigger":"hold"}"#).unwrap();
+        assert_eq!(c.trigger, Trigger::Hold);
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!((v["mode"].as_str(), v["trigger"].as_str()), (Some("faithful"), Some("hold")));
     }
 }

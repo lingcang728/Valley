@@ -35,6 +35,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent};
 use audio::Cut;
 use decode::{Decoder, Pending};
 use engine::Style;
+use config::{Mode, Trigger};
 use win::{Focus, Key};
 
 /// 按住模式下短于这个时长当误触，不识别。
@@ -42,9 +43,23 @@ const MIN_HOLD: Duration = Duration::from_millis(280);
 /// 结束录音前多采 70ms 尾音，避免 WASAPI 缓冲截断最后一个字的辅音。
 const TAIL_CAPTURE_MS: u64 = 70;
 
+/// 胶囊窗口显示什么。前端收到的是小写字符串（`capsule/main.tsx` 的 `CapsuleState`）。
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum CapsuleState {
+    #[default]
+    Hidden,
+    Listening,
+    Working,
+    Ball,
+    Card,
+    Error,
+    Toast,
+}
+
 #[derive(Serialize, Clone, Default)]
 struct Capsule {
-    state: &'static str,
+    state: CapsuleState,
     text: String,
     note: String,
 }
@@ -87,9 +102,9 @@ fn capsule_hwnd(app: &AppHandle) -> Option<isize> {
 
 fn placement(c: &Capsule, active: u64, g: u64) -> (win::Placement, u64) {
     match c.state {
-        "ball" => (win::Placement::Center, g),
-        "working" => (win::Placement::Stay, active),
-        "listening" if active != 0 => (win::Placement::Stay, active),
+        CapsuleState::Ball => (win::Placement::Center, g),
+        CapsuleState::Working => (win::Placement::Stay, active),
+        CapsuleState::Listening if active != 0 => (win::Placement::Stay, active),
         _ if active != 0 => (win::Placement::NearOverlay, 0),
         _ => (win::Placement::Bottom, 0),
     }
@@ -127,11 +142,11 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         drag_id: u64,
     }
     let (mut place, orb) = placement(&c, win::ORB.load(Ordering::Acquire), g);
-    let keyboard = orb == 0 && matches!(c.state, "listening" | "working");
+    let keyboard = orb == 0 && matches!(c.state, CapsuleState::Listening | CapsuleState::Working);
     let shared = app.state::<Arc<Shared>>();
     // 极快的第二次点击也要先把原生窗口摆好。处理中保留原拖动 ID。
-    let initial = keyboard && c.state == "listening";
-    if matches!(c.state, "error" | "toast" | "card") && shared.capsule_drag.load(Ordering::Acquire) != 0 {
+    let initial = keyboard && c.state == CapsuleState::Listening;
+    if matches!(c.state, CapsuleState::Error | CapsuleState::Toast | CapsuleState::Card) && shared.capsule_drag.load(Ordering::Acquire) != 0 {
         place = win::Placement::NearOverlay;
     }
     if initial || !keyboard {
@@ -139,16 +154,16 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
     }
     let drag_id = shared.capsule_drag.load(Ordering::Acquire);
     let floating = place == win::Placement::NearOverlay;
-    let panel = c.state == "card";
+    let panel = c.state == CapsuleState::Card;
     app.state::<Arc<Shared>>().panel.store(if panel { g } else { 0 }, Ordering::Release);
     win::ORB.store(orb, Ordering::Release);
     // 键盘录音、识别和整理共用固定窗口，拖走以后不会被进度消息拉回原位。
     let (w, h) = match c.state {
-        "ball" => BALL_SIZE,
-        "card" => panel_size(false),
-        "error" | "toast" if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
-        "error" => (448.0, 96.0),
-        "toast" => (432.0, 88.0),
+        CapsuleState::Ball => BALL_SIZE,
+        CapsuleState::Card => panel_size(false),
+        CapsuleState::Error | CapsuleState::Toast if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
+        CapsuleState::Error => (448.0, 96.0),
+        CapsuleState::Toast => (432.0, 88.0),
         _ => CAPSULE_SIZE,
     };
     let app_ui = app.clone();
@@ -173,7 +188,7 @@ fn hide(app: &AppHandle) {
         "capsule",
         "capsule",
         Capsule {
-            state: "hidden",
+            state: CapsuleState::Hidden,
             ..Default::default()
         },
     );
@@ -200,7 +215,7 @@ fn show_toast(app: &AppHandle, near: isize, text: impl Into<String>, after: Dura
         app,
         near,
         Capsule {
-            state: "toast",
+            state: CapsuleState::Toast,
             text: text.into(),
             note: String::new(),
         },
@@ -214,7 +229,7 @@ fn show_learned_toast(app: &AppHandle, near: isize, note: learn::Note) {
         Some((wrong, right)) => (format!("undo\u{1f}{wrong}\u{1f}{right}"), Duration::from_millis(5000)),
         None => (String::new(), Duration::from_millis(2600)),
     };
-    let g = show(app, near, Capsule { state: "toast", text: note.text, note: note_field });
+    let g = show(app, near, Capsule { state: CapsuleState::Toast, text: note.text, note: note_field });
     hide_later(app, g, after);
 }
 
@@ -366,7 +381,7 @@ fn format_keys(keys: &[u32]) -> String {
 
 fn update_tray_tooltip(app: &AppHandle, cfg: &config::Config) {
     if let Some(tray) = app.tray_by_id("valley") {
-        let action = if cfg.trigger == "hold" { "按住" } else { "按下" };
+        let action = if cfg.trigger == Trigger::Hold { "按住" } else { "按下" };
         let tip = format!("山谷 Valley · {action} {} 说话", format_keys(&cfg.talk_keys));
         let _ = tray.set_tooltip(Some(tip));
     }
@@ -431,7 +446,7 @@ impl Recording {
                 let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, lead > 0));
                 self.last_raw = std::mem::replace(&mut piece.text, seg.raw);
                 let (aliased, hits) = (seg.aliased, seg.hits);
-                if self.cfg.mode == "deep" {
+                if self.cfg.mode == Mode::Deep {
                     for h in &hits {
                         if !self.committed_hits.contains(h) {
                             self.committed_hits.push(h.clone());
@@ -580,7 +595,7 @@ fn deliver_final(
         && pinned.is_none_or(|field| uia.and_then(win::Uia::field_id).as_deref() == Some(field));
     if !same_target() {
         show(app, now_fg, Capsule {
-            state: "card", text: text.to_owned(), note: "焦点已变，未写入".into(),
+            state: CapsuleState::Card, text: text.to_owned(), note: "焦点已变，未写入".into(),
         });
         return ("card:switched", "switched".into());
     }
@@ -593,7 +608,7 @@ fn deliver_final(
 
     if from_ball && focus != Focus::Editable && focus != Focus::Password {
         show(app, eff_target, Capsule {
-            state: "card", text: text.to_owned(), note: "未确认输入框".into(),
+            state: CapsuleState::Card, text: text.to_owned(), note: "未确认输入框".into(),
         });
         return ("card:no-field", focus_desc);
     }
@@ -615,7 +630,7 @@ fn deliver_final(
         Focus::Editable | Focus::Unknown => {
             if !win::wait_modifiers_released() || !same_target() {
                 show(app, eff_target, Capsule {
-                    state: "card", text: text.to_string(), note: "未写入，可复制".into(),
+                    state: CapsuleState::Card, text: text.to_string(), note: "未写入，可复制".into(),
                 });
                 return ("card:not-ready", focus_desc);
             }
@@ -650,7 +665,7 @@ fn deliver_final(
                 }
                 Err(why) => {
                     show(app, eff_target, Capsule {
-                        state: "card", text: text.to_string(), note: why.into(),
+                        state: CapsuleState::Card, text: text.to_string(), note: why.into(),
                     });
                     ("card:clipboard-err", focus_desc)
                 }
@@ -674,7 +689,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let field = offer.as_ref().and_then(|o| o.field.clone());
         if offer.as_ref().is_some_and(|o| o.window != near)
             || field.as_ref().is_some_and(|id| uia.as_ref().and_then(win::Uia::field_id).as_ref() != Some(id)) {
-            let g = show(app, near, Capsule { state: "error", text: "输入框已变化".into(), note: "no-copy".into() });
+            let g = show(app, near, Capsule { state: CapsuleState::Error, text: "输入框已变化".into(), note: "no-copy".into() });
             hide_later(app, g, Duration::from_secs(2));
             return None;
         }
@@ -689,11 +704,11 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     show_toast(app, near, "密码框不录入", Duration::from_secs(2));
                     return None;
                 }
-                let screen = if cfg.mode == "deep" { context::capture(near) } else { Default::default() };
+                let screen = if cfg.mode == Mode::Deep { context::capture(near) } else { Default::default() };
                 show_overlay(
                     app,
                     near,
-                    Capsule { state: "listening", ..Default::default() },
+                    Capsule { state: CapsuleState::Listening, ..Default::default() },
                 );
                 Some(Recording {
                     busy, started, raw_parts: Vec::new(),
@@ -725,7 +740,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     app,
                     near,
                     Capsule {
-                        state: "error",
+                        state: CapsuleState::Error,
                         text: e,
                         note: "no-copy".into()
                     },
@@ -766,7 +781,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let test_wav = cfg!(debug_assertions) && std::env::var_os("VALLEY_TEST_WAV").is_some();
 
         // 按住模式误触秒松：不等尾音，立即关闭。
-        if !test_wav && no_segments && cfg.trigger == "hold" && held < MIN_HOLD {
+        if !test_wav && no_segments && cfg.trigger == Trigger::Hold && held < MIN_HOLD {
             let _ = rec.stop_raw();
             hide(app);
             return;
@@ -782,7 +797,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             app,
             target,
             Capsule {
-                state: "working",
+                state: CapsuleState::Working,
                 note: note.into(),
                 ..Default::default()
             },
@@ -898,10 +913,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         if let Some(error) = failure {
             let partial = text::join_parts(&st.committed_aliased);
             let message = if partial.is_empty() {
-                Capsule { state: "error", text: format!("识别失败：{error}"), note: "no-copy".into() }
+                Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
             } else {
                 *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
-                Capsule { state: "card", text: partial, note: "末段识别失败，以下仅为已识别部分".into() }
+                Capsule { state: CapsuleState::Card, text: partial, note: "末段识别失败，以下仅为已识别部分".into() }
             };
             let g = show(app, target, message);
             hide_later(app, g, Duration::from_secs(12));
@@ -917,7 +932,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 app,
                 target,
                 Capsule {
-                    state: "error",
+                    state: CapsuleState::Error,
                     text: "没有听到说话".into(),
                     ..Default::default()
                 },
@@ -942,12 +957,12 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let mut all_terms_candidates: Vec<String> = Vec::new();
         let all_screen_terms: Vec<String> = Vec::new();
 
-        if !control.raw && cfg.mode == "deep" {
+        if !control.raw && cfg.mode == Mode::Deep {
             show(
                 app,
                 target,
                 Capsule {
-                    state: "working",
+                    state: CapsuleState::Working,
                     note: "整理中".into(),
                     ..Default::default()
                 },
@@ -1038,7 +1053,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         });
 
         if !test_override && cfg.keep_history && config::get().keep_history {
-            let prompt_ver = if cfg.mode == "deep" { polish::DEEP_PROMPT_VER } else { "faithful-v1" };
+            let prompt_ver = if cfg.mode == Mode::Deep { polish::DEEP_PROMPT_VER } else { "faithful-v1" };
             let meta = serde_json::json!({
                 "app_rev": env!("VALLEY_GIT_REV"),
                 "app_built": env!("VALLEY_BUILD_UNIX"),
@@ -1067,7 +1082,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             history::save(app.clone(), history::Dictation {
                 started: st.started,
                 ms: (total_audio_s * 1000.0).round() as i64,
-                mode: cfg.mode.clone(),
+                mode: cfg.mode.as_str().into(),
                 raw: st.raw_parts.join(""),
                 draft: joined_aliased,
                 text: final_text.clone(),
@@ -1162,7 +1177,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     pending_orb = None;
                     recording = start_recording(&rec, &app, at, Some(offer), true);
                     if let Some(st) = &mut recording {
-                        st.cfg.trigger = "toggle".into();
+                        st.cfg.trigger = Trigger::Toggle;
                         st.fresh = false;
                     }
                 }
@@ -1189,8 +1204,8 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 }
                 Ev::Key(k, at) => {
                     trace!("按键 {k:?}");
-                    let hold = recording.as_ref().map(|st| st.cfg.trigger == "hold")
-                        .unwrap_or_else(|| config::get().trigger == "hold");
+                    let hold = recording.as_ref().map(|st| st.cfg.trigger == Trigger::Hold)
+                        .unwrap_or_else(|| config::get().trigger == Trigger::Hold);
                     match k {
                         Key::Shake => {
                             if recording.is_some() || win::BUSY.load(Ordering::SeqCst)
@@ -1263,7 +1278,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                         (u.probe(target).0 == Focus::Editable).then(|| win::field_id(&el)).flatten()
                     });
                     if target != win::foreground() || !rx.is_empty() { continue; }
-                    let id = show(&app, target, Capsule { state: "ball", ..Default::default() });
+                    let id = show(&app, target, Capsule { state: CapsuleState::Ball, ..Default::default() });
                     ball = Some(Offer { id, window: target, field });
                 }
             }
@@ -1508,7 +1523,7 @@ pub fn run() {
             let open = MenuItem::with_id(app, "open", "打开设置", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出山谷", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
-            let action = if cfg.trigger == "hold" { "按住" } else { "按下" };
+            let action = if cfg.trigger == Trigger::Hold { "按住" } else { "按下" };
             TrayIconBuilder::with_id("valley")
                 .icon(app.default_window_icon().cloned().expect("icon"))
                 .tooltip(format!("山谷 Valley · {action} {} 说话", format_keys(&cfg.talk_keys)))
@@ -1563,7 +1578,7 @@ mod pipeline_tests {
 
     #[test]
     fn working_capsule_stays_where_it_is() {
-        let working = Capsule { state: "working", ..Default::default() };
+        let working = Capsule { state: CapsuleState::Working, ..Default::default() };
         assert_eq!(placement(&working, 0, 8), (win::Placement::Stay, 0));
     }
 
@@ -1571,14 +1586,14 @@ mod pipeline_tests {
     fn mouse_recording_keeps_the_same_window_until_delivery() {
         use win::Placement::*;
         let view = |state, note: &str| Capsule { state, note: note.into(), ..Default::default() };
-        assert_eq!(placement(&view("ball", ""), 0, 7), (Center, 7));
-        assert_eq!(placement(&view("ball", "改写"), 0, 8), (Center, 8));
-        for state in ["listening", "working"] {
+        assert_eq!(placement(&view(CapsuleState::Ball, ""), 0, 7), (Center, 7));
+        assert_eq!(placement(&view(CapsuleState::Ball, "改写"), 0, 8), (Center, 8));
+        for state in [CapsuleState::Listening, CapsuleState::Working] {
             assert_eq!(placement(&view(state, "改写"), 7, 9), (Stay, 7));
-            let expected = if state == "listening" { Bottom } else { Stay };
+            let expected = if state == CapsuleState::Listening { Bottom } else { Stay };
             assert_eq!(placement(&view(state, ""), 0, 9), (expected, 0));
         }
-        assert_eq!(placement(&view("card", ""), 7, 10), (NearOverlay, 0));
+        assert_eq!(placement(&view(CapsuleState::Card, ""), 7, 10), (NearOverlay, 0));
     }
 
     #[test]
