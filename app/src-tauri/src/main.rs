@@ -23,6 +23,18 @@ fn main() {
         valley_lib::polish::guard_stdin();
         return;
     }
+    // 评测走和正式版同一份文字管线（见 polish::pipeline_stdin）。可选第二个参数是数据目录。
+    if args.get(1).is_some_and(|a| a == "--pipeline") {
+        let dir = match args.get(2) {
+            Some(d) => std::path::PathBuf::from(d),
+            None => match std::env::var_os("APPDATA") {
+                Some(root) => std::path::PathBuf::from(root).join("local.valley.voice"),
+                None => std::process::exit(1),
+            },
+        };
+        valley_lib::polish::pipeline_stdin(dir);
+        return;
+    }
     // 同一个程序带 --engine 启动就是推理进程（见 engine.rs）。
     if args.get(1).is_some_and(|a| a == "--engine") && args.len() >= 4 {
         valley_lib::engine::serve(std::path::Path::new(&args[2]), std::path::Path::new(&args[3]));

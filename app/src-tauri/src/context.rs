@@ -6,8 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use valley_text::screen::{deep_text, merge, secret_line};
 #[cfg(test)]
-use valley_text::screen::{pick_lines, MERGED_MAX};
-pub(crate) use valley_text::screen::DEEP_SCREEN_MAX;
+use valley_text::screen::{pick_lines, DEEP_SCREEN_MAX, MERGED_MAX};
 
 pub(crate) type Snapshot = Arc<Snap>;
 
