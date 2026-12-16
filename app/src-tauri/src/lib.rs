@@ -1683,4 +1683,93 @@ mod pipeline_tests {
         assert!(decode_piece(&[0.0; 3200], |_| panic!("silence")).unwrap().is_none());
         assert_eq!(text::join_parts(&["使用 Claude".into(), "Code".into(), "检查".into()]), "使用 Claude Code检查");
     }
+
+    fn wav_pcm16k(path: &str) -> Vec<f32> {
+        let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(&bytes[..4], b"RIFF");
+        let mut at = 12;
+        let mut fmt_ok = false;
+        while at + 8 <= bytes.len() {
+            let id = &bytes[at..at + 4];
+            let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+            let body = &bytes[at + 8..(at + 8 + len).min(bytes.len())];
+            if id == b"fmt " {
+                // PCM、单声道、16 kHz、16 位
+                fmt_ok = body[..4] == [1, 0, 1, 0] && body[4..8] == 16000u32.to_le_bytes() && body[14..16] == [16, 0];
+            } else if id == b"data" {
+                assert!(fmt_ok, "{path} 要 16 kHz 单声道 16 位 PCM");
+                return body.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.).collect();
+            }
+            at += 8 + len + (len & 1);
+        }
+        panic!("{path} 没有 data 块");
+    }
+
+    /// 黄金回放：用生产的切段、识别重试、去重叠、规范化、词典替换和拼接逐条重放 WAV，
+    /// 每条写一行 JSON：忠实模式成品 `faithful`，以及整理模式发给云端的 `<terms>`。
+    /// VALLEY_GOLDEN_LIST 每行一个 WAV；VALLEY_GOLDEN_DICT 是词典快照目录；VALLEY_GOLDEN_OUT 是输出 JSONL；
+    /// VALLEY_REPLAY_EXE 指向提供 `--engine` 的 valley.exe。
+    #[test]
+    #[ignore = "需要识别模型和显卡，由 eval/golden.py 调用"]
+    fn golden_replay() {
+        let Some(list) = std::env::var_os("VALLEY_GOLDEN_LIST") else { return };
+        let out_path = std::env::var_os("VALLEY_GOLDEN_OUT").expect("VALLEY_GOLDEN_OUT");
+        assert!(std::env::var_os("VALLEY_REPLAY_EXE").is_some(), "VALLEY_REPLAY_EXE");
+        if let Some(dir) = std::env::var_os("VALLEY_GOLDEN_DICT") {
+            config::init(dir.into());
+        }
+        dict::init();
+        let mut engine = engine::Engine::spawn().unwrap();
+        engine.wait_ready(Duration::from_secs(120)).unwrap();
+        let mut lines = Vec::new();
+        for wav in std::fs::read_to_string(list).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let pcm = wav_pcm16k(wav);
+            let mut st = empty_recording();
+            let style = asr_style_for(&st.cfg.mode);
+            let mut cap = audio::ReplayCapture::new();
+            let mut error = None;
+            for chunk in pcm.chunks(3200) {
+                cap.push(chunk);
+                if let audio::Cut::Audio { samples, lead, .. } = cap.take_segment(st.seg_start) {
+                    st.lead = lead;
+                    let request = [st.id, st.seg_start as u64];
+                    let result = decode_piece(&samples, |p| engine.transcribe(p, style, request));
+                    st.commit_segment(result, samples.len());
+                }
+            }
+            let (all_raw, base) = cap.stop();
+            let no_segments = st.committed_aliased.is_empty();
+            let committed_at = st.seg_start.saturating_sub(base).min(all_raw.len());
+            let tail_lead = if st.seg_start > 0 && !no_segments { audio::overlap_samples(16000).min(committed_at) } else { 0 };
+            let request = [st.id, st.seg_start as u64];
+            let mut parts = st.committed_aliased.clone();
+            let mut raw_parts = st.raw_parts.clone();
+            match decode_piece(&all_raw[committed_at - tail_lead..], |p| engine.transcribe(p, style, request)) {
+                Ok(Some(piece)) => {
+                    let tail = if tail_lead > 0 { text::drop_overlap(&st.last_raw, &piece.text) } else { piece.text.as_str() };
+                    let (aliased, _) = dict::apply(&text::normalize(tail));
+                    raw_parts.push(piece.text.clone());
+                    if !aliased.trim().is_empty() {
+                        parts.push(aliased);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => error = Some(e),
+            }
+            let faithful = text::join_parts(&parts);
+            let terms = dict::candidates_for(&faithful, 15);
+            println!("{wav}: {} 段 {faithful}", parts.len());
+            lines.push(serde_json::json!({
+                "wav": wav,
+                "segments": parts.len(),
+                "defer_tail": st.defer_tail,
+                "error": error,
+                "raw": raw_parts.join(""),
+                "faithful": faithful,
+                "terms": terms,
+            }).to_string());
+        }
+        drop(engine);
+        std::fs::write(out_path, lines.join("\n") + "\n").unwrap();
+    }
 }

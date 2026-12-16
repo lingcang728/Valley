@@ -116,6 +116,34 @@ impl CaptureState {
     }
 }
 
+/// 黄金回放用：照录音线程 `TakeSegment` / `Stop` 的顺序喂入 16 kHz 样本，按生产规则切段。
+#[cfg(test)]
+pub(crate) struct ReplayCapture(CaptureState);
+
+#[cfg(test)]
+impl ReplayCapture {
+    pub(crate) fn new() -> Self {
+        Self(CaptureState::new(16000))
+    }
+
+    pub(crate) fn push(&mut self, pcm: &[f32]) {
+        self.0.push_mono(pcm);
+    }
+
+    pub(crate) fn take_segment(&mut self, from: usize) -> Cut {
+        let keep_from = from.saturating_sub(OVERLAP_FRAMES * self.0.frame_len);
+        if keep_from > self.0.base {
+            self.0.release_before(keep_from);
+        }
+        self.0.cut(from, 16000)
+    }
+
+    /// 返回还没释放的样本和它们的起始序号，同 `Recorder::stop_buffer`。
+    pub(crate) fn stop(self) -> (Vec<f32>, usize) {
+        (self.0.samples, self.0.base)
+    }
+}
+
 enum Cmd {
     Start {
         mic: String,
