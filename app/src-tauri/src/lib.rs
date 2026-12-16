@@ -1719,12 +1719,19 @@ mod pipeline_tests {
             let style = ASR_STYLE;
             let mut cap = audio::ReplayCapture::new();
             let mut error = None;
+            // 每段识别原文和「开头是否带着上一段末尾」，评测把它交给 `valley.exe --pipeline` 重放文字处理。
+            let mut pieces: Vec<serde_json::Value> = Vec::new();
+            let mut asr_ms = 0u64;
             for chunk in pcm.chunks(3200) {
                 cap.push(chunk);
                 if let audio::Cut::Audio { samples, lead, .. } = cap.take_segment(st.seg_start) {
                     st.lead = lead;
                     let request = [st.id, st.seg_start as u64];
                     let result = decode_piece(&samples, |p| engine.transcribe(p, style, request));
+                    if let Ok(Some(p)) = &result {
+                        pieces.push(serde_json::json!([p.text, lead > 0]));
+                        asr_ms += p.ms;
+                    }
                     st.commit_segment(result, samples.len());
                 }
             }
@@ -1737,6 +1744,8 @@ mod pipeline_tests {
             let mut raw_parts = st.raw_parts.clone();
             match decode_piece(&all_raw[committed_at - tail_lead..], |p| engine.transcribe(p, style, request)) {
                 Ok(Some(piece)) => {
+                    pieces.push(serde_json::json!([piece.text, tail_lead > 0]));
+                    asr_ms += piece.ms;
                     let seg = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0));
                     raw_parts.push(seg.raw);
                     let aliased = seg.aliased;
@@ -1758,6 +1767,8 @@ mod pipeline_tests {
                 "raw": raw_parts.join(""),
                 "faithful": faithful,
                 "terms": terms,
+                "pieces": pieces,
+                "asr_ms": asr_ms,
             }).to_string());
         }
         drop(engine);

@@ -2,7 +2,7 @@
 
 支持：
   1. build  : 从本机带原音的历史中抽 100 长 + 100 短，永久归档至 eval\\corpus\\bench_ls200
-  2. asr    : 串行跑生产 valley.exe --engine（自动复用 bench200 已有缓存，>28s 按能量低谷切段）
+  （识别改用 local_loop.py asr-bench，走正式版代码；这里原来的 asr 子命令自己切段，2026-12-16 删）
   3. mine   : 从 200 条 ASR vs Typeless 差异中自动提取高频中英文错词/同音误听
   4. report : 输出长 100 / 短 100 / 总计 200 三维量化对照表（相似度、参考覆盖、分段/列表对齐、护栏退回、润色改偏、延迟）
 整理评测改用 local_loop.py polish-bench（云端）；本地 Qwen 润色 2026-12-15 已删。
@@ -24,14 +24,13 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import diagnose_history as diag  # noqa: E402
-import personal_bench as pb  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ["APPDATA"]) / "local.valley.voice"
 DB = DATA / "history.sqlite3"
 TYPELESS_REC = Path(os.environ["APPDATA"]) / "Typeless.exe" / "Recordings"
 LS_DIR = Path(__file__).resolve().parent / "corpus" / "bench_ls200"
-OLD_ASR_CACHE = Path(__file__).resolve().parent / "corpus" / "bench200/asr_raw.jsonl"
+LATIN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._+-]{2,}")
 
 # ------------------------------------------------------------------ 1. 构建 100 长 + 100 短
 
@@ -138,102 +137,17 @@ def cmd_build(bench_dir: Path, seed: int) -> None:
     )
 
 
-# ------------------------------------------------------------------ 2. 串行 ASR（复用缓存）
-
-def cmd_asr(bench_dir: Path) -> None:
-    manifest = [json.loads(l) for l in (bench_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    cache: dict[str, dict] = {}
-    for p in (OLD_ASR_CACHE, bench_dir / "asr_raw.jsonl"):
-        if p.is_file():
-            for l in p.read_text(encoding="utf-8").splitlines():
-                if l.strip():
-                    r = json.loads(l)
-                    if r.get("asr_ok") and r.get("raw_asr"):
-                        cache[r["id"]] = r
-
-    todo = [m for m in manifest if m["id"] not in cache]
-    print(f"Total={len(manifest)} | cache_hit={len(manifest)-len(todo)} | to_transcribe={len(todo)}", flush=True)
-
-    proc = None
-    if todo:
-        proc = subprocess.Popen(
-            [str(pb.VALLEY_EXE), "--engine", str(pb.ASR_RUNTIME), str(pb.ASR_MODEL)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    try:
-        if proc is not None:
-            ready = pb.read_engine_reply(proc)
-            if not ready.get("ready"):
-                raise RuntimeError(f"ASR init failed: {ready}")
-            print(f"Engine ready in {ready.get('ms')} ms", flush=True)
-
-        results = []
-        t0 = time.perf_counter()
-        done = 0
-        for i, item in enumerate(manifest):
-            if item["id"] in cache:
-                c = cache[item["id"]]
-                raw_asr, asr_ms, ok, err = c["raw_asr"], c["asr_ms"], True, ""
-            else:
-                assert proc is not None
-                try:
-                    raw_asr, asr_ms, ok, err = pb.transcribe_clip(proc, bench_dir / item["audio"], i)
-                except Exception as exc:
-                    raw_asr, asr_ms, ok, err = "", 0, False, str(exc)
-                done += 1
-                if done % 25 == 0 or done == len(todo):
-                    print(f"  ASR [{done:3d}/{len(todo)}] elapsed={time.perf_counter()-t0:.1f}s", flush=True)
-            sim, cov = diag.sim_and_cov(raw_asr, item["reference"])
-            results.append({
-                **item,
-                "raw_asr": raw_asr,
-                "asr_ms": asr_ms,
-                "asr_ok": ok,
-                "asr_error": err,
-                "raw_sim": round(sim, 3),
-                "raw_cov": round(cov, 3),
-            })
-            if done and done % 25 == 0:
-                (bench_dir / "asr_raw.jsonl").write_text(
-                    "\n".join(json.dumps(r, ensure_ascii=False) for r in results) + "\n", encoding="utf-8"
-                )
-
-        (bench_dir / "asr_raw.jsonl").write_text(
-            "\n".join(json.dumps(r, ensure_ascii=False) for r in results) + "\n", encoding="utf-8"
-        )
-        for st in ("long", "short"):
-            sub = [r for r in results if r["stratum"] == st]
-            print(
-                f"  {st:6s} n={len(sub):3d} avg_raw_sim={sum(x['raw_sim'] for x in sub)/len(sub)*100:.1f}% "
-                f"avg_raw_cov={sum(x['raw_cov'] for x in sub)/len(sub)*100:.1f}%"
-            )
-    finally:
-        if proc is not None:
-            if proc.stdin:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-
-
-# ------------------------------------------------------------------ 3. 自动挖掘中英文高频误听
-
 def cmd_mine(bench_dir: Path) -> None:
-    rows = [json.loads(l) for l in (bench_dir / "asr_raw.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    asr = bench_dir / "asr_prod.jsonl"  # local_loop.py asr-bench 的输出；没有就用旧的
+    if not asr.is_file():
+        asr = bench_dir / "asr_raw.jsonl"
+    rows = [json.loads(l) for l in asr.read_text(encoding="utf-8").splitlines() if l.strip()]
     latin_missed = Counter()
     cn_subs = Counter()
     for r in rows:
         raw, ref = r["raw_asr"], r["reference"]
         raw_l = raw.lower()
-        for m in pb.LATIN_RE.finditer(ref):
+        for m in LATIN_RE.finditer(ref):
             w = m.group(0)
             if len(w) >= 3 and w.lower() not in raw_l:
                 latin_missed[w] += 1
@@ -263,40 +177,7 @@ def cmd_mine(bench_dir: Path) -> None:
     (bench_dir / "mined_errors.json").write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-# ------------------------------------------------------------------ 4. 升级版候选召回 + 护栏 + Prompt Profiles
-
-CONTEXT_HINTS = [
-    (["录音", "听写", "转写", "转录", "转落", "专入", "转入", "双录", "认测", "润色", "山谷", "山格", "闪谷", "三口", "typescript", "tablet", "tabular", "tablist", "type list", "typelist"],
-     ["Typeless", "山谷Valley", "深度润色", "自然整理", "转录", "双录"]),
-    (["页脚", "夜角", "页眉", "居中", "聚中", "字号", "排版", "标题", "表格"],
-     ["页脚", "居中", "排版"]),
-    (["相似", "像素度", "覆盖", "延迟", "护栏", "退回", "分段"],
-     ["相似度", "覆盖率", "延迟", "护栏", "分段"]),
-    (["轻声", "精神", "增益", "正义", "底噪", "缔造", "分贝", "db", "麦克风"],
-     ["轻声", "增益", "底噪"]),
-]
-
-
-def extra_context_terms(text: str) -> list[str]:
-    low = text.lower()
-    out: list[str] = []
-    for triggers, terms in CONTEXT_HINTS:
-        if any(t in low for t in triggers):
-            for term in terms:
-                if term not in out:
-                    out.append(term)
-    return out
-
-
-def dict_hits_and_cands(text: str, rules: list[tuple[re.Pattern, str]], use_extra: bool) -> tuple[str, list[str]]:
-    draft, hits = pb.apply_dict(pb.normalize_text(text), rules)
-    terms = list(hits)
-    if use_extra:
-        for t in extra_context_terms(draft):
-            if t not in terms:
-                terms.append(t)
-    return draft, terms
-
+# ------------------------------------------------------------------ 4. 报告
 
 def summarize(rows: list[dict]) -> dict:
     n = max(1, len(rows))
@@ -347,7 +228,6 @@ def main() -> None:
     sub = parser.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
     b.add_argument("--seed", type=int, default=2026)
-    sub.add_parser("asr")
     sub.add_parser("mine")
     r = sub.add_parser("report")
     r.add_argument("profiles", nargs="+")
@@ -355,8 +235,6 @@ def main() -> None:
 
     if args.cmd == "build":
         cmd_build(args.bench_dir, args.seed)
-    elif args.cmd == "asr":
-        cmd_asr(args.bench_dir)
     elif args.cmd == "mine":
         cmd_mine(args.bench_dir)
     elif args.cmd == "report":
