@@ -51,10 +51,46 @@ fn touch(entry: &mut LearnedEntry) {
     entry.device = device;
 }
 
+/// 分拣决定。`stamps` 按词条编号记最后一次改决定的时间和来源（同步用），只由后端写，前端传来的不算。
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Decisions {
     accept: HashMap<String, bool>,
     canonical: HashMap<String, String>,
+    #[serde(default)]
+    stamps: HashMap<String, Stamp>,
+    /// 旧版写过的其它字段原样留着。
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Stamp {
+    updated: i64,
+    owner: String,
+    device: String,
+}
+
+impl Stamp {
+    fn now() -> Self {
+        let (owner, device) = crate::config::identity();
+        Self { updated: now_ms(), owner, device }
+    }
+}
+
+impl Decisions {
+    /// 以 `old` 的记录为底，给决定变了的词条记上现在的时间；`fill` 时没有记录的也补上。
+    fn restamp(&mut self, old: &Decisions, fill: bool) {
+        self.stamps = old.stamps.clone();
+        self.extra = old.extra.clone();
+        let ids: std::collections::HashSet<&String> = self.accept.keys().chain(self.canonical.keys())
+            .chain(old.accept.keys()).chain(old.canonical.keys()).collect();
+        for id in ids {
+            let changed = self.accept.get(id) != old.accept.get(id) || self.canonical.get(id) != old.canonical.get(id);
+            if changed || (fill && !self.stamps.contains_key(id)) {
+                self.stamps.insert(id.clone(), Stamp::now());
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -119,11 +155,18 @@ pub fn init() {
 }
 
 /// 正式版启动时调用（在 `config::ensure_identity` 之后、`init` 之前）：
-/// 数据目录里还没有 vocab.json 就按程序自带的默认值写一份；learned.json 里旧格式的词补上编号、修改时间和来源。
+/// 数据目录里还没有 vocab.json 就按程序自带的默认值写一份；learned.json 里旧格式的词、dictionary-v2.json 里没有记录的分拣决定补上修改时间和来源。
 /// 不放进 `init`：黄金回放也调 `init`，不能往词典快照目录里写文件。
 pub fn prepare_files() -> Result<(), String> {
     if !crate::config::dir().join("vocab.json").exists() {
         replace_json("vocab.json", &Vocab::builtin())?;
+    }
+    if let Some(mut file) = read_json::<DictionaryFile>("dictionary-v2.json")? {
+        let old = file.decisions.clone();
+        file.decisions.restamp(&old, true);
+        if file.decisions != old {
+            replace_json("dictionary-v2.json", &file)?;
+        }
     }
     let Some(mut store) = read_json::<LearnedStore>("learned.json")? else { return Ok(()) };
     let mut changed = false;
@@ -182,9 +225,10 @@ pub fn get_decisions() -> Result<Option<Decisions>, String> {
     Ok(st.decisions.clone())
 }
 
-pub fn set_dictionary(entries: Vec<AliasEntry>, decisions: Decisions) -> Result<(), String> {
+pub fn set_dictionary(entries: Vec<AliasEntry>, mut decisions: Decisions) -> Result<(), String> {
     let mut st = cell().write().unwrap();
     st.ensure_loaded()?;
+    decisions.restamp(&st.decisions.clone().unwrap_or_default(), false);
     if st.base == entries && st.decisions.as_ref() == Some(&decisions) {
         return Ok(());
     }
@@ -418,6 +462,27 @@ mod tests {
         for _ in 0..3 { note_correction(&mut store, "扁肉", "扁食", "test", false); }
         assert!(store.learned.is_empty());
         assert_eq!(store.suggestions[0].count, 3);
+    }
+
+    #[test]
+    fn decisions_stamp_only_what_changed() {
+        let old: Decisions = serde_json::from_str(r#"{"accept":{"a":false,"b":true},"canonical":{},"sound_alike":true}"#).unwrap();
+        let mut filled = old.clone();
+        filled.restamp(&old, true);
+        assert_eq!(filled.stamps.len(), 2);
+        assert_eq!(serde_json::to_value(&filled).unwrap()["sound_alike"], true);
+        // 前端传来的不带 stamps 和旧字段；只有改了的 b、新加的 c 换时间
+        let mut next: Decisions = serde_json::from_str(r#"{"accept":{"a":false,"b":false,"c":true},"canonical":{}}"#).unwrap();
+        let before = filled.stamps["a"].updated;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        next.restamp(&filled, false);
+        assert_eq!(next.stamps["a"].updated, before);
+        assert!(next.stamps["b"].updated > before && next.stamps["c"].updated > before);
+        assert_eq!(next.extra, filled.extra);
+        // 没改决定：和旧的相等，set_dictionary 不写盘
+        let mut same: Decisions = serde_json::from_str(r#"{"accept":{"a":false,"b":false,"c":true},"canonical":{}}"#).unwrap();
+        same.restamp(&next, false);
+        assert!(same == next);
     }
 
     #[test]
