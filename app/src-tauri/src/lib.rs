@@ -1356,6 +1356,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             let report = serde_json::json!({
                 "session": st.id,
                 "app_rev": env!("VALLEY_GIT_REV"),
+                "app_built": env!("VALLEY_BUILD_UNIX"),
                 "mode": cfg.mode,
                 "mic": st.mic_name,
                 "focus_app": st.focus_app,
@@ -1382,6 +1383,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             };
             let meta = serde_json::json!({
                 "app_rev": env!("VALLEY_GIT_REV"),
+                "app_built": env!("VALLEY_BUILD_UNIX"),
                 "prompt_ver": prompt_ver,
                 "mode": cfg.mode,
                 "mic": st.mic_name,
