@@ -373,6 +373,8 @@ fn update_tray_tooltip(app: &AppHandle, cfg: &config::Config) {
 }
 
 struct Recording {
+    /// 录音和处理期间一直拿着，`Recording` 丢掉（取消、收尾的任一出口）就放下 `BUSY`。
+    busy: win::Busy,
     started: i64,
     raw_parts: Vec<String>,
     target: isize,
@@ -680,10 +682,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             Ok(mic_name) => {
                 let opened = Instant::now();
                 let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-                win::BUSY.store(true, Ordering::SeqCst);
+                let busy = win::Busy::hold();
                 if uia.as_ref().is_some_and(|u| u.probe(near).0 == Focus::Password) {
                     let _ = rec.stop_raw();
-                    win::BUSY.store(false, Ordering::SeqCst);
+                    drop(busy);
                     show_toast(app, near, "密码框不录入", Duration::from_secs(2));
                     return None;
                 }
@@ -694,7 +696,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     Capsule { state: "listening", ..Default::default() },
                 );
                 Some(Recording {
-                    started, raw_parts: Vec::new(),
+                    busy, started, raw_parts: Vec::new(),
                     target: near, field, from_ball,
                     screen,
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
@@ -719,7 +721,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 })
             }
             Err(e) => {
-                win::BUSY.store(false, Ordering::SeqCst);
                 let g = show(
                     app,
                     near,
@@ -740,7 +741,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             st.screen.stop();
             win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
             log_keys(app, "取消");
-            win::BUSY.store(false, Ordering::SeqCst);
             let _ = rec.stop_raw();
             hide(app);
         }
@@ -768,7 +768,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         // 按住模式误触秒松：不等尾音，立即关闭。
         if !test_wav && no_segments && cfg.trigger == "hold" && held < MIN_HOLD {
             let _ = rec.stop_raw();
-            win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
             return;
         }
@@ -791,7 +790,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let mut control = Finishing { events: rx, esc_raw: cfg.esc_raw, raw: false };
         if !test_wav && control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
             let _ = rec.stop_raw();
-            win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
             return;
         }
@@ -799,10 +797,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         // 在等待分段结果之前关闭麦克风并固定尾音边界，不把推理耗时录进下一段。
         let (all_raw, rate, base, mut prefix) = rec.stop_buffer();
         let capture_ms = released.elapsed().as_millis();
-        let abort = || {
-            win::BUSY.store(false, Ordering::SeqCst);
-            hide(app);
-        };
+        let abort = || hide(app);
         let t_pending = Instant::now();
         if let Some(pending) = st.pending.take() {
             match control.decode(&pending) {
@@ -854,7 +849,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         };
 
         if !test_override && no_segments && st.seg_start == 0 && tail_16k.len() < 4800 {
-            win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
             return;
         }
@@ -909,7 +903,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
                 Capsule { state: "card", text: partial, note: "末段识别失败，以下仅为已识别部分".into() }
             };
-            win::BUSY.store(false, Ordering::SeqCst);
             let g = show(app, target, message);
             hide_later(app, g, Duration::from_secs(12));
             return;
@@ -920,7 +913,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
         let joined_aliased = text::join_parts(&all_aliased_parts);
         if joined_aliased.trim().is_empty() {
-            win::BUSY.store(false, Ordering::SeqCst);
             let g = show(
                 app,
                 target,
@@ -1016,7 +1008,8 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let t_deliver = Instant::now();
         let (how, focus_desc) =
             deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball);
-        win::BUSY.store(false, Ordering::SeqCst);
+        // 交付完就算处理完，后面写历史和日志时热键、悬浮球已经可以用。
+        drop(st.busy);
         if how == "blocked:password" { return; }
         *app.state::<Arc<Shared>>().last.lock().unwrap() = final_text.clone();
 
@@ -1613,7 +1606,7 @@ mod pipeline_tests {
 
     fn empty_recording() -> Recording {
         Recording {
-            started: 0, raw_parts: Vec::new(),
+            busy: win::Busy::hold(), started: 0, raw_parts: Vec::new(),
             target: 0, field: None, from_ball: false,
             screen: Default::default(),
             id: 1, cfg: config::Config::default(), t0: Instant::now(), fresh: false,

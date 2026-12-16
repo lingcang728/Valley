@@ -117,6 +117,23 @@ static TALK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TALK_OTHER: AtomicBool = AtomicBool::new(false);
 /// 主控线程在录音或处理时置位：这时 Esc 归山谷。
 pub static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// 拿着它就是「山谷正在处理一段录音」：拿到时置上 `BUSY`，丢掉时放下。
+/// 同一时间只有一段录音，不嵌套；提前结束的分支不用再各自记得放下。
+pub struct Busy(());
+
+impl Busy {
+    pub fn hold() -> Self {
+        BUSY.store(true, Ordering::SeqCst);
+        Busy(())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
 /// 最近一次按回车的系统时间（单调毫秒），纠错学习用来判断「发出去了」。
 pub static ENTER_AT: AtomicU32 = AtomicU32::new(0);
 /// 录新快捷键：设置窗口点了「改」之后，下一组按键交给它，不触发任何功能。
