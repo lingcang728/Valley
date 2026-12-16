@@ -28,6 +28,8 @@ export interface CapsuleViewProps {
   level?: number
   /** 隐藏时停止波纹订阅和定时器。 */
   active?: boolean
+  /** Typeless 也在录或在整理：左边画一个小球（它自己的录音条被山谷藏起来了）。 */
+  typeless?: boolean
   /** 报错文案 / 提示文案 / 结果卡片正文。 */
   text?: string
   /** 处理中的副文案（如「自然整理中」）/ 结果卡片底部提示。 */
@@ -66,6 +68,7 @@ export function CapsuleView({
   levelRef,
   level,
   active = true,
+  typeless = false,
   text = '',
   note = '',
   onCancel,
@@ -82,7 +85,7 @@ export function CapsuleView({
 
   useLayoutEffect(() => {
     if (visible && root.current) followGlass(root.current)
-  }, [renderState, visible])
+  }, [renderState, visible, typeless])
 
   if (renderState === 'card') {
     return <ResultPanel key={generation} id={generation} text={text} note={note} onClose={onClose} onCopy={onCopy} />
@@ -125,6 +128,7 @@ export function CapsuleView({
   const showCopy = renderState === 'error' && !nothing && note !== 'no-copy'
   const isListening = renderState === 'listening'
   const compact = isListening || renderState === 'working'
+  const withTypeless = typeless && compact
 
   const faceNode = (
     <span className={`flex items-center justify-center overflow-hidden ${compact ? 'w-[136px]' : 'max-w-[300px] px-2'}`}>
@@ -143,8 +147,16 @@ export function CapsuleView({
   return (
     <div
       ref={root}
-      className={`transition-opacity duration-150 ${visible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
+      className={`flex items-center gap-1.5 transition-opacity duration-150 ${visible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
     >
+      {/* 左边小球 = Typeless 也在录；右边留同宽的空位，胶囊仍在窗口正中。 */}
+      {withTypeless && (
+        <GlassButtonGroup aria-label="Typeless 也在录" size="sm" className="rise-in bg-neutral-900/85 text-white">
+          <GlassButtonGroupText className="!w-7 !px-0 !opacity-100">
+            <span aria-hidden className="capsule-dot size-1.5 rounded-full bg-current" />
+          </GlassButtonGroupText>
+        </GlassButtonGroup>
+      )}
       <GlassButtonGroup aria-label="录音胶囊" size="sm" className="!gap-1.5">
         <GlassButtonGroup size="sm" className="bg-neutral-900/85 text-white">
           <GlassButtonGroupItem aria-label="取消" className="!w-7 !px-0" onClick={onCancel}>
@@ -173,6 +185,7 @@ export function CapsuleView({
           )}
         </GlassButtonGroup>
       </GlassButtonGroup>
+      {withTypeless && <span aria-hidden className="w-8 shrink-0" />}
     </div>
   )
 }

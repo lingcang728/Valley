@@ -1,9 +1,13 @@
 //! 山谷和 Typeless 打交道的地方都在这里。Typeless 订阅到期时把 `config.json` 的 `typeless` 关掉，
 //! 下面这些就一起停（已经导入历史库的记录留着）：
 //! - 后台跟录：共用说话键（键盘钩子看 `shared()`），山谷收尾时拦下它晚到的那次粘贴；
+//! - 山谷录音和等结果时藏起它的录音条，胶囊左边画个小球表示它也在录（`bar`）；
 //! - 只读导入它的历史、读它的录音给历史页播放（`history`）。
 
+mod bar;
 pub(crate) mod history;
+
+pub use bar::{active as bar_active, on_change as on_bar};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -30,6 +34,7 @@ pub fn enabled(cfg: &Config) -> bool {
 /// 设置变了以后调用，之后再换键盘钩子的绑定（`win::set_bindings` 会按它重注册热键）。
 pub fn set_shared(on: bool) {
     SHARED.store(on, Ordering::Relaxed);
+    if on { bar::restore(); }
 }
 
 #[inline]
@@ -37,10 +42,19 @@ pub(crate) fn shared() -> bool {
     SHARED.load(Ordering::Relaxed)
 }
 
-/// 山谷这次录音结束（松键或取消）时调用：从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴。
+/// 山谷开始录音（麦克风已打开）：Typeless 的录音条一撑开就藏。
+pub fn recording_started() {
+    if shared() {
+        bar::hide_until(u64::MAX);
+    }
+}
+
+/// 山谷这次录音结束（松键或取消）时调用：从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴，它的录音条也藏到那时。
 pub fn recording_ended(ms: u64) {
     if shared() {
-        PASTE_UNTIL.store(win::now_ms() + ms, Ordering::Relaxed);
+        let until = win::now_ms() + ms;
+        PASTE_UNTIL.store(until, Ordering::Relaxed);
+        bar::hide_until(until);
     }
 }
 

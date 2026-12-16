@@ -139,6 +139,8 @@ fn placement(c: &Capsule, active: u64, g: u64) -> (win::Placement, u64) {
 
 // 32 高，左右各 32，中间 156，间距 6。只留 4 像素边距。
 const CAPSULE_SIZE: (f64, f64) = (240., 40.);
+/// 和 Typeless 共用说话键时两边各多留 38（32 的小球 + 6 的间距），胶囊照旧居中，小球在左边。
+const CAPSULE_SIZE_TYPELESS: (f64, f64) = (316., 40.);
 const BALL_SIZE: (f64, f64) = (60., 60.);
 /// 摇鼠标后等一小会儿再出球，避免甩动途中就弹。
 const BALL_DELAY: Duration = Duration::from_millis(100);
@@ -163,6 +165,8 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         generation: u64,
         floating: bool,
         drag_id: u64,
+        /// Typeless 也在录或在整理（它的录音条被藏起来了），胶囊左边画小球。
+        typeless: bool,
     }
     let (mut place, orb) = placement(&c, OVERLAY.orb(), g);
     let keyboard = orb == 0 && matches!(c.state, CapsuleState::Listening | CapsuleState::Working);
@@ -185,6 +189,7 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         CapsuleState::Error | CapsuleState::Toast if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
         CapsuleState::Error => (448.0, 96.0),
         CapsuleState::Toast => (432.0, 88.0),
+        _ if typeless::shared() => CAPSULE_SIZE_TYPELESS,
         _ => CAPSULE_SIZE,
     };
     let app_ui = app.clone();
@@ -192,7 +197,7 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         if OVERLAY.generation() != g && !(initial && OVERLAY.drag() == g) { return; }
         if let (Some(hwnd), Some(win_w)) = (capsule_hwnd(&app_ui), app_ui.get_webview_window("capsule")) {
             win::show_capsule(hwnd, near, w, h, win_w.scale_factor().unwrap_or(1.), place);
-            let _ = app_ui.emit_to("capsule", "capsule", View { content: c, orb, generation: g, floating, drag_id });
+            let _ = app_ui.emit_to("capsule", "capsule", View { content: c, orb, generation: g, floating, drag_id, typeless: typeless::bar_active() });
         }
     });
     g
@@ -982,6 +987,7 @@ impl Controller {
             return None;
         }
         if st.cfg.mode == Mode::Deep { st.screen = context::capture(near); }
+        typeless::recording_started();
         show(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
         st.field = field;
         st.from_ball = from_ball;
@@ -1530,6 +1536,8 @@ pub fn run() {
                 ev_tx: tx.clone(),
             });
             app.manage(shared);
+            let bar_app = handle.clone();
+            typeless::on_bar(move |on| { let _ = bar_app.emit_to("capsule", "typeless", on); });
 
             if let Some(h) = capsule_hwnd(&handle) {
                 win::make_capsule(h);
