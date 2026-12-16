@@ -512,7 +512,7 @@ impl Dict {
         Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone() }
     }
 
-    /// 从数据目录读 `dictionary-v2.json`（没有时回退旧的 `dict.json`）和 `learned.json`，文件不存在当空。
+    /// 从数据目录读 `dictionary-v2.json` 和 `learned.json`，文件不存在当空。
     pub fn load(dir: &Path) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct DictionaryFile { entries: Vec<AliasEntry> }
@@ -526,8 +526,6 @@ impl Dict {
         let parse = |name: &str, data: &[u8]| format!("{name} 格式异常：{}", serde_json::from_slice::<serde_json::Value>(data).err().map(|e| e.to_string()).unwrap_or_default());
         let base = if let Some(data) = read("dictionary-v2.json")? {
             serde_json::from_slice::<DictionaryFile>(&data).map_err(|_| parse("dictionary-v2.json", &data))?.entries
-        } else if let Some(data) = read("dict.json")? {
-            serde_json::from_slice(&data).map_err(|_| parse("dict.json", &data))?
         } else {
             Vec::new()
         };

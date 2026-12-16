@@ -1,5 +1,5 @@
 //! 个人词典与纠错学习存储：
-//! - dictionary-v2.json：前端分拣页确认的词条和分拣决定，由前端同步过来（旧的 dict.json 只在没有 v2 时回退读取）。
+//! - dictionary-v2.json：前端分拣页确认的词条和分拣决定，由前端同步过来。
 //! - learned.json：纠错学习产生的待确认建议和已学到的词（规则见 docs/decisions.md「学词」）。
 //! - 别名匹配器：按首字符建哈希索引（O(N) 而非 O(N×M)），拉丁整词不分大小写、空格/连字符/下划线可有可无、中文按子串、同位置取最长。
 //! - 读音/音近候选检索（candidates_for）：为没有词表提示的 Cohere 识别原文召回词典中读音/拼写相近的术语，作为 `<terms>` 交给云端整理结合上下文纠正。
@@ -85,8 +85,6 @@ pub fn init() {
         if let Some(file) = read_json::<DictionaryFile>("dictionary-v2.json")? {
             st.base = file.entries;
             st.decisions = Some(file.decisions);
-        } else {
-            st.base = read_json("dict.json")?.unwrap_or_default();
         }
         st.learned = read_json("learned.json")?.unwrap_or_default();
         Ok(())
