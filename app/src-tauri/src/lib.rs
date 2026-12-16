@@ -881,8 +881,9 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 asr_ms = piece.ms;
                 st.max_gain_db = st.max_gain_db.max(piece.gain_db);
                 let seg = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0 && !test_override));
+                // 历史里的识别原文和前面各段一样记去掉重叠后的（以前尾段带着和上一段重复的约 1.2 秒）。
+                if cfg.keep_history { st.raw_parts.push(seg.raw.clone()); }
                 (tail_aliased, tail_hits) = (seg.aliased, seg.hits);
-                if cfg.keep_history { st.raw_parts.push(piece.text.clone()); }
                 if st.diag || cfg.keep_history {
                     let r = rate.max(1) as f64;
                     st.diag_segs.push(serde_json::json!({
@@ -1736,8 +1737,9 @@ mod pipeline_tests {
             let mut raw_parts = st.raw_parts.clone();
             match decode_piece(&all_raw[committed_at - tail_lead..], |p| engine.transcribe(p, style, request)) {
                 Ok(Some(piece)) => {
-                    let aliased = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0)).aliased;
-                    raw_parts.push(piece.text.clone());
+                    let seg = dict::with(|d| pipeline::segment(d, &st.last_raw, &piece.text, tail_lead > 0));
+                    raw_parts.push(seg.raw);
+                    let aliased = seg.aliased;
                     if !aliased.trim().is_empty() {
                         parts.push(aliased);
                     }
