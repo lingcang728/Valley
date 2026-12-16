@@ -16,7 +16,7 @@ import {
 // 胶囊：三段分开的液态玻璃——左深色 ×（取消）、右纯白 ✓（完成/复制）、
 // 中段在录音态用全宽 0%→100% OKLAB 感知均匀液态过渡桥接左深右白，处理/提示态平滑切为居中雾白玻璃。
 // 波形用 21 根纯 GPU scaleY 合成条，按原生采样节奏更新，零布局回流、零 React 逐帧重渲染。
-// 胶囊下不显示实时文字（plan.md 已定），无发光、无描边光环。
+// 胶囊下不显示实时文字（AGENTS.md §2 已定），无发光、无描边光环。
 
 export type CapsuleState = 'hidden' | 'listening' | 'working' | 'toast' | 'error' | 'card'
 

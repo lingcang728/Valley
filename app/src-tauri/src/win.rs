@@ -1176,7 +1176,7 @@ pub fn exe_name(hwnd: isize) -> String {
     }
 }
 
-/// 把子进程（推理进程、llama-server）放进作业对象：山谷不论怎么退出，系统都会顺手结束它们，不留显存泄漏。
+/// 把子进程（识别推理进程）放进作业对象：山谷不论怎么退出，系统都会顺手结束它们，不留显存泄漏。
 pub fn kill_with_us(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     static JOB: OnceLock<usize> = OnceLock::new();

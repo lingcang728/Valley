@@ -1,4 +1,4 @@
-//! 本地规则规范化（plan.md 8.1 的第一层）：确定性的改写，不靠模型。
+//! 本地规则规范化：确定性的改写，不靠模型。
 //! 顺序：口头语 → 口吃式重复（含跨逗号重起句）→ 口述的文件名 → 中文旁边的半角标点。
 
 use std::sync::OnceLock;
@@ -9,7 +9,7 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("text regex"))
 }
 
-/// 「嗯」「呃」任何位置都去掉（plan.md 8.1），连带它后面的逗号；去完留下的「，。」「开头的逗号」顺手收拾。
+/// 「嗯」「呃」任何位置都去掉，连带它后面的逗号；去完留下的「，。」「开头的逗号」顺手收拾。
 fn drop_fillers(s: &str) -> String {
     static LEAD: OnceLock<Regex> = OnceLock::new();
     static INLINE: OnceLock<Regex> = OnceLock::new();

@@ -1,5 +1,5 @@
 //! 推理进程：同一个 valley.exe 加 `--engine` 参数启动，独立进程装载 transcribe.dll 和识别模型。
-//! 主进程整体结束它就能释放显存（plan.md 5.2）。
+//! 主进程整体结束它就能释放显存。
 //!
 //! 管道协议：
 //! - 请求（stdin）：1 字节风格（1 逐字，2 去口水词）+ 4 字节小端样本数 N + 8 字节会话号 + 8 字节分段号 + N 个 f32 小端样本（16 kHz 单声道）。
@@ -48,7 +48,7 @@ pub fn default_paths() -> (PathBuf, PathBuf) {
     )
 }
 
-/// 应用层重复循环保护（plan.md 4.3 & 13.2 #8）：
+/// 应用层重复循环保护：
 /// 1. 任何长度 2..=24 字符的连续重复 >= 3 次（如 `queenqueenqueen`、`这个这个这个这个`）立刻塌陷为 1 次；
 /// 2. 长度 >= 5 的连续拉丁词无空格紧挨着重复 >= 2 次（如 `typresstypress`）塌陷为 1 次。
 pub fn collapse_asr_loops(input: &str) -> String {

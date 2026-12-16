@@ -1,4 +1,4 @@
-// 旧词典的导入分拣（plan.md 9.3「导入」）。
+// 旧词典的导入分拣。
 // 纯函数，不碰界面：浏览器里和命令行里跑的是同一份规则。
 
 export type Pile = 'proper' | 'merge' | 'version' | 'review'
@@ -45,7 +45,7 @@ export interface TriageResult {
   counts: Record<Pile, number>
 }
 
-// 系列名和档位名：plan.md 9.3「版本号当语法」列出的第一批，加上词典里实际出现的。
+// 系列名和档位名：常见模型系列和档位，加上词典里实际出现的。
 const SERIES = ['opus', 'sonnet', 'haiku', 'fable', 'claude', 'gemini', 'gpt', 'grok', 'deepseek', 'qwen', 'omni', 'glm', 'v4']
 const TIERS = ['neon', 'luna', 'sol', 'carbon', 'flash', 'xhigh', 'max', 'pro', 'plus', 'lite', 'auto', 'live', 'mini', 'nano', 'terra', 'astra', 'hydrogen']
 const KNOWN = new Set([...SERIES, ...TIERS])

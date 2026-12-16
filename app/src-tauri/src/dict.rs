@@ -1,8 +1,8 @@
-//! 个人词典与纠错学习存储（plan.md 9.3）：
-//! - dict.json：前端分拣页确认的词条，由前端同步过来。
-//! - learned.json：纠错学习产生的建议（出现 1 次）和已学到的词（出现 2 次或手动收入）。
+//! 个人词典与纠错学习存储：
+//! - dictionary-v2.json：前端分拣页确认的词条和分拣决定，由前端同步过来（旧的 dict.json 只在没有 v2 时回退读取）。
+//! - learned.json：纠错学习产生的待确认建议和已学到的词（规则见 docs/decisions.md「学词」）。
 //! - 别名匹配器：按首字符建哈希索引（O(N) 而非 O(N×M)），拉丁整词不分大小写、空格/连字符/下划线可有可无、中文按子串、同位置取最长。
-//! - 读音/音近候选检索（candidates_for）：为没有词表提示的 Cohere 识别原文召回词典中读音/拼写相近的术语，交给本地 Qwen3.5-4B 或深度润色模型结合上下文纠正。
+//! - 读音/音近候选检索（candidates_for）：为没有词表提示的 Cohere 识别原文召回词典中读音/拼写相近的术语，作为 `<terms>` 交给云端整理结合上下文纠正。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{OnceLock, RwLock};

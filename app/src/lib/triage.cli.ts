@@ -1,4 +1,4 @@
-// 命令行跑一遍分拣，打印每一堆，方便和 plan.md 9.2 的体检数字对账。
+// 命令行跑一遍分拣，打印每一堆，方便核对各堆数字。
 import { readFileSync } from 'node:fs'
 import { PILE_LABEL, triage, type Pile } from './triage.ts'
 
