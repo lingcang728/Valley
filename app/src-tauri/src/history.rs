@@ -2,15 +2,15 @@
 //! Valley stores text + full pipeline diagnostics only; paired audio is read directly from Typeless Recordings/.
 #[cfg(test)]
 mod tests;
-mod typeless;
 use crate::config;
+use crate::typeless::history as typeless;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{path::Path, sync::Mutex, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 use unicode_normalization::UnicodeNormalization;
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 static SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
@@ -150,11 +150,6 @@ fn insert(db: &mut Connection, item: Dictation) -> Result<()> {
         ],
     )?;
     Ok(())
-}
-
-/// 本机装了 Typeless（有它的历史库）。
-pub fn typeless_installed() -> bool {
-    typeless::root().is_ok_and(|d| d.join("typeless.db").exists())
 }
 
 pub(super) fn save(app: AppHandle, item: Dictation) {

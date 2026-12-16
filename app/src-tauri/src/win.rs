@@ -97,7 +97,7 @@ const HOTKEY_ID_TALK: i32 = 1;
 const HOTKEY_ID_PASTE: i32 = 2;
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
@@ -146,12 +146,6 @@ static LAST_PASTE_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 /// 当前是否处于录键状态（录键时临时卸载 RegisterHotKey，避免系统吞掉正在录的旧快捷键）。
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 
-/// 和 Typeless 共用说话键（用户 2026-12-15 定：Typeless 在后台跟录，攒双录历史做对照）：
-/// 说话键不注册 RegisterHotKey、钩子里也不吞，Typeless 同样收得到。
-static SHARED_TALK: AtomicBool = AtomicBool::new(false);
-/// 到这个时刻（now_ms）之前，别的程序注入的 Ctrl+V 吞掉——Typeless 比山谷晚 5 秒左右才出结果，
-/// 不拦的话你已经发送了它又贴一遍。真人按的 Ctrl+V 不带 LLKHF_INJECTED，山谷自己的带 OURS，都不受影响。
-static FOREIGN_PASTE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 
 #[inline]
@@ -389,16 +383,9 @@ fn post_msg(msg: u32, wp: usize) {
     }
 }
 
-/// 山谷这次录音结束（松键或取消）时调用：共用说话键时，从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴。
-pub fn block_typeless_paste(ms: u64) {
-    if SHARED_TALK.load(Ordering::Relaxed) {
-        FOREIGN_PASTE_UNTIL.store(now_ms() + ms, Ordering::Relaxed);
-    }
-}
-
 /// 换绑定。设置窗口改了快捷键之后调用，立刻生效并更新内核级 RegisterHotKey。
-pub fn set_bindings(talk: &[u32], paste: &[u32], shared: bool) {
-    SHARED_TALK.store(shared, Ordering::Relaxed);
+/// 和 Typeless 共用说话键时（`typeless::shared`）说话键不注册 RegisterHotKey、钩子里也不吞。
+pub fn set_bindings(talk: &[u32], paste: &[u32]) {
     TALK.store(pack(talk), Ordering::Relaxed);
     PASTE.store(pack(paste), Ordering::Relaxed);
     TALK_ACTIVE.store(false, Ordering::Relaxed);
@@ -456,7 +443,7 @@ unsafe fn sync_reg_hotkeys(hwnd: HWND) {
     if CAPTURING.load(Ordering::Relaxed) {
         return;
     }
-    if !SHARED_TALK.load(Ordering::Relaxed) {
+    if !crate::typeless::shared() {
         if let Some((mods, vk)) = packed_to_reg_hotkey(TALK.load(Ordering::Relaxed)) {
             let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID_TALK, mods, vk);
         }
@@ -885,10 +872,9 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     if is_modifier(vk) || is_dummy(vk) || packed_contains(TALK.load(Ordering::Relaxed), vk) {
         trace_key(now, vk, down, injected.then_some(kb.dwExtraInfo));
     }
-    // Typeless 跟录的那次粘贴：吞掉第一次注入的 Ctrl+V，之后只再留 0.8 秒吃掉它的抬键，免得误伤别的程序。
-    if injected && vk == VK_V.0 as u32 && now < FOREIGN_PASTE_UNTIL.load(Ordering::Relaxed)
-        && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 {
-        if down { FOREIGN_PASTE_UNTIL.fetch_min(now + 800, Ordering::Relaxed); }
+    // Typeless 跟录的那次粘贴。
+    if injected && vk == VK_V.0 as u32 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+        && crate::typeless::swallow_paste(now, down) {
         trace_key(now, vk, down, Some(kb.dwExtraInfo));
         return true;
     }
@@ -963,7 +949,7 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
         TALK_ACTIVE.store(true, Ordering::Relaxed);
         TALK_OTHER.store(false, Ordering::Relaxed);
-        if SHARED_TALK.load(Ordering::Relaxed) {
+        if crate::typeless::shared() {
             send(Key::TalkDown);
             return false;
         }

@@ -1,0 +1,58 @@
+//! 山谷和 Typeless 打交道的地方都在这里。Typeless 订阅到期时把 `config.json` 的 `typeless` 关掉，
+//! 下面这些就一起停（已经导入历史库的记录留着）：
+//! - 后台跟录：共用说话键（键盘钩子看 `shared()`），山谷收尾时拦下它晚到的那次粘贴；
+//! - 只读导入它的历史、读它的录音给历史页播放（`history`）。
+
+pub(crate) mod history;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::config::Config;
+use crate::win;
+
+/// 说话键和 Typeless 共用：不注册 RegisterHotKey、钩子里也不吞，Typeless 同样收得到。
+static SHARED: AtomicBool = AtomicBool::new(false);
+/// 到这个时刻（`win::now_ms`）之前，别的程序注入的 Ctrl+V 吞掉——Typeless 比山谷晚 5 秒左右才出结果，
+/// 不拦的话你已经发送了它又贴一遍。真人按的 Ctrl+V 不带 LLKHF_INJECTED，山谷自己的带 OURS，都不受影响。
+static PASTE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// 本机装了 Typeless（有它的历史库）。
+pub fn installed() -> bool {
+    history::root().is_ok_and(|d| d.join("typeless.db").exists())
+}
+
+/// Typeless 在后台跟录（用户 2026-12-15 定）：总开关开着、保存听写历史、本机又装了 Typeless 时，
+/// 两边共用说话键，历史页 / 洞察页攒双录对照，山谷拦下 Typeless 晚到的粘贴。
+pub fn enabled(cfg: &Config) -> bool {
+    cfg.typeless && cfg.keep_history && installed()
+}
+
+/// 设置变了以后调用，之后再换键盘钩子的绑定（`win::set_bindings` 会按它重注册热键）。
+pub fn set_shared(on: bool) {
+    SHARED.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn shared() -> bool {
+    SHARED.load(Ordering::Relaxed)
+}
+
+/// 山谷这次录音结束（松键或取消）时调用：从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴。
+pub fn recording_ended(ms: u64) {
+    if shared() {
+        PASTE_UNTIL.store(win::now_ms() + ms, Ordering::Relaxed);
+    }
+}
+
+/// 键盘钩子看到别的程序注入的 Ctrl+V 时调用，返回 true 就吞掉。零分配。
+/// 吞掉第一次按下后只再留 0.8 秒吃掉它的抬键，免得误伤别的程序。
+#[inline]
+pub(crate) fn swallow_paste(now: u64, down: bool) -> bool {
+    if now >= PASTE_UNTIL.load(Ordering::Relaxed) {
+        return false;
+    }
+    if down {
+        PASTE_UNTIL.fetch_min(now + 800, Ordering::Relaxed);
+    }
+    true
+}

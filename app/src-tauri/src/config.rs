@@ -76,7 +76,10 @@ pub struct Config {
     pub keep_history: bool,
     /// 开机登录后自动在托盘启动（写当前用户的 Run 注册表项）。
     pub autostart: bool,
-    /// 只读同步本机 Typeless 历史到历史页 / 洞察页做对照，跟着「保存听写历史」走。
+    /// Typeless 总开关（默认开）：后台跟录、拦它的粘贴、导入它的历史都跟着它。Typeless 订阅到期就关（用户 2026-12-16 定），
+    /// 只在 config.json 里改，界面不放。
+    pub typeless: bool,
+    /// 只读同步本机 Typeless 历史到历史页 / 洞察页做对照，跟着「保存听写历史」和 Typeless 总开关走。
     /// 「Typeless 当老师」2026-12-15 删了（一天 12 次双录就地修 0 处），旧配置里的 teacher / compare_only 字段读的时候忽略。
     pub sync_typeless: bool,
     /// 深度润色用的 OpenAI 兼容端点。
@@ -105,6 +108,7 @@ impl Default for Config {
             learn: true,
             keep_history: true,
             autostart: true,
+            typeless: true,
             sync_typeless: true,
             api_base: String::new(),
             api_key: String::new(),
@@ -129,7 +133,7 @@ impl Config {
 
     /// 选区改写的 rewrite_selection 字段已删，旧配置里有也会被忽略。旧模式名在 `Mode::from` 里映射。
     fn normalize(&mut self) {
-        self.sync_typeless = self.keep_history;
+        self.sync_typeless = self.keep_history && self.typeless;
     }
 }
 
@@ -253,6 +257,17 @@ mod tests {
         assert_eq!(c.trigger, Trigger::Hold);
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!((v["mode"].as_str(), v["trigger"].as_str()), (Some("faithful"), Some("hold")));
+    }
+
+    #[test]
+    fn typeless_switch_defaults_on_and_stops_history_import() {
+        // 旧配置没有这个字段：默认开，导入跟着「保存听写历史」。
+        let mut c: super::Config = serde_json::from_str(r#"{"keep_history":true}"#).unwrap();
+        c.normalize();
+        assert!(c.typeless && c.sync_typeless);
+        let mut c: super::Config = serde_json::from_str(r#"{"keep_history":true,"typeless":false}"#).unwrap();
+        c.normalize();
+        assert!(!c.sync_typeless);
     }
 
     #[test]

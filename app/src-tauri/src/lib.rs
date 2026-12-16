@@ -17,6 +17,8 @@ pub mod learn;
 mod perf;
 pub mod polish;
 mod shake;
+#[cfg(windows)]
+pub mod typeless;
 pub use valley_text::{pipeline, text};
 #[cfg(windows)]
 pub mod win;
@@ -145,10 +147,10 @@ fn panel_size(expanded: bool) -> (f64, f64) {
     if expanded { (456., 228.) } else { (324., 76.) }
 }
 
-/// Typeless 在后台跟录（用户 2026-12-15 定）：保存听写历史、本机又装了 Typeless 时，两边共用说话键，
-/// 历史页 / 洞察页攒双录对照，山谷拦下 Typeless 晚到的粘贴。
-fn shadow_typeless(cfg: &config::Config) -> bool {
-    cfg.keep_history && history::typeless_installed()
+/// 换说话键、粘贴键，以及是否和 Typeless 共用说话键。
+fn apply_bindings(cfg: &config::Config) {
+    typeless::set_shared(typeless::enabled(cfg));
+    win::set_bindings(&cfg.talk_keys, &cfg.paste_keys);
 }
 
 fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
@@ -993,7 +995,7 @@ impl Controller {
     fn cancel(&mut self) {
         let Some(st) = self.recording.take() else { return };
         st.screen.stop();
-        win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
         log_keys(&self.app, "取消");
         let _ = self.rec.stop_raw();
         hide(&self.app);
@@ -1035,7 +1037,7 @@ impl Controller {
         win::swallow_alt_menu_if_held();
         st.screen.stop();
         // Typeless 在后台跟录：它的结果晚几秒才到，拦下它那次粘贴（长录音它更慢，多给些时间）。
-        win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
         log_keys(app, "结束");
         let held = released.saturating_duration_since(st.t0);
         win::return_overlay_focus(st.target);
@@ -1319,8 +1321,9 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
         }
         if cfg.autostart != previous.autostart { win::set_autostart(cfg.autostart); }
         if previous.learn && !cfg.learn { learn::cancel_watch(); }
-        if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys || cfg.keep_history != previous.keep_history {
-            win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
+        if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys
+            || cfg.keep_history != previous.keep_history || cfg.typeless != previous.typeless {
+            apply_bindings(&cfg);
         }
         if cfg.talk_keys != previous.talk_keys || cfg.trigger != previous.trigger {
             update_tray_tooltip(&app, &cfg);
@@ -1514,7 +1517,7 @@ pub fn run() {
             dict::init();
             let cfg = config::get();
             history::start(handle.clone());
-            win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
+            apply_bindings(&cfg);
             win::set_mouse(cfg.shake_ball);
             win::set_autostart(cfg.autostart);
 

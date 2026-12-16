@@ -1,6 +1,6 @@
 //! Only read completed rows from the installed client's two history schemas.
 //! Never follow paths from SQLite, copy audio BLOBs into Valley's DB, inspect UI context, or use cloud credentials.
-use super::Result;
+use crate::history::Result;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{
     fs,
@@ -8,16 +8,16 @@ use std::{
     time::SystemTime,
 };
 
-pub(super) fn root() -> Result<PathBuf> {
+pub(crate) fn root() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var_os("APPDATA").ok_or("找不到用户目录")?).join("Typeless.exe"))
 }
 
-pub(super) fn stamp() -> [Option<SystemTime>; 3] {
+pub(crate) fn stamp() -> [Option<SystemTime>; 3] {
     ["typeless.db", "typeless.db-wal", "Recordings"]
         .map(|name| fs::metadata(root().ok()?.join(name)).ok()?.modified().ok())
 }
 
-pub(super) fn is_uuid(id: &str) -> bool {
+pub(crate) fn is_uuid(id: &str) -> bool {
     id.len() == 36
         && id.bytes().enumerate().all(|(i, x)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -117,7 +117,7 @@ fn valid_ogg(data: &[u8]) -> bool {
             .is_some_and(|p| p[5] & 4 != 0)
 }
 
-pub(super) fn read_recording_from(dir: &Path, id: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_recording_from(dir: &Path, id: &str) -> Result<Vec<u8>> {
     let folder = dir
         .join("Recordings")
         .canonicalize()
@@ -130,11 +130,11 @@ pub(super) fn read_recording_from(dir: &Path, id: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-pub(super) fn read_recording(id: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_recording(id: &str) -> Result<Vec<u8>> {
     read_recording_from(&root()?, id)
 }
 
-pub(super) fn import(db: &mut Connection, dir: &Path, full: bool) -> Result<usize> {
+pub(crate) fn import(db: &mut Connection, dir: &Path, full: bool) -> Result<usize> {
     let (owner, rows) = rows(&dir.join("typeless.db"), full)?;
     if rows.is_empty() {
         return Ok(0);
