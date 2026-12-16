@@ -1323,14 +1323,7 @@ impl Uia {
     }
 }
 
-/// 一次屏幕取词的结果。只在内存里用，不写盘、不进诊断（诊断只记字数和用时）。
-#[derive(Default, Debug, Clone)]
-pub(crate) struct ScreenText {
-    pub title: String,
-    pub before: String,
-    pub after: String,
-    pub visible: String,
-}
+pub(crate) use valley_text::screen::ScreenText;
 
 const VISIBLE_MAX: usize = 30_000; // 字节，约 10000 个汉字，和 Typeless 的 10000 字一致
 

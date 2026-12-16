@@ -974,7 +974,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             while st.screen.get().is_none() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // 屏幕长了按和这次口述的相关度挑行（context::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
+            // 屏幕长了按和这次口述的相关度挑行（valley_text::screen::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
             let screen_text = st.screen.get().map(|_| st.screen.deep_for(&src_clone)).unwrap_or_default();
             std::thread::Builder::new()
                 .name("polish-deep".into())

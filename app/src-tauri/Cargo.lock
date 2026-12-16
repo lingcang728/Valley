@@ -4493,6 +4493,7 @@ dependencies = [
 name = "valley-text"
 version = "0.1.0"
 dependencies = [
+ "pinyin",
  "regex",
  "serde",
  "serde_json",
