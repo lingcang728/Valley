@@ -17,7 +17,7 @@ pub mod learn;
 mod perf;
 pub mod polish;
 mod shake;
-pub mod text;
+pub use valley_text::text;
 #[cfg(windows)]
 pub mod win;
 

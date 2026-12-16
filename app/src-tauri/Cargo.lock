@@ -4484,8 +4484,16 @@ dependencies = [
  "tauri-plugin-single-instance",
  "unicode-normalization",
  "ureq",
+ "valley-text",
  "windows 0.61.3",
  "windows-core 0.61.2",
+]
+
+[[package]]
+name = "valley-text"
+version = "0.1.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

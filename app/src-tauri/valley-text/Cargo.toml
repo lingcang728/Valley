@@ -1,0 +1,8 @@
+[package]
+name = "valley-text"
+version = "0.1.0"
+edition = "2021"
+description = "山谷 Valley 的文字处理：识别之后、交付之前（不依赖 Tauri、windows、窗口和全局单例）"
+
+[dependencies]
+regex = "1"
