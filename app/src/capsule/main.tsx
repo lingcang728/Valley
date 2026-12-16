@@ -47,7 +47,7 @@ function CapsuleApp() {
   }, [])
 
   if (payload.orb && (payload.state === 'ball' || payload.state === 'listening' || payload.state === 'working')) {
-    return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} rewrite={payload.note === '改写'} level={levelRef} />
+    return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} level={levelRef} />
   }
   if (payload.state === 'ball') return null
   if (payload.floating && (payload.state === 'error' || payload.state === 'toast')) {

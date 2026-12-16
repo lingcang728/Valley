@@ -45,8 +45,6 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, PostMessageW,
-    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RI_MOUSE_WHEEL, RI_MOUSE_HWHEEL,
     RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, GWL_EXSTYLE, HC_ACTION, HHOOK, HWND_MESSAGE,
     HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
@@ -59,8 +57,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Shake,
-    Selected(isize),
-    SelectionCleared,
     /// 说话键的组合刚好凑齐。
     TalkDown,
     /// 说话键组合里松开了一个。
@@ -508,19 +504,16 @@ unsafe fn resolve_raw_vk(vkey: u16, make_code: u16, flags: u16) -> Option<u32> {
 }
 
 static SHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
-static RECENT_SELECTION: AtomicBool = AtomicBool::new(false);
-static SELECTION_ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) static ORB_HWND: AtomicIsize = AtomicIsize::new(0);
 pub(crate) static ORB: AtomicU64 = AtomicU64::new(0);
 
-pub fn set_mouse(shake: bool, selection: bool) {
+pub fn set_mouse(shake: bool) {
     SHAKE_ENABLED.store(shake, Ordering::Release);
-    SELECTION_ENABLED.store(selection, Ordering::Release);
     post_msg(WM_APP_MOUSE, 0);
 }
 
 unsafe fn sync_mouse(hwnd: HWND) {
-    let enabled = SHAKE_ENABLED.load(Ordering::Acquire) || SELECTION_ENABLED.load(Ordering::Acquire);
+    let enabled = SHAKE_ENABLED.load(Ordering::Acquire);
     let device = RAWINPUTDEVICE {
         usUsagePage: 1, usUsage: 2,
         dwFlags: if enabled { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
@@ -529,39 +522,9 @@ unsafe fn sync_mouse(hwnd: HWND) {
     let _ = RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
 }
 
-fn forget_gesture() {
-    if RECENT_SELECTION.swap(false, Ordering::Relaxed) { send(Key::SelectionCleared); }
-}
-
 unsafe fn mouse_motion(buttons: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
     thread_local! {
         static SHAKE: std::cell::RefCell<crate::shake::Shake> = Default::default();
-        static DOWN_AT: std::cell::Cell<Option<POINT>> = const { std::cell::Cell::new(None) };
-    }
-    if buttons & (RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0 {
-        DOWN_AT.with(|start| start.set(None));
-        forget_gesture();
-    }
-    if buttons & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP) != 0 {
-        DOWN_AT.with(|start| {
-            let mut pt = POINT::default();
-            if !SELECTION_ENABLED.load(Ordering::Relaxed) || BUSY.load(Ordering::Relaxed)
-                || GetCursorPos(&mut pt).is_err() {
-                start.set(None);
-            } else if buttons & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
-                let root = GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize;
-                if root == ORB_HWND.load(Ordering::Relaxed) {
-                    start.set(None);
-                    return;
-                }
-                forget_gesture();
-                start.set(Some(pt));
-            } else if start.take().is_some_and(|p| (pt.x - p.x).abs().max((pt.y - p.y).abs()) >= 8) {
-                RECENT_SELECTION.store(true, Ordering::Relaxed);
-                send(Key::Selected(foreground()));
-            }
-        });
     }
     if !SHAKE_ENABLED.load(Ordering::Relaxed) || ORB.load(Ordering::Relaxed) != 0 { return; }
     SHAKE.with(|state| {
@@ -819,7 +782,7 @@ pub fn start_hotkey(sink: impl Fn(Key) + Send + Sync + 'static) {
                     eprintln!("Raw Input 键盘监控注册失败：{e}");
                 }
                 sync_reg_hotkeys(h);
-                if SHAKE_ENABLED.load(Ordering::Acquire) || SELECTION_ENABLED.load(Ordering::Acquire) { sync_mouse(h); }
+                if SHAKE_ENABLED.load(Ordering::Acquire) { sync_mouse(h); }
             }
 
             let hook = install_ll_hook();
@@ -915,12 +878,6 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     let paste = PASTE.load(Ordering::Relaxed);
 
     if !down {
-        if SELECTION_ENABLED.load(Ordering::Relaxed) && !BUSY.load(Ordering::Relaxed)
-            && ((vk == 0x41 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0)
-                || ((0x21..=0x28).contains(&vk) && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0)) {
-            RECENT_SELECTION.store(true, Ordering::Relaxed);
-            send(Key::Selected(foreground()));
-        }
         set_bit(&DOWN, vk, false);
         if TALK_ACTIVE.load(Ordering::Relaxed) && packed_contains(talk, vk) {
             TALK_ACTIVE.store(false, Ordering::Relaxed);
@@ -933,9 +890,6 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         return false;
     }
 
-    if !is_modifier(vk) && !packed_contains(talk, vk) && !BUSY.load(Ordering::Relaxed) {
-        forget_gesture();
-    }
     if bit(&DOWN, vk) {
         return bit(&SWALLOWED, vk);
     }
@@ -1260,66 +1214,6 @@ impl Uia {
         unsafe { self.0.GetFocusedElement().ok() }
     }
 
-    /// 同一个快照规则用于提示、启动、提交。网页根 Document 不能证明用户在编辑。
-    pub(crate) fn selection(&self, window: isize) -> Result<Option<Selection>, &'static str> {
-        if window == 0 { return Ok(None); }
-        if foreground() != window { return Err("焦点已变化"); }
-        let Some(focused) = self.focused() else { return Ok(None) };
-        let Some(field) = field_id(&focused) else { return Ok(None) };
-        unsafe {
-            let kind = focused.CurrentControlType().unwrap_or_default();
-            let edit = kind == UIA_EditControlTypeId;
-            let document = kind == UIA_DocumentControlTypeId;
-            if (!edit && !document) || !focused.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
-                || !focused.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool()) { return Ok(None); }
-            let web = class_name(window).starts_with("Chrome_WidgetWin") ||
-                focused.CurrentFrameworkId().is_ok_and(|id| id.to_string().eq_ignore_ascii_case("chrome"));
-            if document && web { return Ok(None); }
-            let value_writable = focused.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .ok().map(|v| v.CurrentIsReadOnly().is_ok_and(|b| !b.as_bool()));
-            if value_writable == Some(false) { return Ok(None); }
-            let mut element = focused.clone();
-            let walker = self.0.RawViewWalker().ok();
-            let start = Instant::now();
-            for depth in 0..=8 {
-                if foreground() != window { return Err("焦点已变化"); }
-                if depth != 0 {
-                    if !edit || start.elapsed() >= Duration::from_millis(160) { break; }
-                    let Some(parent) = walker.as_ref().and_then(|w| w.GetParentElement(&element).ok()) else { break };
-                    element = parent;
-                    let kind = element.CurrentControlType().unwrap_or_default();
-                    if kind == UIA_WindowControlTypeId { break; }
-                    if kind != UIA_DocumentControlTypeId && kind != UIA_EditControlTypeId { continue; }
-                }
-                let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) else { continue };
-                let Ok(ranges) = pattern.GetSelection() else { continue };
-                match ranges.Length().unwrap_or(0) {
-                    0 => continue,
-                    1 => (),
-                    _ => return Err("请只选中一段文字"),
-                }
-                let Ok(range) = ranges.GetElement(0) else { continue };
-                // Chromium 有时只在上级文档提供选区，必须证明两端均在焦点输入框内。
-                if depth != 0 {
-                    let Ok(bounds) = pattern.RangeFromChild(&focused) else { continue };
-                    let (a, b) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
-                    if !range.CompareEndpoints(a, &bounds, a).is_ok_and(|x| x >= 0)
-                        || !range.CompareEndpoints(b, &bounds, b).is_ok_and(|x| x <= 0) { continue; }
-                }
-                let range_writable = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok()
-                    .and_then(|v| bool::try_from(&v).ok()).map(|ro| !ro);
-                if !can_rewrite(edit, document && !web, value_writable, range_writable) { continue; }
-                let Ok(value) = range.GetText(4097) else { continue };
-                if value.len() > 4096 { return Err("选区过长，请分段改写"); }
-                let text = value.to_string();
-                if text.trim().is_empty() { continue; }
-                if foreground() != window || self.field_id().as_ref() != Some(&field) { return Err("焦点已变化"); }
-                return Ok(Some(Selection { window, field, range, text }));
-            }
-            Ok(None)
-        }
-    }
-
     /// 只从按键时的窗口向下走。编辑器只取可见范围，不读 Value 和整个 DocumentRange。
     /// 屏幕取词用的连接放宽超时：大的 Chromium 页面一次取全树要几百毫秒，跟输入框打交道的 350 ms 不够。
     pub(crate) fn relax_timeouts(&self) {
@@ -1511,28 +1405,6 @@ unsafe fn append_visible_names(uia: &IUIAutomation, root: &IUIAutomationElement,
         text.push('\n');
         text.push_str(name);
         last = name.to_owned();
-    }
-}
-
-fn can_rewrite(edit: bool, native_document: bool, value: Option<bool>, range: Option<bool>) -> bool {
-    (edit || native_document) && value != Some(false) && range != Some(false)
-        && (range == Some(true) || (edit && value == Some(true)))
-}
-
-pub(crate) struct Selection {
-    pub text: String,
-    window: isize,
-    field: Vec<i32>,
-    range: IUIAutomationTextRange,
-}
-
-impl Selection {
-    pub fn valid_target(&self, uia: &Uia) -> bool {
-        if foreground() != self.window { return false; }
-        let Ok(Some(now)) = uia.selection(self.window) else { return false };
-        now.field == self.field && now.text == self.text
-            && unsafe { self.range.Compare(&now.range).is_ok_and(|b| b.as_bool()) }
-            && foreground() == self.window
     }
 }
 
@@ -1756,17 +1628,6 @@ mod tests {
         assert_eq!(axis_position(-600, 120, -1920, 0), -660);
         assert_eq!(axis_position(-2, 120, -1920, 0), -120);
         assert_eq!(axis_position(1, 80, 0, 1920), 0);
-    }
-
-    #[test]
-    fn rewrite_requires_positive_editability_and_no_readonly_evidence() {
-        assert!(can_rewrite(true, false, Some(true), None));
-        assert!(can_rewrite(false, true, None, Some(true)));
-        assert!(!can_rewrite(false, false, Some(true), Some(true)));
-        assert!(!can_rewrite(false, true, Some(true), None));
-        assert!(!can_rewrite(true, false, Some(true), Some(false)));
-        assert!(!can_rewrite(true, false, Some(false), Some(true)));
-        assert!(!can_rewrite(true, false, None, None));
     }
 
     #[test]

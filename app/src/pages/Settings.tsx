@@ -14,7 +14,7 @@ const STATES = [
 
 const VIEW: Record<Preview, { state: CapsuleState; text: string; note: string }> = {
   recording: { state: 'listening', text: '', note: '' },
-  processing: { state: 'working', text: '', note: '自然整理中' },
+  processing: { state: 'working', text: '', note: '整理中' },
   nothing: { state: 'error', text: '没有听到说话', note: '' },
   toast: { state: 'toast', text: '没有输入框，已复制 · Ctrl+V 粘贴', note: '' },
   error: { state: 'error', text: '写不进去，点右边复制', note: '' },
@@ -79,8 +79,8 @@ function AboutCard() {
       <Row label="识别模型" help="Cohere Transcribe 2 混合量化，常驻显卡约 1.7 GB。">
         <span className="text-body text-ink-2">Cohere Transcribe 2</span>
       </Row>
-      <Row label="整理模型" help="本地 Qwen3.5-4B，只在「自然整理」时加载，约 2.2 GB 显存，切走就释放。">
-        <span className="text-body text-ink-2">Qwen3.5-4B</span>
+      <Row label="整理" help="「整理」模式调用你配的文本 API（默认 DeepSeek），只发文字。">
+        <span className="text-body text-ink-2">云端文本 API</span>
       </Row>
       <Row label="录音">
         <span className="text-body text-ink-2">识别完就丢</span>
@@ -89,7 +89,7 @@ function AboutCard() {
         <span className="text-body text-ink-2">只在本机</span>
       </Row>
       <Row label="联网">
-        <span className="text-body text-ink-2">只在深度润色</span>
+        <span className="text-body text-ink-2">只在整理模式</span>
       </Row>
     </Card>
   )

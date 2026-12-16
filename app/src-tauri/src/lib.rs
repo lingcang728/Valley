@@ -22,7 +22,7 @@ pub mod text;
 pub mod win;
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use crossbeam_channel::{self as mpsc, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,10 +32,9 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
 
-use audio::{Cut, Early};
+use audio::Cut;
 use decode::{Decoder, Pending};
 use engine::Style;
-use polish::{LocalPolisher, PolishOutcome, PolishStatus};
 use win::{Focus, Key};
 
 /// 按住模式下短于这个时长当误触，不识别。
@@ -54,7 +53,6 @@ struct Offer {
     id: u64,
     window: isize,
     field: Option<Vec<i32>>,
-    selection: Option<win::Selection>,
 }
 
 enum Ev {
@@ -77,8 +75,6 @@ struct Shared {
     capsule_drag: AtomicU64,
     /// 发给主控线程的事件通道。
     ev_tx: mpsc::Sender<Ev>,
-    /// 本地 Qwen3.5-4B 润色服务器。
-    polisher: Arc<LocalPolisher>,
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -102,15 +98,8 @@ fn placement(c: &Capsule, active: u64, g: u64) -> (win::Placement, u64) {
 // 32 高，左右各 32，中间 156，间距 6。只留 4 像素边距。
 const CAPSULE_SIZE: (f64, f64) = (240., 40.);
 const BALL_SIZE: (f64, f64) = (60., 60.);
-const REWRITE_DWELL: Duration = Duration::from_millis(1000);
-
-fn offer_delay(selection: bool) -> Duration {
-    if selection { REWRITE_DWELL } else { Duration::from_millis(100) }
-}
-
-fn copy_invalidated(seq: Option<u32>, current: u32) -> bool {
-    seq.is_some_and(|old| old != current)
-}
+/// 摇鼠标后等一小会儿再出球，避免甩动途中就弹。
+const BALL_DELAY: Duration = Duration::from_millis(100);
 
 fn panel_size(expanded: bool) -> (f64, f64) {
     if expanded { (456., 228.) } else { (324., 76.) }
@@ -383,80 +372,12 @@ fn update_tray_tooltip(app: &AppHandle, cfg: &config::Config) {
     }
 }
 
-// ------------------------------------------------------------------ 边说边润色后台流水线
-
-struct BgPolishJob {
-    aliased: String,
-    dict_hits: Vec<String>,
-}
-
-/// 单会话后台顺序润色器：录音中途每切完一段就立即送去 Qwen3.5-4B 整理，松键时前段已经全部整理完毕。
-struct BgPolisher {
-    tx: Option<mpsc::Sender<BgPolishJob>>,
-    rx: mpsc::Receiver<PolishOutcome>,
-    cancelled: Arc<AtomicBool>,
-    submitted: usize,
-}
-
-impl BgPolisher {
-    fn spawn(polisher: Arc<LocalPolisher>, screen: context::Snapshot) -> Self {
-        let (jtx, jrx) = mpsc::unbounded::<BgPolishJob>();
-        let (rtx, rrx) = mpsc::unbounded::<PolishOutcome>();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_flag = cancelled.clone();
-        std::thread::Builder::new()
-            .name("bg-polish".into())
-            .spawn(move || {
-                let mut context = context::TidyContext::default();
-                context.screen = screen;
-                for job in jrx {
-                    if cancel_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let candidates = dict::candidates_for(&job.aliased, 12);
-                    if cancel_flag.load(Ordering::Relaxed) { break; }
-                    let out = polish::run_tidy(&polisher, &job.aliased, &job.dict_hits, &candidates, &cancel_flag, &mut context);
-                    if rtx.send(out).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-        Self {
-            tx: Some(jtx),
-            rx: rrx,
-            cancelled,
-            submitted: 0,
-        }
-    }
-
-    fn push(&mut self, aliased: String, dict_hits: Vec<String>) {
-        if let Some(tx) = self.tx.as_ref() {
-            self.submitted += 1;
-            let _ = tx.send(BgPolishJob { aliased, dict_hits });
-        }
-    }
-
-    fn cancel(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.tx.take();
-    }
-}
-
-impl Drop for BgPolisher {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
-        self.tx.take();
-    }
-}
-
 struct Recording {
     started: i64,
     raw_parts: Vec<String>,
     target: isize,
     field: Option<Vec<i32>>,
     from_ball: bool,
-    selection: Option<win::Selection>,
     screen: context::Snapshot,
     id: u64,
     cfg: config::Config,
@@ -470,15 +391,11 @@ struct Recording {
     /// 同一时间最多一段在识别。收到成功结果之前保留原音、禁止推进游标。
     pending: Option<Pending>,
     next_cut: Instant,
-    early: Early,
     mic_open_ms: u128,
     /// 已分段识别并完成规则规范化+确定性词典替换的段落（用于 Esc 用原文或深度润色拼接）。
     committed_aliased: Vec<String>,
     /// 已分段命中的词典词。
     committed_hits: Vec<String>,
-    /// 自然整理模式下的边说边润色后台工人。
-    bg_polish: Option<BgPolisher>,
-    _polish_session: Option<polish::Session>,
     /// 实际打开的麦克风设备名。
     mic_name: String,
     /// 前台窗口进程名（用于历史诊断归因）。
@@ -502,29 +419,10 @@ struct Piece {
 }
 
 impl Recording {
-    // 只有还没提交任何正式分段时才允许试算。出现新声音时撤掉整份临时稿。
-    fn discard_trial(&mut self) {
-        debug_assert!(matches!(self.early, Early::Trial(_)));
-        self.pending.take();
-        self.bg_polish.take();
-        self.committed_aliased.clear();
-        self.raw_parts.clear();
-        self.diag_segs.clear();
-        self.max_gain_db = 0.;
-        self.seg_start = 0;
-        self.early = Early::Off;
-        self.lead = 0;
-        self.last_raw.clear();
-    }
-
     fn commit_segment(&mut self, result: decode::Outcome, consumed: usize) {
         // 开头重叠的部分上一段已经算过，游标只前进新的样本。
         let lead = std::mem::take(&mut self.lead).min(consumed);
         let consumed = consumed - lead;
-        if matches!(self.early, Early::Trial(_)) && !matches!(&result, Ok(Some(_))) {
-            self.discard_trial();
-            return;
-        }
         match result {
             Ok(Some(mut piece)) => {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
@@ -541,16 +439,12 @@ impl Recording {
                         }
                     }
                 }
-                if aliased.trim().is_empty() && matches!(self.early, Early::Trial(_)) {
-                    self.discard_trial();
-                    return;
-                }
                 if !aliased.is_empty() {
                     if self.cfg.keep_history { self.raw_parts.push(piece.text.clone()); }
                     if self.diag || self.cfg.keep_history {
                         let r = self.diag_rate.max(1) as f64;
                         self.diag_segs.push(serde_json::json!({
-                            "kind": if matches!(self.early, Early::Trial(_)) { "trial" } else { "segment" },
+                            "kind": "segment",
                             "start_s": ((self.seg_start as f64 / r) * 100.0).round() / 100.0,
                             "end_s": (((self.seg_start + consumed) as f64 / r) * 100.0).round() / 100.0,
                             "asr_ms": piece.ms,
@@ -566,9 +460,6 @@ impl Recording {
                             }
                         }
                     }
-                    if let Some(bg) = self.bg_polish.as_mut() {
-                        bg.push(aliased.clone(), hits);
-                    }
                     self.committed_aliased.push(aliased);
                 }
             }
@@ -581,22 +472,16 @@ impl Recording {
         self.seg_start += consumed;
     }
 
-    fn tick(&mut self, rec: &audio::Recorder, decoder: &Decoder, polisher: &Arc<LocalPolisher>) {
-        if self.pending.is_some() && !matches!(self.early, Early::Trial(_)) { return; }
+    fn tick(&mut self, rec: &audio::Recorder, decoder: &Decoder) {
+        if self.pending.is_some() { return; }
         let now = Instant::now();
         if self.defer_tail || now < self.next_cut || !decoder.ready() { return; }
-        self.next_cut = now + Duration::from_millis(if self.early == Early::Eligible { 120 } else { 200 });
-        match rec.take_segment_if_ready(self.seg_start, self.early, self.diag) {
+        self.next_cut = now + Duration::from_millis(200);
+        match rec.take_segment_if_ready(self.seg_start, self.diag) {
             Cut::Wait => {}
-            Cut::Resume => self.discard_trial(),
-            Cut::Seal => self.early = Early::Off,
-            Cut::Audio { samples, rate, trial, lead } => {
+            Cut::Audio { samples, rate, lead } => {
                 self.diag_rate = rate;
                 self.lead = lead;
-                self.early = if trial { Early::Trial(samples.len()) } else { Early::Off };
-                if self.cfg.mode == "tidy" && self.bg_polish.is_none() {
-                    self.bg_polish = Some(BgPolisher::spawn(polisher.clone(), self.screen.clone()));
-                }
                 self.pending = Some(decoder.submit(
                     samples, rate, asr_style_for(&self.cfg.mode), [self.id, self.seg_start as u64],
                 ));
@@ -779,26 +664,18 @@ fn deliver_final(
     }
 }
 
-fn orb_enabled(rewrite: bool) -> bool {
-    let cfg = config::get();
-    if rewrite { cfg.rewrite_selection } else { cfg.shake_ball }
-}
-
 fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     let rec = audio::Recorder::new();
     let decoder = Decoder::start();
     let uia = win::Uia::new();
     let mut recording: Option<Recording> = None;
 
-    let polisher = app.state::<Arc<Shared>>().polisher.clone();
-    polisher.sync_mode(&config::get().mode);
-
     let start_recording = |rec: &audio::Recorder, app: &AppHandle, pressed: Instant, offer: Option<Offer>, from_ball: bool| -> Option<Recording> {
         win::swallow_alt_menu_if_held();
         learn::finish_watch();
         if let Some(o) = &offer { win::return_overlay_focus(o.window); }
         let near = win::foreground();
-        let mut cfg = config::get();
+        let cfg = config::get();
         let field = offer.as_ref().and_then(|o| o.field.clone());
         if offer.as_ref().is_some_and(|o| o.window != near)
             || field.as_ref().is_some_and(|id| uia.as_ref().and_then(win::Uia::field_id).as_ref() != Some(id)) {
@@ -817,63 +694,28 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     show_toast(app, near, "密码框不录入", Duration::from_secs(2));
                     return None;
                 }
-                let selected = match offer.and_then(|o| o.selection) {
-                    Some(sel) if cfg.rewrite_selection && uia.as_ref().is_some_and(|u| sel.valid_target(u)) => Ok(Some(sel)),
-                    Some(_) => Err("选区已变化"),
-                    None if cfg.rewrite_selection => {
-                        let current = uia.as_ref().map(|u| u.selection(near)).transpose().map(Option::flatten);
-                        if from_ball && matches!(current, Ok(Some(_))) { Err("请点改写球") } else { current }
-                    }
-                    None => Ok(None),
-                };
-                let selection = match selected {
-                    Ok(s) => s,
-                    Err(msg) => {
-                        let _ = rec.stop_raw();
-                        win::BUSY.store(false, Ordering::SeqCst);
-                        let g = show(app, near, Capsule { state: "error", text: msg.into(), note: "no-copy".into() });
-                        hide_later(app, g, Duration::from_secs(3));
-                        return None;
-                    }
-                };
-                if selection.is_some() {
-                    // 只改这个会话，不改变用户配置。改写指令绝不作为普通听写文本上屏。
-                    cfg.mode = "rewrite".into();
-                    cfg.keep_history = false;
-                    cfg.esc_raw = false;
-                    cfg.learn = false;
-                }
-                let screen = if cfg.mode == "tidy" || cfg.mode == "deep" { context::capture(near) } else { Default::default() };
-                let early = if cfg.mode == "tidy" { Early::Eligible } else { Early::Off };
+                let screen = if cfg.mode == "deep" { context::capture(near) } else { Default::default() };
                 show_overlay(
                     app,
                     near,
-                    Capsule {
-                        state: "listening",
-                        note: if selection.is_some() { "改写".into() } else { String::new() },
-                        ..Default::default()
-                    },
+                    Capsule { state: "listening", ..Default::default() },
                 );
                 Some(Recording {
                     started, raw_parts: Vec::new(),
                     target: near, field, from_ball,
                     screen,
                     id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
-                    _polish_session: (cfg.mode == "tidy" || selection.is_some()).then(|| polisher.begin()),
-                    diag: cfg.keep_history && selection.is_none() && diag_dir(app).is_some(),
-                    selection,
+                    diag: cfg.keep_history && diag_dir(app).is_some(),
                     cfg,
                     defer_tail: false,
                     t0: opened,
                     mic_open_ms: opened.duration_since(pressed).as_millis(),
-                    early,
                     fresh: true,
                     seg_start: 0,
                     pending: None,
-                    next_cut: opened + if early == Early::Eligible { Duration::from_millis(1500) } else { Duration::from_secs(audio::SEGMENT_SECONDS as u64) },
+                    next_cut: opened + Duration::from_secs(audio::SEGMENT_SECONDS as u64),
                     committed_aliased: Vec::new(),
                     committed_hits: Vec::new(),
-                    bg_polish: None,
                     mic_name,
                     focus_app: win::exe_name(near),
                     max_gain_db: 0.0,
@@ -901,13 +743,10 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     };
 
     let cancel_recording = |rec: &audio::Recorder, app: &AppHandle, recording: &mut Option<Recording>| {
-        if let Some(mut st) = recording.take() {
+        if let Some(st) = recording.take() {
             st.screen.stop();
             win::block_typeless_paste(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
             log_keys(app, "取消");
-            if let Some(mut bg) = st.bg_polish.take() {
-                bg.cancel();
-            }
             win::BUSY.store(false, Ordering::SeqCst);
             let _ = rec.stop_raw();
             hide(app);
@@ -935,9 +774,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
 
         // 按住模式误触秒松：不等尾音，立即关闭。
         if !test_wav && no_segments && cfg.trigger == "hold" && held < MIN_HOLD {
-            if let Some(mut bg) = st.bg_polish.take() {
-                bg.cancel();
-            }
             let _ = rec.stop_raw();
             win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
@@ -970,10 +806,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         // 在等待分段结果之前关闭麦克风并固定尾音边界，不把推理耗时录进下一段。
         let (all_raw, rate, base, mut prefix) = rec.stop_buffer();
         let capture_ms = released.elapsed().as_millis();
-        // 这里一定检查到最后一个样本，覆盖最后一次轮询到松键后 70ms 的盲区。
-        if st.early.invalid(&all_raw) {
-            st.discard_trial();
-        }
         let abort = || {
             win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
@@ -988,15 +820,12 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         let segment_wait_ms = t_pending.elapsed().as_millis();
         let no_segments = st.committed_aliased.is_empty();
 
-        let reused = matches!(st.early, Early::Trial(_)) && !no_segments;
         // 尾段同样带上前一段末尾，识别后去掉重复（见 text::drop_overlap）。
         let committed_at = st.seg_start.saturating_sub(base).min(all_raw.len());
         let tail_lead = if st.seg_start > 0 && !no_segments { audio::overlap_samples(rate).min(committed_at) } else { 0 };
         let remaining = &all_raw[committed_at - tail_lead..];
         let mut test_override = false;
-        let tail_16k = if reused {
-            Vec::new()
-        } else if test_wav {
+        let tail_16k = if test_wav {
             if let Ok(b) = std::fs::read(std::env::temp_dir().join("valley-test-input.wav")) {
                 test_override = true;
                 b.get(44..)
@@ -1032,9 +861,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         };
 
         if !test_override && no_segments && st.seg_start == 0 && tail_16k.len() < 4800 {
-            if let Some(mut bg) = st.bg_polish.take() {
-                bg.cancel();
-            }
             win::BUSY.store(false, Ordering::SeqCst);
             hide(app);
             return;
@@ -1082,12 +908,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
 
         if let Some(error) = failure {
-            if st.selection.is_some() {
-                win::BUSY.store(false, Ordering::SeqCst);
-                let g = show(app, target, Capsule { state: "error", text: "指令识别失败，未改动选区".into(), note: "no-copy".into() });
-                hide_later(app, g, Duration::from_secs(3));
-                return;
-            }
             let partial = text::join_parts(&st.committed_aliased);
             let message = if partial.is_empty() {
                 Capsule { state: "error", text: format!("识别失败：{error}"), note: "no-copy".into() }
@@ -1106,9 +926,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         }
         let joined_aliased = text::join_parts(&all_aliased_parts);
         if joined_aliased.trim().is_empty() {
-            if let Some(mut bg) = st.bg_polish.take() {
-                bg.cancel();
-            }
             win::BUSY.store(false, Ordering::SeqCst);
             let g = show(
                 app,
@@ -1123,62 +940,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             return;
         }
 
-        if let Some(selected) = st.selection.take() {
-            let reason = if !polish::edit_request(&joined_aliased) { Some("没听清改写要求") }
-                else if !uia.is_some_and(|u| selected.valid_target(u)) { Some("选区已变化，未改动") }
-                else { None };
-            if let Some(reason) = reason {
-                win::BUSY.store(false, Ordering::SeqCst);
-                let g = show(app, target, Capsule { state: "error", text: reason.into(), note: "no-copy".into() });
-                hide_later(app, g, Duration::from_secs(2));
-                return;
-            }
-            show(app, target, Capsule { state: "working", note: "正在改写选区".into(), ..Default::default() });
-            let (tx, result) = mpsc::bounded(1);
-            let local = polisher.clone();
-            let original = selected.text.clone();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let flag = cancelled.clone();
-            let _ = std::thread::Builder::new().name("selection-rewrite".into()).spawn(move || {
-                let _ = tx.send(polish::rewrite(&local, &original, &joined_aliased, &flag));
-            });
-            let edited = match control.wait(&result, true) {
-                Err(_) => {
-                    cancelled.store(true, Ordering::Release);
-                    return abort();
-                }
-                Ok(None) | Ok(Some(Err(_))) => {
-                    win::BUSY.store(false, Ordering::SeqCst);
-                    let g = show(app, target, Capsule { state: "error", text: "改写失败，已保留原文".into(), note: "no-copy".into() });
-                    hide_later(app, g, Duration::from_secs(3));
-                    return;
-                }
-                Ok(Some(Ok(edited))) => edited,
-            };
-            let unchanged = || uia.is_some_and(|u| selected.valid_target(u));
-            let ready = win::wait_modifiers_released() && unchanged();
-            for event in rx.try_iter() {
-                if control.handle(event).is_err() { return abort(); }
-            }
-            let pasted = ready && paste_text_fast(&edited, true, || uia.is_some_and(|u| selected.valid_target(u))).is_ok();
-            log_latency(app, serde_json::json!({
-                "mode": "rewrite", "session": st.id, "source": "uia", "pasted": pasted
-            }));
-            if pasted {
-                *app.state::<Arc<Shared>>().last.lock().unwrap() = edited;
-                hide(app);
-            } else {
-                let g = show(app, target, Capsule {
-                    state: "error", text: "未能替换，已保留原文".into(), note: "no-copy".into(),
-                });
-                hide_later(app, g, Duration::from_secs(2));
-            }
-            win::BUSY.store(false, Ordering::SeqCst);
-            return;
-        }
-        // 润色阶段：
-        // - tidy 模式：前段已在说话期间后台润色完毕，这里只把最后尾巴推进同一个顺序工人，大幅砍掉等待时间。
-        // - deep 模式：整段加音近候选术语一次发给深度润色 API。
+        // 整理（mode = "deep"）：整段加音近候选词和屏幕文字一次发给云端。没配 API 或请求失败时退回原话并提示。
         let t_polish = Instant::now();
         let mut final_text = joined_aliased.clone();
         let mut extra_toast = String::new();
@@ -1192,81 +954,15 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             }
         }
         let mut all_terms_candidates: Vec<String> = Vec::new();
-        let mut all_screen_terms: Vec<String> = Vec::new();
+        let all_screen_terms: Vec<String> = Vec::new();
 
-        if !control.raw && cfg.mode == "tidy" {
-            let shared = app.state::<Arc<Shared>>().inner().clone();
-            let polish_note = if shared.polisher.is_loading() {
-                "润色模型装载中"
-            } else {
-                "自然整理中"
-            };
+        if !control.raw && cfg.mode == "deep" {
             show(
                 app,
                 target,
                 Capsule {
                     state: "working",
-                    note: polish_note.into(),
-                    ..Default::default()
-                },
-            );
-
-            let mut bg = st
-                .bg_polish
-                .take()
-                .unwrap_or_else(|| BgPolisher::spawn(shared.polisher.clone(), st.screen.clone()));
-            if !tail_aliased.trim().is_empty() {
-                bg.push(tail_aliased, tail_hits);
-            }
-            // 关闭发送端，等待全部已提交段落完成。
-            bg.tx.take();
-            let expected = bg.submitted;
-            let mut results: Vec<PolishOutcome> = Vec::with_capacity(expected);
-
-            while results.len() < expected {
-                match control.wait(&bg.rx, true) {
-                    Ok(Some(out)) => results.push(out),
-                    Ok(None) => break,
-                    Err(_) => return abort(),
-                }
-            }
-            if control.raw {
-                extra_toast = "已用识别原文".into();
-            } else if results.len() == expected && !results.is_empty() {
-                let mut combined = Vec::with_capacity(expected);
-                for r in results {
-                    for t in &r.terms_hit {
-                        if !all_terms_hit.contains(t) { all_terms_hit.push(t.clone()); }
-                    }
-                    for t in &r.terms_candidates {
-                        if !all_terms_candidates.contains(t) { all_terms_candidates.push(t.clone()); }
-                    }
-                    for chunk in &r.chunks {
-                        for s in &chunk.screen_terms {
-                            if !all_screen_terms.contains(s) { all_screen_terms.push(s.clone()); }
-                        }
-                    }
-                    if st.diag || cfg.keep_history {
-                        diag_polish.extend(r.chunks);
-                    }
-                    combined.push(r.text);
-                    guard_reasons.extend(r.guard_reasons);
-                    if r.used_fallback && extra_toast.is_empty() && !r.note.is_empty() {
-                        extra_toast = r.note;
-                    }
-                }
-                final_text = text::normalize(&text::join_parts(&combined));
-            }
-        } else if !control.raw && cfg.mode == "deep" {
-            if let Some(mut bg) = st.bg_polish.take() {
-                bg.cancel();
-            }
-            show(
-                app,
-                target,
-                Capsule {
-                    state: "working",
-                    note: "深度润色中".into(),
+                    note: "整理中".into(),
                     ..Default::default()
                 },
             );
@@ -1315,8 +1011,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 Ok(None) => {}
                 Err(_) => return abort(),
             }
-        } else if let Some(mut bg) = st.bg_polish.take() {
-            bg.cancel();
         }
         let polish_ms = t_polish.elapsed().as_millis();
 
@@ -1328,21 +1022,6 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             extra_toast = "已用识别原文".into();
             guard_reasons.clear();
         }
-        // 用录音开始时屏幕上的字按读音纠正（鼠标红→鼠标宏）。短句松键时后台可能还没读完，最多再等 400 ms。
-        if cfg.mode == "tidy" && st.screen.get().is_none() {
-            let until = Instant::now() + Duration::from_millis(400);
-            while st.screen.get().is_none() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        let screen_fixes = match st.screen.get() {
-            Some(screen) if cfg.mode == "tidy" && !control.raw => {
-                let (text, fixes) = context::sound_fix(&final_text, &screen);
-                final_text = text;
-                fixes
-            }
-            _ => Vec::new(),
-        };
         let t_deliver = Instant::now();
         let (how, focus_desc) =
             deliver_final(app, uia, target, &final_text, &extra_toast, cfg.learn, st.field.as_deref(), st.from_ball);
@@ -1356,13 +1035,12 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             let report = serde_json::json!({
                 "session": st.id,
                 "app_rev": env!("VALLEY_GIT_REV"),
-                "app_built": env!("VALLEY_BUILD_UNIX"),
                 "mode": cfg.mode,
                 "mic": st.mic_name,
                 "focus_app": st.focus_app,
                 "rate": rate,
                 "audio_s": (total_audio_s * 100.0).round() / 100.0,
-                "early_reused": reused,
+                "early_reused": false,
                 "segments": st.diag_segs,
                 "joined_aliased": joined_aliased,
                 "terms_hit": all_terms_hit,
@@ -1376,11 +1054,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         });
 
         if !test_override && cfg.keep_history && config::get().keep_history {
-            let prompt_ver = match cfg.mode.as_str() {
-                "tidy" => polish::TIDY_PROMPT_VER,
-                "deep" => polish::DEEP_PROMPT_VER,
-                _ => "faithful-v1",
-            };
+            let prompt_ver = if cfg.mode == "deep" { polish::DEEP_PROMPT_VER } else { "faithful-v1" };
             let meta = serde_json::json!({
                 "app_rev": env!("VALLEY_GIT_REV"),
                 "app_built": env!("VALLEY_BUILD_UNIX"),
@@ -1393,13 +1067,12 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 "polish_ms": polish_ms,
                 "total_ms": released.elapsed().as_millis(),
                 "gain_db": (st.max_gain_db * 10.0).round() / 10.0,
-                "early_reused": reused,
+                "early_reused": false,
                 "esc_raw": control.raw,
                 "segments": st.diag_segs,
                 "terms_hit": all_terms_hit,
                 "terms_candidates": all_terms_candidates,
                 "screen_terms": all_screen_terms,
-                "screen_fixes": screen_fixes,
                 "screen_chars": st.screen.get().map(|s| s.chars),
                 "screen_ms": st.screen.get().map(|s| s.ms),
                 "screen_reads": st.screen.get().map(|s| s.reads),
@@ -1438,7 +1111,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 "recovered_tail": st.defer_tail,
                 "audio_s": (total_audio_s * 100.0).round() / 100.0,
                 "mic_open_ms": st.mic_open_ms,
-                "early_reused": reused,
+                "early_reused": false,
                 "capture_ms": capture_ms,
                 "segment_wait_ms": segment_wait_ms,
                 "stop_ms": stop_ms,
@@ -1460,7 +1133,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     // 非录音态永久等待事件，录音时才驱动 40ms 波形和 200ms 分段检查。
     let mut next_level = Instant::now();
     let mut ball: Option<Offer> = None;
-    let mut pending_orb: Option<(isize, Instant, Option<u32>)> = None;
+    let mut pending_orb: Option<(isize, Instant)> = None;
     loop {
         let incoming = if let Some(st) = &mut recording {
             if let Some(pending) = st.pending.as_ref() {
@@ -1478,7 +1151,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
             } else {
                 rx.recv_deadline(next_level)
             }
-        } else if let Some((_, due, _)) = pending_orb {
+        } else if let Some((_, due)) = pending_orb {
             rx.recv_deadline(due)
         } else {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
@@ -1501,7 +1174,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     if ball.as_ref().is_none_or(|b| b.id != id) { continue; }
                     let offer = ball.take().unwrap();
                     if id != app.state::<Arc<Shared>>().generation.load(Ordering::SeqCst) { continue; }
-                    if !orb_enabled(offer.selection.is_some()) { hide(&app); continue; }
+                    if !config::get().shake_ball { hide(&app); continue; }
                     pending_orb = None;
                     recording = start_recording(&rec, &app, at, Some(offer), true);
                     if let Some(st) = &mut recording {
@@ -1535,40 +1208,26 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                     let hold = recording.as_ref().map(|st| st.cfg.trigger == "hold")
                         .unwrap_or_else(|| config::get().trigger == "hold");
                     match k {
-                        Key::SelectionCleared => {
-                            if pending_orb.is_some_and(|(_, _, seq)| seq.is_some()) { pending_orb = None; }
-                            if let Some(Offer { id: g, selection: Some(_), .. }) = ball {
-                                if g == win::ORB.load(Ordering::Acquire) { hide(&app); }
-                                ball = None;
-                            }
-                        }
-                        Key::Shake | Key::Selected(..) => {
+                        Key::Shake => {
                             if recording.is_some() || win::BUSY.load(Ordering::SeqCst)
                                 || win::ORB.load(Ordering::Acquire) != 0 || at.elapsed() > Duration::from_millis(400) { continue; }
                             let target = win::foreground();
-                            let seq = match k {
-                                Key::Selected(window) if window != target => continue,
-                                Key::Selected(_) => Some(win::clipboard_seq()),
-                                _ => None,
-                            };
-                            if orb_enabled(seq.is_some()) && app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
-                                let delay = offer_delay(seq.is_some());
-                                pending_orb = Some((target, at + delay, seq));
+                            if config::get().shake_ball && app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
+                                pending_orb = Some((target, at + BALL_DELAY));
                             }
                         }
                         Key::TalkDown => {
                             pending_orb = None;
-                            let offer = ball.take().filter(|b| b.selection.is_some() && b.id == win::ORB.load(Ordering::Acquire));
-                            // 已显示的改写球可直接用说话键启动，保留球心和当前拖动位置。
-                            if recording.is_none() && offer.is_none() { win::ORB.store(0, Ordering::Release); }
+                            ball = None;
+                            if recording.is_none() { win::ORB.store(0, Ordering::Release); }
                             if hold {
                                 if recording.is_none() {
-                                    recording = start_recording(&rec, &app, at, offer, false);
+                                    recording = start_recording(&rec, &app, at, None, false);
                                 }
                             } else if let Some(st) = recording.take() {
                                 finish_recording(st, at, &rec, &rx, &app, uia.as_ref());
                             } else {
-                                recording = start_recording(&rec, &app, at, offer, false);
+                                recording = start_recording(&rec, &app, at, None, false);
                             }
                         }
                         Key::TalkUp => {
@@ -1612,25 +1271,16 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
                 if let Some(st) = &mut recording {
                     next_level = Instant::now() + Duration::from_millis(40);
                     let _ = app.emit_to("capsule", "level", audio::level());
-                    st.tick(&rec, &decoder, &polisher);
-                } else if let Some((target, _, seq)) = pending_orb.take() {
-                    let rewrite = seq.is_some();
-                    if copy_invalidated(seq, win::clipboard_seq()) { continue; }
-                    if target != win::foreground() || !orb_enabled(rewrite) || win::ORB.load(Ordering::Acquire) != 0 { continue; }
-                    let selection = if rewrite {
-                        let Some(sel) = uia.as_ref().and_then(|u| u.selection(target).ok().flatten()) else { continue };
-                        Some(sel)
-                    } else { None };
+                    st.tick(&rec, &decoder);
+                } else if let Some((target, _)) = pending_orb.take() {
+                    if target != win::foreground() || !config::get().shake_ball || win::ORB.load(Ordering::Acquire) != 0 { continue; }
                     let field = uia.as_ref().and_then(|u| {
                         let el = u.focused()?;
                         (u.probe(target).0 == Focus::Editable).then(|| win::field_id(&el)).flatten()
                     });
-                    if target != win::foreground() || !rx.is_empty()
-                        || copy_invalidated(seq, win::clipboard_seq()) { continue; }
-                    let id = show(&app, target, Capsule {
-                        state: "ball", note: if rewrite { "改写".into() } else { String::new() }, ..Default::default()
-                    });
-                    ball = Some(Offer { id, window: target, field, selection });
+                    if target != win::foreground() || !rx.is_empty() { continue; }
+                    let id = show(&app, target, Capsule { state: "ball", ..Default::default() });
+                    ball = Some(Offer { id, window: target, field });
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1657,16 +1307,13 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
         let _writer = WRITER.lock().unwrap();
         let previous = config::get();
         let cfg = config::patch(patch)?;
-        if cfg.shake_ball != previous.shake_ball || cfg.rewrite_selection != previous.rewrite_selection {
-            win::set_mouse(cfg.shake_ball, cfg.rewrite_selection);
+        if cfg.shake_ball != previous.shake_ball {
+            win::set_mouse(cfg.shake_ball);
             send_ev(&app, Ev::BallDismiss(0));
         }
         if previous.learn && !cfg.learn { learn::cancel_watch(); }
         if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys || cfg.keep_history != previous.keep_history {
             win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
-        }
-        if cfg.mode != previous.mode {
-            app.state::<Arc<Shared>>().polisher.sync_mode(&cfg.mode);
         }
         if cfg.talk_keys != previous.talk_keys || cfg.trigger != previous.trigger {
             update_tray_tooltip(&app, &cfg);
@@ -1685,11 +1332,6 @@ async fn capture_hotkey() -> Vec<u32> {
 #[tauri::command]
 fn cancel_capture() {
     win::cancel_capture();
-}
-
-#[tauri::command]
-fn get_polish_status(app: AppHandle) -> PolishStatus {
-    app.state::<Arc<Shared>>().polisher.status()
 }
 
 #[tauri::command]
@@ -1832,7 +1474,6 @@ pub fn run() {
             set_config,
             capture_hotkey,
             cancel_capture,
-            get_polish_status,
             test_polish_api,
             get_decisions,
             preview_dictionary,
@@ -1857,22 +1498,12 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("local.valley.voice"));
-            let log_dir = app
-                .path()
-                .app_log_dir()
-                .unwrap_or_else(|_| data_dir.join("logs"));
-
             config::init(data_dir);
             dict::init();
             let cfg = config::get();
             history::start(handle.clone());
             win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
-            win::set_mouse(cfg.shake_ball, cfg.rewrite_selection);
-
-            let status_handle = handle.clone();
-            let polisher = Arc::new(LocalPolisher::new(log_dir, move |st| {
-                let _ = status_handle.emit("polish-status", st);
-            }));
+            win::set_mouse(cfg.shake_ball);
 
             let (tx, rx) = mpsc::unbounded();
             let shared = Arc::new(Shared {
@@ -1881,7 +1512,6 @@ pub fn run() {
                 panel: AtomicU64::new(0),
                 capsule_drag: AtomicU64::new(0),
                 ev_tx: tx.clone(),
-                polisher,
             });
             app.manage(shared);
 
@@ -1900,10 +1530,7 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
                     "open" => open_settings(app),
-                    "quit" => {
-                        app.state::<Arc<Shared>>().polisher.stop();
-                        app.exit(0);
-                    }
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, e| {
@@ -1932,10 +1559,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("山谷启动失败");
 
-    app.run(|handle, event| match event {
-        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
-        RunEvent::Exit => handle.state::<Arc<Shared>>().polisher.stop(),
-        _ => {}
+    app.run(|_, event| {
+        if let RunEvent::ExitRequested { code: None, api, .. } = event { api.prevent_exit(); }
     });
 }
 
@@ -1944,13 +1569,7 @@ mod pipeline_tests {
     use super::*;
 
     #[test]
-    fn selection_waits_for_copy_and_keyboard_capsule_clears_the_toolbar() {
-        assert_eq!(offer_delay(true), Duration::from_secs(1));
-        assert!(offer_delay(false) < offer_delay(true));
-        assert!(!copy_invalidated(None, 1));
-        assert!(!copy_invalidated(Some(7), 7));
-        assert!(copy_invalidated(Some(7), 8));
-        assert!(copy_invalidated(Some(u32::MAX), 0));
+    fn keyboard_capsule_clears_the_toolbar() {
         assert_eq!(CAPSULE_SIZE, (240., 40.));
         // 按录像 3840×2160、250% 缩放估算，工具栏中心距底约 148 物理像素。
         assert!((CAPSULE_SIZE.1 + 2.) * 2.5 < 148. - 30.);
@@ -2003,41 +1622,15 @@ mod pipeline_tests {
         Recording {
             started: 0, raw_parts: Vec::new(),
             target: 0, field: None, from_ball: false,
-            selection: None,
             screen: Default::default(),
             id: 1, cfg: config::Config::default(), t0: Instant::now(), fresh: false,
             seg_start: 0, next_cut: Instant::now(), pending: None, defer_tail: false,
-            early: Early::Off, mic_open_ms: 0,
-            committed_aliased: vec![], committed_hits: vec![], bg_polish: None,
-            _polish_session: None,
+            mic_open_ms: 0,
+            committed_aliased: vec![], committed_hits: vec![],
             mic_name: String::new(), focus_app: String::new(), max_gain_db: 0.,
             diag: false, diag_rate: 0, diag_segs: vec![],
             lead: 0, last_raw: String::new(),
         }
-    }
-
-    #[test]
-    fn short_trial_keeps_full_audio_on_failure_and_resumed_speech() {
-        for outcome in [Err("识别失败".to_owned()), Ok(None)] {
-            let mut st = empty_recording();
-            st.early = Early::Trial(32000);
-            st.commit_segment(outcome, 32000);
-            assert_eq!(st.seg_start, 0);
-            assert!(!st.defer_tail);
-            assert_eq!(st.early, Early::Off);
-        }
-        let mut st = empty_recording();
-        st.early = Early::Trial(32000);
-        st.commit_segment(Ok(Some(Piece { text: "周四".into(), ms: 1, gain_db: 4. })), 32000);
-        assert_eq!(st.seg_start, 32000);
-        assert_eq!(st.committed_aliased, ["周四"]);
-        st.discard_trial();
-        assert_eq!(st.seg_start, 0);
-        assert!(st.committed_aliased.is_empty());
-        assert_eq!(st.max_gain_db, 0.);
-        st.commit_segment(Ok(Some(Piece { text: "周四不对周五".into(), ms: 1, gain_db: 1. })), 48000);
-        assert_eq!(st.committed_aliased, ["周四不对周五"]);
-        assert_eq!(st.seg_start, 48000);
     }
 
     #[test]

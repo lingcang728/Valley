@@ -449,15 +449,9 @@ pub(crate) fn probe(chunk: &str) -> serde_json::Value {
 #[derive(Default)]
 pub(crate) struct TidyContext {
     pub screen: Snapshot,
-    previous: String,
 }
 
 impl TidyContext {
-    pub fn remember(&mut self, text: &str) {
-        let start = text.char_indices().rev().nth(47).map_or(0, |(i, _)| i);
-        self.previous = text[start..].replace(['<', '>'], " ");
-    }
-
     #[cfg(test)]
     pub fn prompt(&self, chunk: &str) -> String {
         self.prompt_parts(chunk).0
@@ -465,9 +459,6 @@ impl TidyContext {
 
     pub fn prompt_parts(&self, chunk: &str) -> (String, Vec<String>) {
         let mut prefix = String::new();
-        if !self.previous.is_empty() {
-            prefix.push_str(&format!("<previous>{}</previous>\n", self.previous));
-        }
         let Some(screen) = self.screen.get() else {
             return (prefix, Vec::new());
         };
@@ -544,9 +535,8 @@ mod tests {
         ] {
             assert!(screen_terms.iter().any(|s| s == word), "{word} {screen_terms:?}");
         }
-        let mut ctx = TidyContext::default();
+        let ctx = TidyContext::default();
         ctx.screen.set(screen);
-        ctx.remember(&"上句".repeat(100));
         let s = ctx.prompt("对照 cargo test");
         assert!(s.contains("cargo test --release --lib"));
         assert!(!s.contains("VioRelay"));

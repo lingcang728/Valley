@@ -14,7 +14,8 @@ pub const VK_V: u32 = 0x56;
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
-    /// faithful 忠实听写 / tidy 自然整理（本地 Qwen3.5-4B）/ deep 深度润色（文本 API）
+    /// faithful 忠实听写（纯本地）/ deep 整理（云端文本 API）。
+    /// 本地整理 2026-12-15 删了，旧配置里的 tidy 读的时候当成 deep（见 `normalize`）。
     pub mode: String,
     /// toggle：按一下开始、再按一下结束；hold：按住说话、松开结束
     pub trigger: String,
@@ -25,7 +26,6 @@ pub struct Config {
     /// 处理中按 Esc：直接用识别原文。
     pub esc_raw: bool,
     pub shake_ball: bool,
-    pub rewrite_selection: bool,
     /// 麦克风名字，空 = 系统默认。
     pub mic: String,
     /// 有名字带 Relay 的输入设备时总是用它。
@@ -45,13 +45,12 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: "faithful".into(),
+            mode: "deep".into(),
             trigger: "toggle".into(),
             talk_keys: vec![VK_LCONTROL, VK_LMENU],
             paste_keys: vec![VK_LCONTROL, VK_RSHIFT, VK_V],
             esc_raw: true,
             shake_ball: true,
-            rewrite_selection: true,
             mic: String::new(),
             pin_relay: true,
             learn: true,
@@ -68,6 +67,13 @@ impl Config {
     pub fn api_ready(&self) -> bool {
         !self.api_base.trim().is_empty() && !self.api_model.trim().is_empty()
     }
+
+    /// 只剩两种模式：忠实（faithful）和整理（deep）。旧的自然整理（tidy）和其它未知值都当整理。
+    /// 选区改写的 rewrite_selection 字段已删，旧配置里有也会被忽略。
+    fn normalize(&mut self) {
+        if self.mode != "faithful" { self.mode = "deep".into(); }
+        self.sync_typeless = self.keep_history;
+    }
 }
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -81,7 +87,7 @@ fn cell() -> &'static RwLock<Config> {
 pub fn init(dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let mut c = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).unwrap_or_default();
-    c.sync_typeless = c.keep_history;
+    c.normalize();
     let _ = DIR.set(dir);
     *cell().write().unwrap() = c;
 }
@@ -108,14 +114,14 @@ pub fn patch(p: serde_json::Value) -> Result<Config, String> {
         }
     }
     let mut c: Config = serde_json::from_value(v).map_err(|e| format!("设置格式不对：{e}"))?;
-    c.sync_typeless = c.keep_history;
+    c.normalize();
     let bytes = serde_json::to_vec_pretty(&c).map_err(|e| e.to_string())?;
     std::fs::write(dir().join("config.json"), bytes).map_err(|e| format!("设置写不进去：{e}"))?;
     *cell().write().unwrap() = c.clone();
     Ok(c)
 }
 
-/// 山谷要用的外部文件（识别运行库、llama.cpp、润色模型）所在的 runtime 目录。打包时可通过 VALLEY_ASSETS 覆盖。
+/// 山谷要用的外部文件（识别运行库和模型）所在的 runtime 目录。打包时可通过 VALLEY_ASSETS 覆盖。
 pub fn assets_root() -> PathBuf {
     if let Some(p) = std::env::var_os("VALLEY_ASSETS") {
         // 旧约定：VALLEY_ASSETS 指向 transcribe.cpp 目录。
@@ -123,4 +129,17 @@ pub fn assets_root() -> PathBuf {
         return if p.ends_with("transcribe.cpp") { p.parent().map(PathBuf::from).unwrap_or(p) } else { p };
     }
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("runtime")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn old_modes_map_to_the_two_left() {
+        for (old, now) in [("tidy", "deep"), ("deep", "deep"), ("faithful", "faithful"), ("rewrite", "deep")] {
+            let mut c: super::Config = serde_json::from_str(&format!(r#"{{"mode":"{old}","rewrite_selection":false}}"#)).unwrap();
+            c.normalize();
+            assert_eq!(c.mode, now);
+        }
+        assert_eq!(super::Config::default().mode, "deep");
+    }
 }

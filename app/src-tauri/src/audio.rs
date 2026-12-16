@@ -52,7 +52,6 @@ struct CaptureState {
     /// 当前尚未凑满 20ms 的能量累加器。
     acc_sq: f64,
     acc_n: usize,
-    last_signal: usize,
 }
 
 impl CaptureState {
@@ -65,17 +64,11 @@ impl CaptureState {
             frame_len,
             acc_sq: 0.0,
             acc_n: 0,
-            last_signal: 0,
         }
     }
 
     fn push_mono(&mut self, mono: &[f32]) {
         self.samples.extend_from_slice(mono);
-        if self.base == 0 {
-            if let Some(i) = mono.iter().rposition(|s| !quiet_sample(*s)) {
-                self.last_signal = self.samples.len() - mono.len() + i + 1;
-            }
-        }
         for &s in mono {
             let v = s as f64;
             self.acc_sq += v * v;
@@ -91,28 +84,10 @@ impl CaptureState {
     }
 }
 
-// 预处理仅接受接近数字静音的尾巴。哪怕只有一个很轻的样本越界，也回到原音。
-fn quiet_sample(s: f32) -> bool { s.abs() <= 0.0001 }
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Early {
-    Eligible,
-    Trial(usize),
-    Off,
-}
-
-impl Early {
-    pub fn invalid(self, samples: &[f32]) -> bool {
-        matches!(self, Self::Trial(end) if end > samples.len() || !samples[end..].iter().copied().all(quiet_sample))
-    }
-}
-
 pub(crate) enum Cut {
     Wait,
-    Resume,
-    Seal,
     /// `lead`：开头这么多样本上一段已经识别过，只给这一段当上文，拼接时去掉重复（见 `text::drop_overlap`）。
-    Audio { samples: Vec<f32>, rate: u32, trial: bool, lead: usize },
+    Audio { samples: Vec<f32>, rate: u32, lead: usize },
 }
 
 impl CaptureState {
@@ -124,30 +99,17 @@ impl CaptureState {
         self.base = from;
     }
 
-    fn cut(&self, from: usize, rate: u32, early: Early) -> Cut {
-        if let Early::Trial(end) = early {
-            if self.last_signal > end { return Cut::Resume; }
-            // 已经进入长口述区间且试算已成功。剩余静音归入下一段，避免无限保留首段。
-            return if from == end && self.frame_dbs.len() > SEGMENT_FRAMES { Cut::Seal } else { Cut::Wait };
-        }
+    fn cut(&self, from: usize, rate: u32) -> Cut {
         let Some(from) = from.checked_sub(self.base) else { return Cut::Wait };
         let start = from / self.frame_len;
         let Some(dbs) = self.frame_dbs.get(start..) else { return Cut::Wait };
-        // 不碰长口述的切段边界。只在第一段、至少 1.5 秒且有足够语音时尝试一次。
-        if early == Early::Eligible && from == 0 && (75..350).contains(&dbs.len())
-            && self.samples.len() - self.last_signal >= self.frame_len * 25
-            && dbs.iter().filter(|&&db| db > -54.0).take(15).count() == 15
-        {
-            let end = dbs.len() * self.frame_len;
-            return Cut::Audio { samples: self.samples[..end].to_vec(), rate, trial: true, lead: 0 };
-        }
         if let Some(frames) = should_cut_frames(dbs) {
             let end = ((start + frames) * self.frame_len).min(self.samples.len());
             if end > from {
                 // 切点附近快语速、轻声时容易吞字。缓冲里还留着上一段最后一小截（见 TakeSegment），
                 // 一起送去识别，让切点两边的字都有完整的上下文。
                 let lead = from.min(OVERLAP_FRAMES * self.frame_len);
-                return Cut::Audio { samples: self.samples[from - lead..end].to_vec(), rate, trial: false, lead };
+                return Cut::Audio { samples: self.samples[from - lead..end].to_vec(), rate, lead };
             }
         }
         Cut::Wait
@@ -163,7 +125,6 @@ enum Cmd {
     /// 零拷贝检查从 `from` 起是否满足长口述停顿切段；只有真正需要切段时才返回那一段样本。
     TakeSegment {
         from: usize,
-        early: Early,
         archive: bool,
         reply: Sender<Cut>,
     },
@@ -198,21 +159,21 @@ impl Recorder {
                                 }
                             }
                         }
-                        Cmd::TakeSegment { from, early, archive, reply } => {
+                        Cmd::TakeSegment { from, archive, reply } => {
                             let result = live.as_ref().map_or(Cut::Wait, |(_, state, rate)| {
                                 let mut state = state.lock().unwrap();
-                                // 只归档已提交且即将释放的部分。试算、重试和 Stop 留在原采样缓冲里。
+                                // 只归档已提交且即将释放的部分。重试和 Stop 留在原采样缓冲里。
                                 let mut released = None;
                                 // 切点前 OVERLAP_FRAMES 帧先不释放，留给下一段当上文。
                                 let keep_from = from.saturating_sub(OVERLAP_FRAMES * state.frame_len);
-                                if !cfg!(debug_assertions) && early == Early::Off && keep_from > state.base {
+                                if !cfg!(debug_assertions) && keep_from > state.base {
                                     let count = keep_from - state.base;
                                     if archive && count <= state.samples.len() && count % state.frame_len == 0 {
                                         released = Some(state.samples[..count].to_vec());
                                     }
                                     state.release_before(keep_from);
                                 }
-                                let cut = state.cut(from, *rate, early);
+                                let cut = state.cut(from, *rate);
                                 drop(state);
                                 if let Some(raw) = released { prefix.extend(resample(&raw, *rate)); }
                                 cut
@@ -254,9 +215,9 @@ impl Recorder {
         rx.recv().map_err(|e| e.to_string())?
     }
 
-    pub(crate) fn take_segment_if_ready(&self, from: usize, early: Early, archive: bool) -> Cut {
+    pub(crate) fn take_segment_if_ready(&self, from: usize, archive: bool) -> Cut {
         let (tx, rx) = mpsc::channel();
-        if self.tx.send(Cmd::TakeSegment { from, early, archive, reply: tx }).is_err() {
+        if self.tx.send(Cmd::TakeSegment { from, archive, reply: tx }).is_err() {
             return Cut::Wait;
         }
         rx.recv().unwrap_or(Cut::Wait)
@@ -854,7 +815,7 @@ mod tests {
 
     #[test]
     fn long_capture_retains_uncommitted_samples_and_partial_frames() {
-        use super::{CaptureState, Cut, Early};
+        use super::{CaptureState, Cut};
         let mut state = CaptureState::new(48000);
         let chunk: Vec<f32> = (0..9600).map(|i| (i % 181) as f32 / 200.).collect();
         let mut from = 0;
@@ -870,7 +831,7 @@ mod tests {
             peak = peak.max(state.samples.len());
             assert_eq!(state.base + state.samples.len(), tick * chunk.len() + 103);
             assert_eq!(state.acc_n, 103);
-            if let Cut::Audio { samples, trial: false, .. } = state.cut(from, 48000, Early::Off) {
+            if let Cut::Audio { samples, .. } = state.cut(from, 48000) {
                 segments += 1;
                 let n = samples.len();
                 assert_eq!(&samples, &state.samples[..n]);
@@ -891,89 +852,9 @@ mod tests {
     }
 
     #[test]
-    fn trial_seals_only_after_success_when_still_quiet() {
-        use super::{CaptureState, Cut, Early};
-        let mut s = CaptureState::new(16000);
-        s.push_mono(&vec![0.03; 16000]);
-        s.push_mono(&vec![0.; 8100]);
-        let Cut::Audio { samples, trial: true, .. } = s.cut(0, 16000, Early::Eligible) else { panic!() };
-        let end = samples.len();
-        assert_eq!(end % s.frame_len, 0);
-        s.push_mono(&vec![0.; 6 * 16000]);
-        assert!(matches!(s.cut(end, 16000, Early::Trial(end)), Cut::Wait));
-        s.push_mono(&vec![0.; 28 * 16000]);
-        assert!(matches!(s.cut(0, 16000, Early::Trial(end)), Cut::Wait));
-        assert!(matches!(s.cut(end, 16000, Early::Trial(end)), Cut::Seal));
-        s.release_before(end);
-        assert_eq!(s.base, end);
-        assert_eq!(s.samples.len(), 568100 - end);
-    }
-
-    #[test]
-    fn trial_requires_a_real_pause_and_invalidates_on_a_single_late_sample() {
-        use super::{CaptureState, Cut, Early};
-        for rate in [16000, 44100, 48000] {
-            let mut s = CaptureState::new(rate);
-            let count = rate as usize;
-            s.push_mono(&vec![0.0; count * 2]);
-            assert!(matches!(s.cut(0, rate, Early::Eligible), Cut::Wait));
-            s.push_mono(&vec![0.01; count]);
-            s.push_mono(&vec![0.; count / 2 - 1]);
-            assert!(matches!(s.cut(0, rate, Early::Eligible), Cut::Wait));
-            s.push_mono(&[0.]);
-            assert!(matches!(s.cut(0, rate, Early::Off), Cut::Wait));
-            let Cut::Audio { samples, trial: true, .. } = s.cut(0, rate, Early::Eligible) else { panic!("missing trial") };
-            let early = Early::Trial(samples.len());
-            s.push_mono(&[0.; 250]);
-            assert!(!early.invalid(&s.samples));
-            assert!(matches!(s.cut(0, rate, early), Cut::Wait));
-            s.push_mono(&[0.00011]);
-            assert!(early.invalid(&s.samples));
-            assert!(matches!(s.cut(0, rate, early), Cut::Resume));
-            assert!(matches!(s.cut(0, rate, Early::Off), Cut::Wait));
-        }
-    }
-
-    // 可选的 16kHz 单声道 f32le 离线片段，约定每条至少 1 秒。
-    #[test]
-    #[ignore = "VALLEY_PERF_FIXTURES 指向离线 f32le 样本目录"]
-    fn replay_pauses_without_a_microphone() {
-        use super::{CaptureState, Cut, Early};
-        let root = std::env::var_os("VALLEY_PERF_FIXTURES").expect("set VALLEY_PERF_FIXTURES");
-        let (mut total, mut trials) = (0, 0);
-        for file in std::fs::read_dir(root).unwrap() {
-            let path = file.unwrap().path();
-            if path.extension().and_then(|x| x.to_str()) != Some("f32") { continue; }
-            let bytes = std::fs::read(path).unwrap();
-            let pcm: Vec<f32> = bytes.chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-            assert!(pcm.len() >= 16000);
-            let mut state = CaptureState::new(16000);
-            let n = pcm.len().min(80000);
-            for chunk in pcm[..n].chunks(173) { state.push_mono(chunk); }
-            state.push_mono(&[0.; 8000]);
-            total += 1;
-            if let Cut::Audio { samples, trial: true, .. } = state.cut(0, 16000, Early::Eligible) {
-                let early = Early::Trial(samples.len());
-                assert_eq!(samples[..n], pcm[..n]);
-                state.push_mono(&[0.; 1120]);
-                assert!(!early.invalid(&state.samples));
-                state.push_mono(&pcm[..n]);
-                assert!(early.invalid(&state.samples));
-                assert!(matches!(state.cut(0, 16000, early), Cut::Resume));
-                assert_eq!(state.samples[n + 9120..], pcm[..n]);
-                trials += 1;
-            }
-        }
-        println!("offline clips={total}, pause trials={trials}, resumed speech invalidations={trials}");
-        assert!(trials > 0);
-    }
-
-    #[test]
     #[ignore = "仅在显式提供山谷诊断 WAV 和正式版路径时运行，向终端打印转写"]
     fn replay_dictation() {
-        use crate::{context, dict, engine, polish, text};
-        use std::sync::atomic::AtomicBool;
+        use crate::{dict, engine, text};
         let Some(wav) = std::env::var_os("VALLEY_REPLAY_WAV") else { return };
         assert!(std::env::var_os("VALLEY_REPLAY_EXE").is_some());
         let bytes = std::fs::read(wav).unwrap();
@@ -991,7 +872,7 @@ mod tests {
             let pcm: Vec<_> = chunk.chunks_exact(2)
                 .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.).collect();
             state.push_mono(&pcm);
-            if let super::Cut::Audio { samples, .. } = state.cut(state.base, 16000, super::Early::Off) {
+            if let super::Cut::Audio { samples, .. } = state.cut(state.base, 16000) {
                 state.release_before(state.base + samples.len());
                 parts.push(samples);
             }
@@ -1003,28 +884,17 @@ mod tests {
             let start = cursor;
             cursor += samples.len();
             if let Some(piece) = crate::decode_piece(&samples, |pcm| {
-                engine.transcribe(pcm, engine::Style::Verbatim, [1, start as u64])
+                engine.transcribe(pcm, engine::Style::Clean, [1, start as u64])
             }).unwrap() {
                 println!("{:.2}..{:.2}s +{:.1}dB {}ms {}", start as f32 / 16000.,
                          cursor as f32 / 16000., piece.gain_db, piece.ms, piece.text);
-                transcripts.push(dict::apply(&text::normalize(&piece.text)));
+                transcripts.push(dict::apply(&text::normalize(&piece.text)).0);
             }
         }
         assert_eq!(cursor * 2, bytes.len() - 44);
         assert!(!transcripts.is_empty());
         drop(engine);
-        let local = polish::LocalPolisher::new(std::env::temp_dir().join("valley-replay"), |_| {});
-        local.sync_mode("tidy");
-        let mut ctx = context::TidyContext::default();
-        if let Ok(hints) = std::env::var("VALLEY_REPLAY_HINTS") {
-            ctx.screen.set(context::extract(&hints));
-        }
-        for (chunk, hits) in transcripts {
-            let terms = dict::candidates_for(&chunk, 12);
-            let result = polish::run_tidy(&local, &chunk, &hits, &terms, &AtomicBool::new(false), &mut ctx);
-            assert!(result.note.is_empty(), "{}", result.note);
-            println!("guard={:?} {}", result.guard_reasons, result.text);
-        }
+        println!("{}", text::join_parts(&transcripts));
     }
 
     #[test]

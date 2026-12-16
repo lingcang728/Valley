@@ -13,7 +13,7 @@ import {
   GlassMenuRadioItem,
   GlassMenuTrigger,
 } from '@/components/liquid-glass/glass-menu'
-import { isTauri, useConfig, usePolishStatus, validateHotkey, vkName, type Mode, type PolishStatus, type Trigger } from '@/lib/config'
+import { isTauri, useConfig, validateHotkey, vkName, type Mode, type Trigger } from '@/lib/config'
 import { captureHotkey } from '@/lib/hotkey'
 import { Envelope, HEARING_LABEL, openMeter, verdict, whisperTest, type Hearing, type WhisperTest } from '@/lib/level'
 import { Card, CardButton, CardSwitch, CardTabs, Row, Stat, Tag, useCardState, useStored, type Tone } from './ui'
@@ -22,35 +22,28 @@ import { Deck } from './deck'
 
 const MODES = [
   { value: 'faithful', label: '忠实听写' },
-  { value: 'tidy', label: '自然整理' },
-  { value: 'deep', label: '深度润色' },
+  { value: 'deep', label: '整理' },
 ] as const
 
-// 三种模式的说明，进标题旁的问号（不在页面上铺小字）。
+// 两种模式的说明，进标题旁的问号（不在页面上铺小字）。
 const MODE_HELP = `#### 忠实听写
-原话照写，只去掉**嗯、呃**和口吃式重复，词典词自动改对。
+完全在本机：原话照写，只去掉**嗯、呃**和口吃式重复，词典词自动改对。
 
-#### 自然整理
-本地模型去口水词、处理改口。开始时从前台窗口标题和可见文字提取候选词，辅助纠错。候选仅在本机内存中使用，不截图。**数字、否定和词典词**对不上就退回原话。
-
-#### 深度润色
-按 Typeless 风格去冗余并自动分段，调用你配的文本 API，只发文字，语音不出本机。
+#### 整理
+去口水词、处理改口、自动分段，调用你配的文本 API。录音开始时读一遍前台窗口的文字，一起发过去帮它认专名和同音字。**只发文字，语音不出本机。**没配 API 或断网时自动用原话，胶囊上会提示。
 
 #### 模型
-- 识别：Cohere Transcribe 2，常驻显卡，约 1.7 GB
-- 自然整理：本地 Qwen3.5-4B，用到才加载，切走就释放
-- 深度润色：你配的文本 API，不配就用原话`
+- 识别：Cohere Transcribe 2，在本机显卡上
+- 整理：你配的文本 API`
 
 const TRIGGERS = [
   { value: 'toggle', label: '按一下开始，再按结束' },
   { value: 'hold', label: '按住说话' },
 ] as const
 
-/** 只在出问题时才挂一个状态：润色起不来、API 没配。正常的时候什么都不写。 */
-function trouble(mode: Mode, s: PolishStatus, apiReady: boolean): { label: string; tone: Tone } | null {
-  if (mode === 'tidy' && s.state === 'failed') return { label: '润色启动失败', tone: 'red' }
-  if (mode === 'tidy' && s.state === 'loading') return { label: '润色装载中', tone: 'amber' }
-  if (mode === 'deep' && !apiReady) return { label: 'API 未配置', tone: 'amber' }
+/** 只在出问题时才挂一个状态：整理模式没配 API。正常的时候什么都不写。 */
+function trouble(mode: Mode, apiReady: boolean): { label: string; tone: Tone } | null {
+  if (mode === 'deep' && !apiReady) return { label: 'API 未配置，暂用原话', tone: 'amber' }
   return null
 }
 
@@ -75,7 +68,6 @@ export function DictationPage() {
 
 function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
   const [config, patch] = useConfig()
-  const polish = usePolishStatus()
   const [api, setApi] = useState({ base: config.api_base, key: config.api_key, model: config.api_model })
   const [testing, setTesting] = useState(false)
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null)
@@ -98,7 +90,7 @@ function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
     }
   }
 
-  const tag = trouble(config.mode, polish, apiReady)
+  const tag = trouble(config.mode, apiReady)
 
   return (
     <Card title="模式" help={MODE_HELP} aside={<>
@@ -107,14 +99,13 @@ function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
       <CardButton onClick={() => open('history')} iconPosition="start" icon={<HugeiconsIcon icon={TransactionHistoryIcon} />}>历史记录</CardButton>
     </>}>
       <CardTabs aria-label="模式" size="lg" options={MODES} value={config.mode} onValueChange={(v) => void patch({ mode: v as Mode })} />
-      {config.mode === 'tidy' && polish.state === 'failed' && polish.detail && <p className="mt-1 text-body text-danger">{polish.detail}</p>}
 
       <div className="mt-3">
         <Row label="识别">
           <span className="text-body text-ink-2">Cohere Transcribe 2</span>
         </Row>
         <Row label="整理">
-          <span className="text-body text-ink-2">{config.mode === 'faithful' ? '只去嗯、呃和重复' : config.mode === 'tidy' ? '本地 Qwen3.5-4B' : '文本 API'}</span>
+          <span className="text-body text-ink-2">{config.mode === 'faithful' ? '只去嗯、呃和重复' : '文本 API'}</span>
         </Row>
         <Row label="联网">
           <span className="text-body text-ink-2">{config.mode === 'deep' ? '只发文字' : '不联网'}</span>
@@ -211,10 +202,7 @@ function HotkeyCard() {
         <Row label="晃动鼠标呼出悬浮球" help="快速左右或上下大幅晃动三个来回，球会出现在当前屏幕正中央。点球开始，再点完成，右键取消。球和快捷键录音胶囊都能按住波形拖动。原输入框失去焦点时，拖动结果条左侧可移动，点展开查看全文。">
           <CardSwitch checked={config.shake_ball} onChange={(v) => void patch({ shake_ball: v })} />
         </Row>
-        <Row label="选中文字后语音改写" help="在输入框里选中文字，停留一秒后点屏幕中央的「改写」，也可直接按说话键。复制、右键或滚动会取消提示。说「改得正式一点」「精简成三点」或「翻译成英文」。只用本地模型。无法验证选区的编辑器不显示改写球，没看到「改写」时按 Esc 取消。">
-          <CardSwitch checked={config.rewrite_selection} onChange={(v) => void patch({ rewrite_selection: v })} />
-        </Row>
-        <Row label="处理中按 Esc 直接用原话" help="开启后，普通听写整理时按 Esc 会写入识别原文。选区改写时 Esc 始终取消。">
+        <Row label="处理中按 Esc 直接用原话" help="开启后，整理时按 Esc 会直接写入识别原文。">
           <CardSwitch checked={config.esc_raw} onChange={(v) => void patch({ esc_raw: v })} />
         </Row>
       </div>

@@ -103,8 +103,8 @@ const filters = [
 
 const kinds: Record<string, string> = {
   faithful: '忠实听写',
-  tidy: '自然整理',
-  deep: '深度润色',
+  tidy: '本地整理（已停用）',
+  deep: '整理',
 }
 
 const verdictTone: Record<VerdictTag, Tone> = {
@@ -183,7 +183,7 @@ function Preferences() {
     <section className="well mb-3 px-5">
       <Row
         label="保存听写历史"
-        help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录。选区改写不入历史。"
+        help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录。"
       >
         <CardSwitch
           checked={cfg.keep_history}

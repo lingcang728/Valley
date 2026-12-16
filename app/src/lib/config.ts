@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
 
-export type Mode = 'faithful' | 'tidy' | 'deep'
+/** faithful 忠实听写（纯本地）/ deep 整理（云端）。本地整理 2026-12-15 删了。 */
+export type Mode = 'faithful' | 'deep'
 export type Trigger = 'toggle' | 'hold'
 
 export interface Config {
@@ -12,7 +12,6 @@ export interface Config {
   paste_keys: number[]
   esc_raw: boolean
   shake_ball: boolean
-  rewrite_selection: boolean
   mic: string
   pin_relay: boolean
   learn: boolean
@@ -23,19 +22,13 @@ export interface Config {
   api_model: string
 }
 
-export interface PolishStatus {
-  state: 'off' | 'loading' | 'ready' | 'failed'
-  detail: string
-}
-
 export const DEFAULT_CONFIG: Config = {
-  mode: 'faithful',
+  mode: 'deep',
   trigger: 'toggle',
   talk_keys: [0xa2, 0xa4],
   paste_keys: [0xa2, 0xa1, 0x56],
   esc_raw: true,
   shake_ball: true,
-  rewrite_selection: true,
   mic: '',
   pin_relay: true,
   learn: true,
@@ -53,17 +46,10 @@ const LS_KEY = 'valley.config.v2'
 function readLocalConfig(): Config {
   try {
     const raw = localStorage.getItem(LS_KEY)
-    if (raw) return { ...DEFAULT_CONFIG, ...(JSON.parse(raw) as Partial<Config>) }
-    // 兼容旧版分散存储的 localStorage 字段
-    const legacyMode = localStorage.getItem('valley.mode')
-    const legacyEsc = localStorage.getItem('valley.escUsesRaw')
-    const legacyRelay = localStorage.getItem('valley.pinRelay')
-    return {
-      ...DEFAULT_CONFIG,
-      mode: legacyMode ? (JSON.parse(legacyMode) as Mode) : DEFAULT_CONFIG.mode,
-      esc_raw: legacyEsc ? Boolean(JSON.parse(legacyEsc)) : DEFAULT_CONFIG.esc_raw,
-      pin_relay: legacyRelay ? Boolean(JSON.parse(legacyRelay)) : DEFAULT_CONFIG.pin_relay,
-    }
+    if (!raw) return DEFAULT_CONFIG
+    const saved = JSON.parse(raw) as Partial<Config>
+    // 本地副本只为首屏不闪，真值在 Rust。旧副本里的 tidy 当整理，留下的 API key 不再读。
+    return { ...DEFAULT_CONFIG, ...saved, mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
   } catch {
     return DEFAULT_CONFIG
   }
@@ -82,7 +68,8 @@ function publishConfig(next: Config) {
   if (JSON.stringify(cachedConfig) === JSON.stringify(next)) return
   cachedConfig = next
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(next))
+    // API key 不进 WebView 的本地存储（审查 C3），只在 Rust 的 config.json 里。
+    localStorage.setItem(LS_KEY, JSON.stringify({ ...next, api_key: '' }))
   } catch {
     // ignore storage errors
   }
@@ -144,39 +131,6 @@ export function useConfig() {
   }, [])
 
   return [config, patchConfig] as const
-}
-
-let cachedPolish: PolishStatus = { state: 'off', detail: '' }
-const polishListeners = new Set<(s: PolishStatus) => void>()
-let polishSubscribed = false
-
-export function usePolishStatus(): PolishStatus {
-  const [status, setStatus] = useState<PolishStatus>(cachedPolish)
-
-  useEffect(() => {
-    const on = (s: PolishStatus) => setStatus(s)
-    polishListeners.add(on)
-    if (isTauri()) {
-      void invoke<PolishStatus>('get_polish_status')
-        .then((s) => {
-          cachedPolish = s
-          polishListeners.forEach((fn) => fn(s))
-        })
-        .catch(() => {})
-      if (!polishSubscribed) {
-        polishSubscribed = true
-        void listen<PolishStatus>('polish-status', ({ payload }) => {
-          cachedPolish = payload
-          polishListeners.forEach((fn) => fn(payload))
-        })
-      }
-    }
-    return () => {
-      polishListeners.delete(on)
-    }
-  }, [])
-
-  return status
 }
 
 const VK_MAP: Record<number, string> = {
