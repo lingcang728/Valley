@@ -33,6 +33,8 @@ pub struct Config {
     /// 纠错学习：上屏后观察输入框里的改动。
     pub learn: bool,
     pub keep_history: bool,
+    /// 开机登录后自动在托盘启动（写当前用户的 Run 注册表项）。
+    pub autostart: bool,
     /// 只读同步本机 Typeless 历史到历史页 / 洞察页做对照，跟着「保存听写历史」走。
     /// 「Typeless 当老师」2026-12-15 删了（一天 12 次双录就地修 0 处），旧配置里的 teacher / compare_only 字段读的时候忽略。
     pub sync_typeless: bool,
@@ -55,6 +57,7 @@ impl Default for Config {
             pin_relay: true,
             learn: true,
             keep_history: true,
+            autostart: true,
             sync_typeless: true,
             api_base: String::new(),
             api_key: String::new(),

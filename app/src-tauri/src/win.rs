@@ -507,6 +507,26 @@ static SHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) static ORB_HWND: AtomicIsize = AtomicIsize::new(0);
 pub(crate) static ORB: AtomicU64 = AtomicU64::new(0);
 
+/// 开机自启动：在当前用户的 Run 注册表项里写上本程序（带引号的完整路径），关掉就删掉这一项。
+/// 只认正式版：调试版不写，免得开机启动指向开发目录里的 exe。每次启动都重写一遍，exe 换了位置也跟得上。
+pub fn set_autostart(on: bool) {
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let key = windows::core::HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = windows::core::HSTRING::from("Valley");
+    unsafe {
+        if on {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let cmd: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
+            let _ = RegSetKeyValueW(HKEY_CURRENT_USER, &key, &name, REG_SZ.0, Some(cmd.as_ptr().cast()), (cmd.len() * 2) as u32);
+        } else {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name);
+        }
+    }
+}
+
 pub fn set_mouse(shake: bool) {
     SHAKE_ENABLED.store(shake, Ordering::Release);
     post_msg(WM_APP_MOUSE, 0);

@@ -16,6 +16,7 @@ export interface Config {
   pin_relay: boolean
   learn: boolean
   keep_history: boolean
+  autostart: boolean
   sync_typeless: boolean
   api_base: string
   api_key: string
@@ -33,6 +34,7 @@ export const DEFAULT_CONFIG: Config = {
   pin_relay: true,
   learn: true,
   keep_history: true,
+  autostart: true,
   sync_typeless: false,
   api_base: '',
   api_key: '',

@@ -1311,6 +1311,7 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
             win::set_mouse(cfg.shake_ball);
             send_ev(&app, Ev::BallDismiss(0));
         }
+        if cfg.autostart != previous.autostart { win::set_autostart(cfg.autostart); }
         if previous.learn && !cfg.learn { learn::cancel_watch(); }
         if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys || cfg.keep_history != previous.keep_history {
             win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
@@ -1504,6 +1505,7 @@ pub fn run() {
             history::start(handle.clone());
             win::set_bindings(&cfg.talk_keys, &cfg.paste_keys, shadow_typeless(&cfg));
             win::set_mouse(cfg.shake_ball);
+            win::set_autostart(cfg.autostart);
 
             let (tx, rx) = mpsc::unbounded();
             let shared = Arc::new(Shared {

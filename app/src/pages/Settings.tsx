@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { CapsuleView, type CapsuleState } from '@/capsule/CapsuleView'
-import { Card, CardTabs, Row } from './ui'
+import { useConfig } from '@/lib/config'
+import { Card, CardSwitch, CardTabs, Row } from './ui'
 
 type Preview = 'recording' | 'processing' | 'nothing' | 'toast' | 'error'
 
@@ -71,10 +72,14 @@ function CapsulePreview() {
 }
 
 function AboutCard() {
+  const [cfg, patch] = useConfig()
   return (
     <Card title="关于">
       <Row label="版本">
         <span className="text-body text-ink-2 tabular-nums">0.1.0</span>
+      </Row>
+      <Row label="开机自启动" help="登录 Windows 后山谷自动在托盘里启动，不弹窗口。">
+        <CardSwitch checked={cfg.autostart} onChange={v => void patch({ autostart: v })} />
       </Row>
       <Row label="识别模型" help="Cohere Transcribe 2 混合量化，常驻显卡约 1.7 GB。">
         <span className="text-body text-ink-2">Cohere Transcribe 2</span>
