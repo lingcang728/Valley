@@ -6,3 +6,4 @@ description = "山谷 Valley 的文字处理：识别之后、交付之前（不
 
 [dependencies]
 regex = "1"
+unicode-normalization = "0.1"
