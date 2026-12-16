@@ -43,7 +43,7 @@
 | --- | --- | --- |
 | `docs/decisions.md` | 现行已定决定（短）：模式分工、ASR、学词、评测指标 | 改了就要和代码一致 |
 | `AGENTS.md` | 本文 | 用户同意后改 |
-| `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心 | 正常开发 |
+| `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例） | 正常开发 |
 | `app/src/components/liquid-glass/` | 玻璃组件库原样拷贝 | **不许改** |
 | `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；新的写歪写法加到 `seed-aliases.json` |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
@@ -66,7 +66,8 @@ cd app
 pnpm dev                     # 网页预览 http://localhost:5178（没有麦克风、没有全局热键）
 pnpm build                   # 类型检查 + 打包前端
 pnpm check                   # 词典分拣和别名替换的回归检查
-cd src-tauri && cargo test --release --lib     # Rust 单测（文本规则、学词差分、防护、分段）
+cd src-tauri && cargo test --release --lib -p valley -p valley-text   # Rust 单测（文本规则、学词差分、防护、分段；两个包都要测）
+python -I ../../eval/golden.py check   # 黄金回放：18 条忠实成品逐字比对（重活，会加载识别模型）
 pnpm exec tauri build --no-bundle # 出 release 版（Cargo 缓存输出在 G:\build_cache\cargo-target\release\valley.exe，构建后拷入 app\release\valley.exe）
 python -I ../eval/run_eval.py --per-set 150    # 识别评测（重活，单独跑）
 ```
