@@ -522,7 +522,6 @@ unsafe fn resolve_raw_vk(vkey: u16, make_code: u16, flags: u16) -> Option<u32> {
 
 static SHAKE_ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) static ORB_HWND: AtomicIsize = AtomicIsize::new(0);
-pub(crate) static ORB: AtomicU64 = AtomicU64::new(0);
 
 /// 开机自启动：在当前用户的 Run 注册表项里写上本程序（带引号的完整路径），关掉就删掉这一项。
 /// 只认正式版：调试版不写，免得开机启动指向开发目录里的 exe。每次启动都重写一遍，exe 换了位置也跟得上。
@@ -563,7 +562,7 @@ unsafe fn mouse_motion(buttons: u32) {
     thread_local! {
         static SHAKE: std::cell::RefCell<crate::shake::Shake> = Default::default();
     }
-    if !SHAKE_ENABLED.load(Ordering::Relaxed) || ORB.load(Ordering::Relaxed) != 0 { return; }
+    if !SHAKE_ENABLED.load(Ordering::Relaxed) || crate::OVERLAY.orb() != 0 { return; }
     SHAKE.with(|state| {
         let mut state = state.borrow_mut();
         let now = now_ms();

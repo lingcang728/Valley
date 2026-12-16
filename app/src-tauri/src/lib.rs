@@ -83,13 +83,38 @@ enum Ev {
 struct Shared {
     /// 最近一次最终交付的文字：结果卡片复制、粘贴上一条都用它。
     last: Mutex<String>,
-    /// 胶囊状态代号，防止延时隐藏误关新状态。
-    generation: AtomicU64,
-    panel: AtomicU64,
-    // 可拖动的键盘胶囊和结果条只接受本次显示的指令。
-    capsule_drag: AtomicU64,
     /// 发给主控线程的事件通道。
     ev_tx: mpsc::Sender<Ev>,
+}
+
+/// 胶囊窗口（键盘胶囊、悬浮球、结果卡片、提示）现在显示的是哪一次。每次显示或收起都换一个新代号，
+/// 延时收起、复制、拖动、缩放都只认自己那一次，不会误关、误动后来的。只有 `show` 和 `hide` 改它。
+pub(crate) struct Overlay {
+    /// 最近一次显示或收起的代号。
+    generation: AtomicU64,
+    /// 正在显示的结果卡片的代号，0 = 没有。卡片开着时不自动收起，也不弹学词提示和悬浮球。
+    panel: AtomicU64,
+    /// 可拖动的键盘胶囊或结果条的代号，0 = 没有。录音、识别、整理一直沿用开始录音那次的。
+    drag: AtomicU64,
+    /// 悬浮球这次的代号，0 = 没有球。键盘钩子看到有球时不再检测摇鼠标。
+    orb: AtomicU64,
+}
+
+pub(crate) static OVERLAY: Overlay = Overlay {
+    generation: AtomicU64::new(0),
+    panel: AtomicU64::new(0),
+    drag: AtomicU64::new(0),
+    orb: AtomicU64::new(0),
+};
+
+impl Overlay {
+    fn generation(&self) -> u64 { self.generation.load(Ordering::SeqCst) }
+    fn panel(&self) -> u64 { self.panel.load(Ordering::Acquire) }
+    fn drag(&self) -> u64 { self.drag.load(Ordering::Acquire) }
+    pub(crate) fn orb(&self) -> u64 { self.orb.load(Ordering::Acquire) }
+    fn next(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
+    /// 有球或结果卡片时，学词提示和摇鼠标出球都不打扰。
+    fn occupied(&self) -> bool { self.orb() != 0 || self.panel() != 0 }
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -127,11 +152,7 @@ fn shadow_typeless(cfg: &config::Config) -> bool {
 }
 
 fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
-    show_overlay(app, near, c)
-}
-
-fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
-    let g = app.state::<Arc<Shared>>().generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let g = OVERLAY.next();
     #[derive(Clone, Serialize)]
     struct View {
         #[serde(flatten)]
@@ -141,22 +162,20 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         floating: bool,
         drag_id: u64,
     }
-    let (mut place, orb) = placement(&c, win::ORB.load(Ordering::Acquire), g);
+    let (mut place, orb) = placement(&c, OVERLAY.orb(), g);
     let keyboard = orb == 0 && matches!(c.state, CapsuleState::Listening | CapsuleState::Working);
-    let shared = app.state::<Arc<Shared>>();
     // 极快的第二次点击也要先把原生窗口摆好。处理中保留原拖动 ID。
     let initial = keyboard && c.state == CapsuleState::Listening;
-    if matches!(c.state, CapsuleState::Error | CapsuleState::Toast | CapsuleState::Card) && shared.capsule_drag.load(Ordering::Acquire) != 0 {
+    if matches!(c.state, CapsuleState::Error | CapsuleState::Toast | CapsuleState::Card) && OVERLAY.drag() != 0 {
         place = win::Placement::NearOverlay;
     }
     if initial || !keyboard {
-        shared.capsule_drag.store(if initial { g } else { 0 }, Ordering::Release);
+        OVERLAY.drag.store(if initial { g } else { 0 }, Ordering::Release);
     }
-    let drag_id = shared.capsule_drag.load(Ordering::Acquire);
+    let drag_id = OVERLAY.drag();
     let floating = place == win::Placement::NearOverlay;
-    let panel = c.state == CapsuleState::Card;
-    app.state::<Arc<Shared>>().panel.store(if panel { g } else { 0 }, Ordering::Release);
-    win::ORB.store(orb, Ordering::Release);
+    OVERLAY.panel.store(if c.state == CapsuleState::Card { g } else { 0 }, Ordering::Release);
+    OVERLAY.orb.store(orb, Ordering::Release);
     // 键盘录音、识别和整理共用固定窗口，拖走以后不会被进度消息拉回原位。
     let (w, h) = match c.state {
         CapsuleState::Ball => BALL_SIZE,
@@ -168,9 +187,7 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
     };
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let state = app_ui.state::<Arc<Shared>>();
-        if state.generation.load(Ordering::SeqCst) != g
-            && !(initial && state.capsule_drag.load(Ordering::Acquire) == g) { return; }
+        if OVERLAY.generation() != g && !(initial && OVERLAY.drag() == g) { return; }
         if let (Some(hwnd), Some(win_w)) = (capsule_hwnd(&app_ui), app_ui.get_webview_window("capsule")) {
             win::show_capsule(hwnd, near, w, h, win_w.scale_factor().unwrap_or(1.), place);
             let _ = app_ui.emit_to("capsule", "capsule", View { content: c, orb, generation: g, floating, drag_id });
@@ -180,21 +197,14 @@ fn show_overlay(app: &AppHandle, near: isize, c: Capsule) -> u64 {
 }
 
 fn hide(app: &AppHandle) {
-    app.state::<Arc<Shared>>().panel.store(0, Ordering::Release);
-    app.state::<Arc<Shared>>().capsule_drag.store(0, Ordering::Release);
-    win::ORB.store(0, Ordering::Release);
-    let g = app.state::<Arc<Shared>>().generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let _ = app.emit_to(
-        "capsule",
-        "capsule",
-        Capsule {
-            state: CapsuleState::Hidden,
-            ..Default::default()
-        },
-    );
+    OVERLAY.panel.store(0, Ordering::Release);
+    OVERLAY.drag.store(0, Ordering::Release);
+    OVERLAY.orb.store(0, Ordering::Release);
+    let g = OVERLAY.next();
+    let _ = app.emit_to("capsule", "capsule", Capsule { state: CapsuleState::Hidden, ..Default::default() });
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if app_ui.state::<Arc<Shared>>().generation.load(Ordering::SeqCst) != g { return; }
+        if OVERLAY.generation() != g { return; }
         if let Some(h) = capsule_hwnd(&app_ui) {
             win::hide_capsule(h);
         }
@@ -202,7 +212,7 @@ fn hide(app: &AppHandle) {
 }
 
 fn hide_later(app: &AppHandle, g: u64, after: Duration) {
-    if app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == g { return; }
+    if OVERLAY.panel() == g { return; }
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(after);
@@ -823,19 +833,14 @@ impl Controller {
         }
     }
 
-    fn generation(&self) -> u64 {
-        self.app.state::<Arc<Shared>>().generation.load(Ordering::SeqCst)
-    }
-
     fn on_event(&mut self, ev: Ev) {
         match ev {
             Ev::Hide(g) => {
-                if g == self.generation() { hide(&self.app); }
+                if g == OVERLAY.generation() { hide(&self.app); }
             }
             Ev::Learned(window, note) => {
                 // 用户可能改完就切走了，提示跟着当前前台窗口出现；正在录音或有面板时不打扰。
-                if self.recording.is_none() && win::ORB.load(Ordering::Acquire) == 0
-                    && self.app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
+                if self.recording.is_none() && !OVERLAY.occupied() {
                     let near = if window == win::foreground() { window } else { win::foreground() };
                     show_learned_toast(&self.app, near, note);
                 }
@@ -844,7 +849,7 @@ impl Controller {
                 if self.recording.is_some() || win::BUSY.load(Ordering::SeqCst) { return; }
                 if self.ball.as_ref().is_none_or(|b| b.id != id) { return; }
                 let offer = self.ball.take().unwrap();
-                if id != self.generation() { return; }
+                if id != OVERLAY.generation() { return; }
                 if !config::get().shake_ball { return hide(&self.app); }
                 self.pending_orb = None;
                 self.start(at, Some(offer), true);
@@ -857,7 +862,7 @@ impl Controller {
                 if let Some(Offer { id: generation, .. }) = self.ball {
                     if id != 0 && id != generation { return; }
                     self.ball = None;
-                    if generation == self.generation() { hide(&self.app); }
+                    if generation == OVERLAY.generation() { hide(&self.app); }
                 }
             }
             Ev::CapsuleCancel => {
@@ -875,9 +880,9 @@ impl Controller {
         match k {
             Key::Shake => {
                 if self.recording.is_some() || win::BUSY.load(Ordering::SeqCst)
-                    || win::ORB.load(Ordering::Acquire) != 0 || at.elapsed() > Duration::from_millis(400) { return; }
+                    || OVERLAY.orb() != 0 || at.elapsed() > Duration::from_millis(400) { return; }
                 let target = win::foreground();
-                if config::get().shake_ball && self.app.state::<Arc<Shared>>().panel.load(Ordering::Acquire) == 0 {
+                if config::get().shake_ball && OVERLAY.panel() == 0 {
                     self.pending_orb = Some((target, at + BALL_DELAY));
                 }
             }
@@ -885,7 +890,7 @@ impl Controller {
                 self.pending_orb = None;
                 self.ball = None;
                 if self.recording.is_none() {
-                    win::ORB.store(0, Ordering::Release);
+                    OVERLAY.orb.store(0, Ordering::Release);
                     self.start(at, None, false);
                 } else if !hold {
                     self.finish(at);
@@ -917,7 +922,7 @@ impl Controller {
     }
 
     fn offer_ball(&mut self, target: isize) {
-        if target != win::foreground() || !config::get().shake_ball || win::ORB.load(Ordering::Acquire) != 0 { return; }
+        if target != win::foreground() || !config::get().shake_ball || OVERLAY.orb() != 0 { return; }
         let field = self.uia.as_ref().and_then(|u| {
             let el = u.focused()?;
             (u.probe(target).0 == Focus::Editable).then(|| win::field_id(&el)).flatten()
@@ -975,7 +980,7 @@ impl Controller {
             return None;
         }
         if st.cfg.mode == Mode::Deep { st.screen = context::capture(near); }
-        show_overlay(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
+        show(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
         st.field = field;
         st.from_ball = from_ball;
         st.diag = st.cfg.keep_history && diag_dir(app).is_some();
@@ -1387,7 +1392,7 @@ fn remove_learned(app: AppHandle, canonical: String) -> Result<dict::LearnedStor
 
 #[tauri::command]
 fn capsule_copy(app: AppHandle, id: u64) {
-    if id != app.state::<Arc<Shared>>().generation.load(Ordering::Acquire) { return; }
+    if id != OVERLAY.generation() { return; }
     let text = app.state::<Arc<Shared>>().last.lock().unwrap().clone();
     if copy_to_clipboard(&text) { send_ev(&app, Ev::Hide(id)); }
 }
@@ -1414,7 +1419,7 @@ fn ball_dismiss(app: AppHandle, id: u64) {
 
 #[tauri::command]
 fn panel_resize(window: tauri::WebviewWindow, id: u64, expanded: bool) {
-    if window.label() != "capsule" || id == 0 || window.state::<Arc<Shared>>().panel.load(Ordering::Acquire) != id { return; }
+    if window.label() != "capsule" || id == 0 || OVERLAY.panel() != id { return; }
     if let Ok(hwnd) = window.hwnd() {
         let (w,h) = panel_size(expanded);
         win::show_capsule(hwnd.0 as isize, 0, w, h, window.scale_factor().unwrap_or(1.), win::Placement::Resize);
@@ -1424,12 +1429,11 @@ fn panel_resize(window: tauri::WebviewWindow, id: u64, expanded: bool) {
 #[tauri::command]
 fn overlay_move(window: tauri::WebviewWindow, id: u64, dx: f64, dy: f64, expanded: bool) {
     if window.label() != "capsule" || id == 0 { return; }
-    let state = window.state::<Arc<Shared>>();
-    let (w, h) = if state.panel.load(Ordering::Acquire) == id {
+    let (w, h) = if OVERLAY.panel() == id {
         panel_size(expanded)
-    } else if state.capsule_drag.load(Ordering::Acquire) == id {
+    } else if OVERLAY.drag() == id {
         CAPSULE_SIZE
-    } else if win::ORB.load(Ordering::Acquire) == id {
+    } else if OVERLAY.orb() == id {
         BALL_SIZE
     } else { return; };
     if !dx.is_finite() || !dy.is_finite() || dx.abs() > w/2. || dy.abs() > h/2. { return; }
@@ -1511,9 +1515,6 @@ pub fn run() {
             let (tx, rx) = mpsc::unbounded();
             let shared = Arc::new(Shared {
                 last: Mutex::new(String::new()),
-                generation: AtomicU64::new(0),
-                panel: AtomicU64::new(0),
-                capsule_drag: AtomicU64::new(0),
                 ev_tx: tx.clone(),
             });
             app.manage(shared);
