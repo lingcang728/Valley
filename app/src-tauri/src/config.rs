@@ -86,6 +86,9 @@ pub struct Config {
     /// 识别运行库目录和模型文件，空着就用 runtime 里的默认值（见 engine::default_paths）。换模型或挪了运行库时填绝对路径，不用重新编译。
     pub asr_runtime: String,
     pub asr_model: String,
+    /// 同步用的身份：所属人和这台设备，第一次启动正式版时生成（`ensure_identity`）。以后配对时手机沿用同一个所属人。
+    pub owner_id: String,
+    pub device_id: String,
 }
 
 impl Default for Config {
@@ -108,6 +111,8 @@ impl Default for Config {
             api_model: String::new(),
             asr_runtime: String::new(),
             asr_model: String::new(),
+            owner_id: String::new(),
+            device_id: String::new(),
         }
     }
 }
@@ -157,20 +162,62 @@ pub fn learning_enabled() -> bool {
     cell().read().unwrap().learn
 }
 
-/// 把前端发来的部分字段合进当前设置并存盘，返回合并后的设置。
+/// 把前端发来的部分字段合进当前设置并存盘，返回合并后的设置。身份字段前端改不了。
 pub fn patch(p: serde_json::Value) -> Result<Config, String> {
-    let mut v = serde_json::to_value(get()).map_err(|e| e.to_string())?;
+    let current = get();
+    let mut v = serde_json::to_value(&current).map_err(|e| e.to_string())?;
     if let (Some(o), Some(pp)) = (v.as_object_mut(), p.as_object()) {
         for (k, val) in pp {
-            o.insert(k.clone(), val.clone());
+            if k != "owner_id" && k != "device_id" {
+                o.insert(k.clone(), val.clone());
+            }
         }
     }
     let mut c: Config = serde_json::from_value(v).map_err(|e| format!("设置格式不对：{e}"))?;
     c.normalize();
-    let bytes = serde_json::to_vec_pretty(&c).map_err(|e| e.to_string())?;
+    save(&c)?;
+    Ok(c)
+}
+
+fn save(c: &Config) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
     std::fs::write(dir().join("config.json"), bytes).map_err(|e| format!("设置写不进去：{e}"))?;
     *cell().write().unwrap() = c.clone();
-    Ok(c)
+    Ok(())
+}
+
+/// 随机编号（32 位十六进制），用作所属人、设备、学到的词的固定编号。
+pub fn new_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("系统随机数不可用");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 正式版启动时调用：还没有所属人或设备编号就生成并存进 config.json。
+/// config.json 存在但读不出来时不写，免得用默认设置盖掉它。
+/// 不放进 `init`：黄金回放和 `--pipeline` 也调 `init`，不能往词典快照目录里写设置。
+pub fn ensure_identity() -> Result<(), String> {
+    let mut c = get();
+    if !c.owner_id.is_empty() && !c.device_id.is_empty() {
+        return Ok(());
+    }
+    let path = dir().join("config.json");
+    if path.exists() && std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).is_none() {
+        return Err("config.json 读不出来，先不生成设备编号".into());
+    }
+    if c.owner_id.is_empty() {
+        c.owner_id = new_id();
+    }
+    if c.device_id.is_empty() {
+        c.device_id = new_id();
+    }
+    save(&c)
+}
+
+/// （所属人，设备）。没生成过时是空串（只有评测工具会这样）。
+pub fn identity() -> (String, String) {
+    let c = cell().read().unwrap();
+    (c.owner_id.clone(), c.device_id.clone())
 }
 
 /// 山谷要用的外部文件（识别运行库和模型）所在的 runtime 目录。
@@ -206,5 +253,13 @@ mod tests {
         assert_eq!(c.trigger, Trigger::Hold);
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!((v["mode"].as_str(), v["trigger"].as_str()), (Some("faithful"), Some("hold")));
+    }
+
+    #[test]
+    fn ids_are_random_hex() {
+        let (a, b) = (super::new_id(), super::new_id());
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }

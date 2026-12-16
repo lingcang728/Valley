@@ -1505,6 +1505,9 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("local.valley.voice"));
             config::init(data_dir);
+            if let Err(e) = config::ensure_identity() {
+                eprintln!("{e}");
+            }
             if let Err(e) = dict::write_default_vocab() {
                 eprintln!("{e}");
             }
