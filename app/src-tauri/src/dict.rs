@@ -953,6 +953,11 @@ mod tests {
         assert!(!cand.contains(&"Fable 5".to_owned()), "cand={cand:?}");
         assert!(!cand.contains(&"Fable".to_owned()), "cand={cand:?}");
         assert_eq!(state.matcher.apply("type list 和 tablist 都改对").0, "Typeless 和 Typeless 都改对");
+        // 2026-12-16 用户批注：山谷ready / 山谷分类 是山谷Valley；Alight 常被听成 Aligned，但 Aligned 是正常英文词，只召回进 <terms>，不硬替换
+        assert_eq!(state.matcher.apply("命名为山谷ready plan.md，看山谷分类的提交").0, "命名为山谷Valley plan.md，看山谷Valley的提交");
+        assert_eq!(state.matcher.apply("文件夹就叫Aligned吧").0, "文件夹就叫Aligned吧");
+        let cand = state.matcher.candidates_for("文件夹就叫Aligned吧", 12);
+        assert!(cand.contains(&"Alight".to_owned()), "cand={cand:?}");
     }
 
     #[test]

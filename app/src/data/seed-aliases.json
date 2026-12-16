@@ -31,7 +31,9 @@
         "上过文类",
         "删款文类",
         "闪谷",
-        "HashiCorp overlay"
+        "HashiCorp overlay",
+        "山谷ready",
+        "山谷分类"
       ]
     },
     {
@@ -216,6 +218,10 @@
         "subagents",
         "sub-agent"
       ]
+    },
+    {
+      "canonical": "Alight",
+      "aliases": []
     },
     {
       "canonical": "OpenCode",

@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ["APPDATA"]) / "local.valley.voice"
 TYPELESS_REC = Path(os.environ["APPDATA"]) / "Typeless.exe" / "Recordings"
-PROMPT = "deep-v3+cb+screen"  # 现在正式版用的整理提示词（polish.rs DEEP_PROMPT_VER）
+PROMPT = "deep-v4+cb+screen"  # 现在正式版用的整理提示词（polish.rs DEEP_PROMPT_VER）
 STRATA = [("short", "短"), ("mid", "中"), ("long", "长")]
 SEED = 20261216
 REASON_GLOSS = {
