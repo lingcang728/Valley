@@ -1,7 +1,14 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { CapsuleView, type CapsuleState } from '@/capsule/CapsuleView'
-import { useConfig } from '@/lib/config'
+import { isTauri, useConfig } from '@/lib/config'
 import { Card, CardSwitch, CardTabs, Row } from './ui'
+
+interface AppInfo {
+  version: string
+  rev: string
+  diag: boolean
+}
 
 type Preview = 'recording' | 'processing' | 'nothing' | 'toast' | 'error'
 
@@ -73,10 +80,21 @@ function CapsulePreview() {
 
 function AboutCard() {
   const [cfg, patch] = useConfig()
+  const [info, setInfo] = useState<AppInfo | null>(null)
+  useEffect(() => {
+    if (!isTauri()) return
+    void invoke<AppInfo>('get_app_info').then(setInfo).catch(() => {})
+  }, [])
+  const audioValue = info?.diag ? '仅留最近一条（诊断中）' : '识别完就丢'
+  const audioHelp = info?.diag
+    ? '普通模式下识别完即丢弃原音，历史库不存音频。当前日志目录存在 `diag.on`，会覆盖保留最近一条原音（`diag-last.wav`，超过 3 分钟不留）；删掉该文件即恢复不留原音。'
+    : '历史库只存文字与诊断统计，不存音频。仅在日志目录手动放置 `diag.on` 时，才会覆盖保留最近一条原音用于排障。'
   return (
     <Card title="关于">
       <Row label="版本">
-        <span className="text-body text-ink-2 tabular-nums">0.1.0</span>
+        <span className="text-body text-ink-2 tabular-nums">
+          {info ? `${info.version} (${info.rev})` : '—'}
+        </span>
       </Row>
       <Row label="开机自启动" help="登录 Windows 后山谷自动在托盘里启动，不弹窗口。">
         <CardSwitch checked={cfg.autostart} onChange={v => void patch({ autostart: v })} />
@@ -87,8 +105,8 @@ function AboutCard() {
       <Row label="整理" help="「整理」模式调用你配的文本 API（默认 DeepSeek），只发文字。">
         <span className="text-body text-ink-2">云端文本 API</span>
       </Row>
-      <Row label="录音">
-        <span className="text-body text-ink-2">识别完就丢</span>
+      <Row label="录音" help={audioHelp}>
+        <span className="text-body text-ink-2">{audioValue}</span>
       </Row>
       <Row label="设置和词典" help="存在 `%APPDATA%\local.valley.voice`，**不上传**。">
         <span className="text-body text-ink-2">只在本机</span>

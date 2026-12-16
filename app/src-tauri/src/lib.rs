@@ -1315,6 +1315,22 @@ fn send_ev(app: &AppHandle, ev: Ev) {
 
 // ------------------------------------------------------------------ Tauri 命令
 
+#[derive(Serialize)]
+struct AppInfo {
+    version: &'static str,
+    rev: &'static str,
+    diag: bool,
+}
+
+#[tauri::command]
+fn get_app_info(app: AppHandle) -> AppInfo {
+    AppInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        rev: env!("VALLEY_GIT_REV"),
+        diag: diag_dir(&app).is_some(),
+    }
+}
+
 #[tauri::command]
 fn get_config() -> config::Config {
     config::get()
@@ -1492,6 +1508,7 @@ pub fn run() {
             history::history_download,
             history::history_delete,
             history::history_sync,
+            get_app_info,
             get_config,
             set_config,
             capture_hotkey,
