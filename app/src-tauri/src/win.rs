@@ -245,6 +245,42 @@ fn is_dummy(vk: u32) -> bool {
     matches!(vk, 0xE8 | 0xFC | 0xFF)
 }
 
+/// 能参与快捷键组合（或会与热键冲突）的常规键盘键：
+/// 左右修饰键、字母数字、标点、小键盘、F1–F12、方向/编辑键、CapsLock、Apps。
+/// 排除：
+/// - 媒体/音量/浏览器/启动键（0xA6..=0xB7，蓝牙耳机与多媒体键常只发按下不发抬起，
+///   甚至让 Windows GetAsyncKeyState 永久卡在按下态；2026-12-17 实测 0xB1 卡死导致热键完全失灵）；
+/// - 压 Alt 菜单的空键（0xE8/0xFC/0xFF）；
+/// - 输入法过程键（0x15..=0x1F、0xE5、0xE7）；
+/// - 通用无左右修饰键（0x10..=0x12，防止外程序注入通用 VK_CONTROL 时与 LCtrl 在 GetAsyncKeyState 上互锁）；
+/// - 笔记本 OEM Fn 常用的 F13–F24（0x7C..=0x87）、截屏/Pause/锁键及未定义键。
+/// 以上任一键若被用户显式绑进 talk 或 paste，仍由 `track_key` 放行。
+fn is_chord_key(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x08..=0x09   // Backspace, Tab
+        | 0x0D        // Enter
+        | 0x14        // CapsLock
+        | 0x1B        // Esc
+        | 0x20..=0x28 // Space, PgUp/Dn, End, Home, Arrows
+        | 0x2D..=0x2E // Insert, Delete
+        | 0x30..=0x39 // 0-9
+        | 0x41..=0x5D // A-Z, LWin, RWin, Apps
+        | 0x60..=0x6F // Numpad
+        | 0x70..=0x7B // F1-F12
+        | 0xA0..=0xA5 // L/R Shift, Ctrl, Alt
+        | 0xBA..=0xC0 // ; = , - . / `
+        | 0xDB..=0xDF // [ \ ] ' OEM_8
+        | 0xE2        // OEM_102
+    )
+}
+
+/// 只有在绑定里显式用了它，或是常规键盘组合键时，才写进 DOWN / RAW_DOWN 并参与误触取消判断。
+#[inline]
+fn track_key(vk: u32, talk: u64, paste: u64) -> bool {
+    is_chord_key(vk) || packed_contains(talk, vk) || packed_contains(paste, vk)
+}
+
 // 说话键诊断：只记修饰键、说话键、空键和山谷发出的说话事件，不记任何会打出字的键。
 // 每项：时间(ms, 高 32 位) | 注入来源 dwExtraInfo 低 16 位 << 16 | 注入 << 12 | 松开 << 11 | 键码（0x100+ 是说话事件）。
 static KEY_TRACE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
@@ -338,7 +374,7 @@ unsafe fn side_modifiers_compatible(p: u64) -> bool {
     true
 }
 
-/// O(活跃键数) 同步失效按键：只扫 DOWN 里真正为 1 的位（通常 0-2 位），并同步清理卡死的 TALK_ACTIVE。
+/// O(活跃键数) 同步失效按键：只扫 `set` 里真正为 1 的位（通常 0-2 位），同步清理残留的吞键标记与卡死的 TALK_ACTIVE。
 unsafe fn sync_stale_down(set: &[AtomicU64; 4], current_vk: u32, talk: u64) {
     for word_idx in 0..4 {
         let mut w = set[word_idx].load(Ordering::Relaxed);
@@ -351,8 +387,8 @@ unsafe fn sync_stale_down(set: &[AtomicU64; 4], current_vk: u32, talk: u64) {
             }
             if (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0 {
                 set_bit(set, k, false);
-                if TALK_ACTIVE.load(Ordering::Relaxed) && packed_contains(talk, k) {
-                    TALK_ACTIVE.store(false, Ordering::Relaxed);
+                set_bit(&SWALLOWED, k, false);
+                if packed_contains(talk, k) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
                     send(Key::TalkUp);
                 }
             }
@@ -366,8 +402,10 @@ unsafe fn sync_stale_down(set: &[AtomicU64; 4], current_vk: u32, talk: u64) {
             x >>= 8;
             if k != 0 && k != current_vk && (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0 {
                 set_bit(set, k, false);
-                TALK_ACTIVE.store(false, Ordering::Relaxed);
-                send(Key::TalkUp);
+                set_bit(&SWALLOWED, k, false);
+                if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+                    send(Key::TalkUp);
+                }
                 break;
             }
         }
@@ -388,6 +426,9 @@ fn post_msg(msg: u32, wp: usize) {
 pub fn set_bindings(talk: &[u32], paste: &[u32]) {
     TALK.store(pack(talk), Ordering::Relaxed);
     PASTE.store(pack(paste), Ordering::Relaxed);
+    clear_bits(&DOWN);
+    clear_bits(&RAW_DOWN);
+    clear_bits(&SWALLOWED);
     TALK_ACTIVE.store(false, Ordering::Relaxed);
     TALK_OTHER.store(false, Ordering::Relaxed);
     post_msg(WM_APP_REBIND, 0);
@@ -402,6 +443,9 @@ pub fn capture(timeout: Duration) -> Vec<u32> {
     let got = rx.recv_timeout(timeout).unwrap_or_default();
     *CAPTURE.lock().unwrap() = None;
     CAPTURING.store(false, Ordering::SeqCst);
+    clear_bits(&DOWN);
+    clear_bits(&RAW_DOWN);
+    clear_bits(&SWALLOWED);
     post_msg(WM_APP_CAPTURE_STATE, 0);
     if got == [VK_ESC] {
         Vec::new()
@@ -416,6 +460,9 @@ pub fn cancel_capture() {
         let _ = tx.send(Vec::new());
     }
     CAPTURING.store(false, Ordering::SeqCst);
+    clear_bits(&DOWN);
+    clear_bits(&RAW_DOWN);
+    clear_bits(&SWALLOWED);
     post_msg(WM_APP_CAPTURE_STATE, 0);
 }
 
@@ -454,7 +501,7 @@ unsafe fn sync_reg_hotkeys(hwnd: HWND) {
 }
 
 /// 只有 Raw Input 真实收到键盘事件且 WH_KEYBOARD_LL 没看到时，才重装主钩子（绝不再被鼠标移动误触发）。
-unsafe fn heal_ll_hook_if_needed() {
+unsafe fn heal_ll_hook_if_needed(current_vk: u32, talk: u64) {
     let Some(cell) = HOOK_STATE.get() else { return };
     let Ok(mut st) = cell.try_lock() else { return };
     if st.last_reinstall.elapsed() < Duration::from_secs(2) {
@@ -464,9 +511,14 @@ unsafe fn heal_ll_hook_if_needed() {
         let _ = UnhookWindowsHookEx(HHOOK(st.hook as _));
         st.hook = 0;
     }
-    clear_bits(&DOWN);
+    sync_stale_down(&RAW_DOWN, current_vk, talk);
+    for i in 0..4 {
+        DOWN[i].store(RAW_DOWN[i].load(Ordering::Relaxed), Ordering::Relaxed);
+    }
     clear_bits(&SWALLOWED);
-    TALK_ACTIVE.store(false, Ordering::Relaxed);
+    if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+        send(Key::TalkUp);
+    }
     TALK_OTHER.store(false, Ordering::Relaxed);
     st.hook = install_ll_hook();
     st.last_reinstall = Instant::now();
@@ -597,11 +649,15 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     };
     let down = (kb.Flags & RI_BREAK) == 0;
     let now = now_ms();
+    let talk = TALK.load(Ordering::Relaxed);
+    let paste = PASTE.load(Ordering::Relaxed);
+    let capturing = CAPTURING.load(Ordering::Relaxed);
+    let was_down = bit(&RAW_DOWN, vk);
 
-    if down {
-        set_bit(&RAW_DOWN, vk, true);
-    } else {
+    if !down {
         set_bit(&RAW_DOWN, vk, false);
+    } else if if capturing { !is_dummy(vk) } else { track_key(vk, talk, paste) } {
+        set_bit(&RAW_DOWN, vk, true);
     }
 
     // 正常情况下 WH_KEYBOARD_LL 比 WM_INPUT 早几毫秒触发；如果超过 80ms 没看到主钩子事件，
@@ -611,10 +667,13 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         return;
     }
 
-    heal_ll_hook_if_needed();
+    heal_ll_hook_if_needed(if down { vk } else { 0 }, talk);
 
     // 录键兜底
-    if CAPTURING.load(Ordering::Relaxed) {
+    if capturing {
+        if is_dummy(vk) {
+            return;
+        }
         if let Ok(mut cap) = CAPTURE.try_lock() {
             if let Some((list, _)) = cap.as_mut() {
                 if down && !list.contains(&vk) {
@@ -630,13 +689,17 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         }
     }
 
-    let talk = TALK.load(Ordering::Relaxed);
-    let paste = PASTE.load(Ordering::Relaxed);
     if !down {
-        if TALK_ACTIVE.load(Ordering::Relaxed) && packed_contains(talk, vk) {
-            TALK_ACTIVE.store(false, Ordering::Relaxed);
+        if packed_contains(talk, vk) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
             send(Key::TalkUp);
         }
+        return;
+    }
+    if !track_key(vk, talk, paste) {
+        return;
+    }
+    if was_down {
+        sync_stale_down(&RAW_DOWN, vk, talk);
         return;
     }
 
@@ -647,6 +710,9 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
         send(Key::Esc);
         return;
+    }
+    if TALK_ACTIVE.load(Ordering::Relaxed) && !packed_contains(talk, vk) && !TALK_OTHER.swap(true, Ordering::Relaxed) {
+        send(Key::TalkAbort);
     }
     if packed_complete(talk, vk, &RAW_DOWN) && !TALK_ACTIVE.load(Ordering::Relaxed) {
         if now.saturating_sub(LAST_TALK_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
@@ -878,8 +944,11 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         trace_key(now, vk, down, Some(kb.dwExtraInfo));
         return true;
     }
-    // 录新快捷键：所有按键都吞掉，等这组键全部松开再交出去。
+    // 录新快捷键：所有非空键都吞掉，等这组键全部松开再交出去。
     if CAPTURING.load(Ordering::Relaxed) {
+        if is_dummy(vk) {
+            return false;
+        }
         if let Ok(mut cap) = CAPTURE.try_lock() {
             if let Some((list, _)) = cap.as_mut() {
                 set_bit(&DOWN, vk, down);
@@ -901,8 +970,7 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     if !down {
         set_bit(&DOWN, vk, false);
-        if TALK_ACTIVE.load(Ordering::Relaxed) && packed_contains(talk, vk) {
-            TALK_ACTIVE.store(false, Ordering::Relaxed);
+        if packed_contains(talk, vk) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
             send(Key::TalkUp);
         }
         if bit(&SWALLOWED, vk) {
@@ -912,10 +980,17 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         return false;
     }
 
+    if !track_key(vk, talk, paste) {
+        return false;
+    }
+
     if bit(&DOWN, vk) {
+        // 哪怕当前键在管理员窗口/锁屏里漏了抬起，仍同步清理其余已松开的失效键和卡死的 TALK_ACTIVE。
+        sync_stale_down(&DOWN, vk, talk);
         return bit(&SWALLOWED, vk);
     }
     set_bit(&DOWN, vk, true);
+    set_bit(&SWALLOWED, vk, false);
     sync_stale_down(&DOWN, vk, talk);
 
     if vk == VK_ENTER {
@@ -926,9 +1001,7 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         set_bit(&SWALLOWED, vk, true);
         return true;
     }
-    // 防菜单栏的空键（0xFC、0xE8、0xFF）不算按了别的键：Typeless 认出 Ctrl+Alt 后会自己发一个 0xFC，
-    // 你还按着时它落在中间，点按模式下会把刚开的录音当误触取消（2026-12-15 日志：外来 0xFC）。
-    if TALK_ACTIVE.load(Ordering::Relaxed) && !packed_contains(talk, vk) && !is_dummy(vk) && !TALK_OTHER.swap(true, Ordering::Relaxed) {
+    if TALK_ACTIVE.load(Ordering::Relaxed) && !packed_contains(talk, vk) && !TALK_OTHER.swap(true, Ordering::Relaxed) {
         send(Key::TalkAbort);
     }
 
@@ -1669,5 +1742,32 @@ mod tests {
         let mod_only = pack(&[VK_LCONTROL_U32, VK_LMENU_U32]);
         assert_eq!(packed_to_reg_hotkey(mod_only), None);
         assert!(packed_has_alt(mod_only));
+    }
+
+    #[test]
+    fn non_chord_keys_never_block_hotkeys_unless_bound() {
+        let talk = pack(&[VK_LCONTROL_U32, VK_LMENU_U32]);
+        let paste = pack(&[VK_LCONTROL_U32, VK_RSHIFT_U32, VK_V.0 as u32]);
+        // 媒体/音量/浏览器键、空键、输入法过程键、通用无左右修饰键、OEM Fn(F13-F24) 未绑定时不进入按下位图。
+        for vk in [0xB1u32, 0xB0, 0xB3, 0xAE, 0xAF, 0xA6, 0xFC, 0xE8, 0xFF, 0xE5, 0xE7, 0x2C, 0x13, 0x10, 0x11, 0x12, 0x7C, 0x86] {
+            assert!(!track_key(vk, talk, paste), "should ignore vk {vk:#X}");
+        }
+        // 常规修饰键与键盘键照常参与组合冲突判断。
+        for vk in [VK_LCONTROL_U32, VK_LMENU_U32, VK_LSHIFT_U32, b'A' as u32, VK_ESC, VK_ENTER, 0x70, 0x7B, 0x14, 0x2E] {
+            assert!(track_key(vk, talk, paste), "should track vk {vk:#X}");
+        }
+        // 若用户显式把媒体/F13/通用修饰键绑成快捷键，则照常追踪。
+        for vk in [0xB1u32, 0x7C, 0x11] {
+            assert!(track_key(vk, pack(&[vk]), paste), "bound vk {vk:#X} should be tracked");
+        }
+
+        // 模拟 0xB1 只有按下没有抬起后，再按 LCtrl + LAlt 仍能正常触发；按 LShift + LCtrl + LAlt 仍不误触发。
+        let set = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        if track_key(0xB1, talk, paste) { set_bit(&set, 0xB1, true); }
+        set_bit(&set, VK_LCONTROL_U32, true);
+        set_bit(&set, VK_LMENU_U32, true);
+        assert!(packed_complete(talk, VK_LMENU_U32, &set));
+        set_bit(&set, VK_LSHIFT_U32, true);
+        assert!(!packed_complete(talk, VK_LMENU_U32, &set));
     }
 }
