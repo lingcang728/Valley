@@ -1,5 +1,5 @@
-//! Model weights only. No URL, executable, directory or filename is accepted from a webview.
-//! Portable runtime assets are never written. Checksums are shared with scripts/runtime.mjs.
+//! Local recognition engine and model. No URL, executable, directory or filename is accepted from a webview.
+//! Existing runtime files are never overwritten. See scripts/models.json.
 mod download;
 
 use serde::{Deserialize, Serialize};
@@ -14,13 +14,11 @@ use std::time::SystemTime;
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Model {
     Asr,
-    Polish,
 }
 
 #[derive(Deserialize)]
 struct Catalog {
     asr: Artifact,
-    polish: Artifact,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +132,7 @@ enum Weight {
 
 impl Slot {
     // The first check runs on a worker. Do not repeatedly read several GiB on each view,
-    // progress tick or llama-server restart. A manual recheck bypasses the in-memory memo.
+    // progress tick or engine restart. A manual recheck bypasses the in-memory memo.
     fn inspect(&self, path: &Path, artifact: &Artifact, force: bool, allow_variant: bool) -> Result<Weight, String> {
         let metadata = match if allow_variant { fs::metadata(path) } else { fs::symlink_metadata(path) } {
             Ok(m) => m,
@@ -179,16 +177,14 @@ impl Model {
     fn artifact(self) -> &'static Artifact {
         match self {
             Self::Asr => &CATALOG.asr,
-            Self::Polish => &CATALOG.polish,
         }
     }
 
     fn slot(self) -> &'static Slot {
         static ASR: LazyLock<Slot> = LazyLock::new(Slot::default);
-        static POLISH: LazyLock<Slot> = LazyLock::new(Slot::default);
+
         match self {
             Self::Asr => &ASR,
-            Self::Polish => &POLISH,
         }
     }
 
@@ -218,9 +214,8 @@ impl Model {
         let (dir, files) = match self {
             Self::Asr => (
                 "transcribe.cpp/transcribe-native-windows-x86_64-cuda",
-                ["transcribe.dll", "ggml.dll", "ggml-cuda.dll"],
+                ["transcribe.dll", "ggml.dll", "ggml-cuda.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll"],
             ),
-            Self::Polish => ("llama.cpp/bin", ["llama-server.exe", "llama.dll", "ggml-cuda.dll"]),
         };
         let dir = assets.join(dir);
         files.into_iter().chain(CUDA).filter(|f| !dir.join(f).is_file()).collect()
@@ -289,24 +284,6 @@ pub(crate) struct Status {
     job: download::Job,
 }
 
-/// Opening the main window must not checksum 4 GB or initiate any network request.
-#[tauri::command]
-pub(crate) async fn model_setup_needed() -> bool {
-    tauri::async_runtime::spawn_blocking(|| {
-        let model = Model::Asr;
-        let expected = model.artifact().bytes;
-        let portable_ok = |path: PathBuf| {
-            path.metadata()
-                .is_ok_and(|m| m.is_file() && (m.len() == expected || looks_like_gguf(&path, m.len(), expected)))
-        };
-        let managed_ok = |path: PathBuf| path.metadata().is_ok_and(|m| m.is_file() && m.len() == expected);
-        !model.missing_engine(&crate::config::assets_root()).is_empty()
-            || (!portable_ok(model.portable()) && !model.managed(false).is_ok_and(managed_ok))
-    })
-    .await
-    .unwrap_or(true)
-}
-
 #[tauri::command]
 pub(crate) async fn model_status(id: Model, force: bool) -> Result<Status, String> {
     tauri::async_runtime::spawn_blocking(move || id.status(force))
@@ -355,3 +332,35 @@ pub(crate) fn cancel_model_download(window: tauri::WebviewWindow, id: Model) -> 
 
 #[cfg(test)]
 mod tests;
+
+// The script is part of this build. No script path, URL or command comes from the WebView.
+#[tauri::command]
+pub(crate) async fn install_engine(window: tauri::WebviewWindow) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if window.label() != "main" { return Err("请在山谷主窗口安装".into()); }
+    tauri::async_runtime::spawn_blocking(|| {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _locked = LOCK.try_lock().map_err(|_| "正在安装识别引擎")?;
+        let root = crate::config::assets_root();
+        if Model::Asr.missing_engine(&root).is_empty() { return Ok(()); }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dir = exe.parent().ok_or("无法定位程序目录")?;
+        if dir.join("runtime") != root {
+            return Err("已自定义运行库目录，请按安装说明手动放置引擎".to_owned());
+        }
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let script = temp.path().join("Valley-Engines.ps1");
+        fs::write(&script, include_bytes!("../../../scripts/Valley-Engines.ps1")).map_err(|e| e.to_string())?;
+        let powershell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?)
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let status = std::process::Command::new(powershell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+            .arg(script).arg("-Download").arg("-InstallDir").arg(dir)
+            .creation_flags(0x08000000)
+            .status().map_err(|_| "无法启动 Windows PowerShell")?;
+        if !status.success() || !Model::Asr.missing_engine(&root).is_empty() {
+            return Err("引擎安装失败，请检查网络、磁盘与目录权限，或按 README 手动安装".into());
+        }
+        Ok(())
+    }).await.map_err(|_| "引擎安装任务异常")?
+}

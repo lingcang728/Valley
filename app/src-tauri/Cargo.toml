@@ -1,6 +1,6 @@
 [package]
 name = "valley"
-version = "0.1.0-preview.1"
+version = "0.1.0-preview.2"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "山谷 Valley 语音输入"
@@ -28,6 +28,11 @@ ureq = { version = "3", features = ["json"] }
 regex = "1"
 unicode-normalization = "0.1"
 
+rusqlite = { version = "0.37", features = ["bundled"] }
+pinyin = "0.10"
+valley-text = { path = "valley-text" }
+getrandom = "0.3"
+
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.5"
 windows-core = "0.61"
@@ -40,6 +45,7 @@ windows = { version = "0.61", features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",

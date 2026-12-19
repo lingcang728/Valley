@@ -16,7 +16,7 @@ fn fixture() -> Artifact {
 
 #[test]
 fn manifest_is_pinned_and_sources_cannot_be_injected() {
-    for id in [Model::Asr, Model::Polish] {
+    for id in [Model::Asr] {
         let spec = id.artifact();
         assert!(spec.filename().ends_with(".gguf"));
         assert_eq!(Path::new(spec.filename()).components().count(), 1);
@@ -155,9 +155,9 @@ fn cancellation_or_racing_creator_just_before_publish_does_not_clobber() {
 #[test]
 fn model_presence_does_not_imply_runtime_is_present() {
     let dir = tempfile::tempdir().unwrap();
-    for id in [Model::Asr, Model::Polish] {
+    for id in [Model::Asr] {
         let missing = id.missing_engine(dir.path());
-        assert_eq!(missing.len(), 6);
+        assert_eq!(missing.len(), 9);
         assert!(missing.contains(&"cublas64_12.dll"));
     }
     let base = dir.path().join("transcribe.cpp/transcribe-native-windows-x86_64-cuda");
@@ -166,7 +166,6 @@ fn model_presence_does_not_imply_runtime_is_present() {
         fs::write(base.join(name), b"fixture").unwrap();
     }
     assert!(Model::Asr.missing_engine(dir.path()).is_empty());
-    assert!(!Model::Polish.missing_engine(dir.path()).is_empty());
 }
 
 #[test]

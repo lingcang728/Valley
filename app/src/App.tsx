@@ -1,16 +1,14 @@
 import { Component, memo, useEffect, useRef, useState, type ReactNode } from 'react'
-import { invoke } from '@tauri-apps/api/core'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { ComputerIcon, Moon02Icon, Sun03Icon } from '@hugeicons/core-free-icons'
 import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
 import { GlassToaster } from '@/components/liquid-glass/glass-toast'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
-import { isTauri } from '@/lib/config'
+import { lessMotion } from '@/lib/motion'
 import { runPageTransition, useResolvedTheme, useTheme, type ThemeChoice } from '@/lib/theme'
 import { DictationPage } from '@/pages/Dictation'
 import { DictionaryPage } from '@/pages/Dictionary'
 import { SettingsPage } from '@/pages/Settings'
-import { PageActiveContext } from '@/pages/ui'
 
 // 组件库的快节奏：按下、放大、落位都更干脆。
 setGlassTempo('quick')
@@ -34,6 +32,22 @@ const isPage = (v: string): v is Page => PAGES.some((p) => p.value === v)
 const fromHash = (): Page => (isPage(location.hash.slice(1)) ? (location.hash.slice(1) as Page) : 'dictation')
 
 // 顶栏先滑动、随后才切换内容。等待快照时无需重绘即将离开的整副卡片。
+/** 等顶栏透镜滑到位再挂新页：挂整副卡叠要占主线程，和透镜动画同帧会把透镜卡住，恢复时直接瞬移（“跳变”）。 */
+function afterLensLands(done: () => void) {
+  if (lessMotion() || document.hidden) return done()
+  const t0 = performance.now()
+  let seen = false
+  const tick = () => {
+    const traveling = Boolean(document.querySelector('.topbar [data-glass-traveling]'))
+    seen ||= traveling
+    const waited = performance.now() - t0
+    // 透镜没动起来（很快就到、或被系统关了动画）最多等 120ms；动起来了等它落位，最长 450ms。
+    if ((seen && !traveling) || waited > 450 || (!seen && waited > 120)) done()
+    else requestAnimationFrame(tick)
+  }
+  requestAnimationFrame(tick)
+}
+
 const PageContent = memo(function PageContent({ page }: { page: Page }) {
   if (page === 'dictation') return <DictationPage />
   if (page === 'dictionary') return <DictionaryPage />
@@ -43,55 +57,27 @@ const PageContent = memo(function PageContent({ page }: { page: Page }) {
 export function App() {
   const [page, setPage] = useState<Page>(fromHash)
   const [shown, setShown] = useState<Page>(page)
-  // 访问过的页面保持挂载并用 hidden 隐藏，避免每次切页反复销毁重建几十个 WebGL 玻璃画布造成显存/内存上涨。
-  const [mounted, setMounted] = useState<Page[]>(() => [page])
   const [theme, setTheme] = useTheme()
   const resolvedTheme = useResolvedTheme()
-  const lastTheme = useRef(resolvedTheme)
-  const themeRev = useRef(0)
-  const seenTheme = useRef<Partial<Record<Page, number>>>({ [page]: 0 })
-
-  if (lastTheme.current !== resolvedTheme) {
-    lastTheme.current = resolvedTheme
-    themeRev.current += 1
-    seenTheme.current[shown] = themeRev.current
-  }
-
-  useEffect(() => {
-    const rev = themeRev.current
-    const prev = seenTheme.current[shown]
-    seenTheme.current[shown] = rev
-    if (prev !== undefined && prev !== rev) {
-      const frame = requestAnimationFrame(() => document.body.dispatchEvent(new Event('scroll')))
-      return () => cancelAnimationFrame(frame)
-    }
-  }, [shown])
+  const navSeq = useRef(0)
 
   useEffect(() => {
     // 窗口打开时把已确认的词典同步给后端（后端自己也存盘，这里只是兜底）。
     syncStoredDictionaryToBackend()
-    // 首次启动只查必需文件是否存在。没有选中的页面时才引导，不覆盖用户切页。
-    if (!isTauri() || location.hash) return
-    let live = true
-    void invoke<boolean>('model_setup_needed').then((needed) => {
-      if (live && needed && !location.hash) {
-        history.replaceState(null, '', '#settings')
-        setMounted((prev) => (prev.includes('settings') ? prev : [...prev, 'settings']))
-        setPage('settings')
-        setShown('settings')
-      }
-    }).catch(() => { /* 设置页可手动复查。 */ })
-    return () => { live = false }
   }, [])
 
   const go = (p: Page) => {
     if (p === page) return
     setPage(p)
     history.replaceState(null, '', '#' + p)
-    runPageTransition(() => {
-      setMounted((prev) => (prev.includes(p) ? prev : [...prev, p]))
-      setShown(p)
-    })
+    const seq = ++navSeq.current
+    afterLensLands(() => { if (seq === navSeq.current) runPageTransition(() => setShown(p)) })
+  }
+
+  const pickTheme = (next: ThemeChoice) => {
+    // 正在等待切页落位时如果立刻切换外观，把待切换页面合进同一次主题提交，避免两次过渡互相打断。
+    navSeq.current++
+    setTheme(next, shown !== page ? () => setShown(page) : undefined)
   }
 
   useEffect(() => {
@@ -104,24 +90,20 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <span className="justify-self-start text-[17px] font-semibold tracking-wide">山谷</span>
-        <GlassTabs aria-label="页面" size="md" options={PAGES} value={page} onValueChange={(v) => go(v as Page)} />
-        <GlassTabs aria-label="外观" size="sm" className="justify-self-end" options={THEMES} value={theme} onValueChange={(v) => setTheme(v as ThemeChoice)} />
+        <img
+          src="/valley-icon.svg"
+          alt="山谷 Valley"
+          className="size-9 justify-self-start select-none"
+          draggable={false}
+        />
+        <GlassTabs key={`pages-${resolvedTheme}`} aria-label="页面" size="md" options={PAGES} value={page} onValueChange={(v) => go(v as Page)} />
+        <GlassTabs key={`themes-${resolvedTheme}`} aria-label="外观" size="sm" className="justify-self-end" options={THEMES} value={theme} onValueChange={(v) => pickTheme(v as ThemeChoice)} />
       </header>
 
       <main className="page-stage">
-        {mounted.map((p) => {
-          const active = shown === p
-          return (
-            <div key={p} className="page-pane" hidden={!active}>
-              <PageActiveContext.Provider value={active}>
-                <PageGuard>
-                  <PageContent page={p} />
-                </PageGuard>
-              </PageActiveContext.Provider>
-            </div>
-          )
-        })}
+        <PageGuard key={shown}>
+          <PageContent page={shown} />
+        </PageGuard>
       </main>
 
       {/* 词典里「不要 / 收入」的撤销提示，从右下角弹出来（组件库的 Toast）。 */}

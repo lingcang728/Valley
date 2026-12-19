@@ -16,7 +16,7 @@ import {
 // 胶囊：三段分开的液态玻璃——左深色 ×（取消）、右纯白 ✓（完成/复制）、
 // 中段在录音态用全宽 0%→100% OKLAB 感知均匀液态过渡桥接左深右白，处理/提示态平滑切为居中雾白玻璃。
 // 波形用 21 根纯 GPU scaleY 合成条，按原生采样节奏更新，零布局回流、零 React 逐帧重渲染。
-// 胶囊下不显示实时文字，无发光、无描边光环。
+// 胶囊下不显示实时文字（AGENTS.md §2 已定），无发光、无描边光环。
 
 export type CapsuleState = 'hidden' | 'listening' | 'working' | 'toast' | 'error' | 'card'
 
@@ -28,8 +28,8 @@ export interface CapsuleViewProps {
   level?: number
   /** 隐藏时停止波纹订阅和定时器。 */
   active?: boolean
-  /** 设置页预览默认静止省电，悬停时再播放演示波形；实时录音胶囊保持 true。 */
-  animate?: boolean
+  /** Typeless 也在录或在整理：左边画一个小球（它自己的录音条被山谷藏起来了）。 */
+  typeless?: boolean
   /** 报错文案 / 提示文案 / 结果卡片正文。 */
   text?: string
   /** 处理中的副文案（如「自然整理中」）/ 结果卡片底部提示。 */
@@ -68,7 +68,7 @@ export function CapsuleView({
   levelRef,
   level,
   active = true,
-  animate = true,
+  typeless = false,
   text = '',
   note = '',
   onCancel,
@@ -85,7 +85,7 @@ export function CapsuleView({
 
   useLayoutEffect(() => {
     if (visible && root.current) followGlass(root.current)
-  }, [renderState, visible])
+  }, [renderState, visible, typeless])
 
   if (renderState === 'card') {
     return <ResultPanel key={generation} id={generation} text={text} note={note} onClose={onClose} onCopy={onCopy} />
@@ -98,6 +98,9 @@ export function CapsuleView({
         {text}
       </span>
     )
+    // 学词提示带撤销：note 形如 "undo\x1f错词\x1f正词"（lib.rs::show_learned_toast）。
+    const [tag, wrong, right] = note.split('\x1f')
+    const undo = tag === 'undo' && wrong && right
     return (
       <div
         ref={root}
@@ -105,6 +108,17 @@ export function CapsuleView({
       >
         <GlassButtonGroup aria-label="山谷提示" size="lg">
           <GlassButtonGroupText>{body}</GlassButtonGroupText>
+          {undo && (
+            <GlassButtonGroupItem
+              aria-label="撤销学词"
+              className="text-[14.5px] font-semibold"
+              onClick={() => {
+                void invoke('undo_learned', { wrong, right }).finally(() => invoke('capsule_close', { id: generation }))
+              }}
+            >
+              撤销
+            </GlassButtonGroupItem>
+          )}
         </GlassButtonGroup>
       </div>
     )
@@ -114,6 +128,7 @@ export function CapsuleView({
   const showCopy = renderState === 'error' && !nothing && note !== 'no-copy'
   const isListening = renderState === 'listening'
   const compact = isListening || renderState === 'working'
+  const withTypeless = typeless && compact
 
   const faceNode = (
     <span className={`flex items-center justify-center overflow-hidden ${compact ? 'w-[136px]' : 'max-w-[300px] px-2'}`}>
@@ -121,7 +136,7 @@ export function CapsuleView({
         state={renderState}
         levelRef={levelRef}
         level={level}
-        running={visible && isListening && animate}
+        running={visible && isListening}
         text={text}
         note={note}
         nothing={nothing}
@@ -132,8 +147,16 @@ export function CapsuleView({
   return (
     <div
       ref={root}
-      className={`transition-opacity duration-150 ${visible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
+      className={`flex items-center gap-1.5 transition-opacity duration-150 ${visible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
     >
+      {/* 左边小球 = Typeless 也在录；右边留同宽的空位，胶囊仍在窗口正中。 */}
+      {withTypeless && (
+        <GlassButtonGroup aria-label="Typeless 也在录" size="sm" className="rise-in bg-neutral-900/85 text-white">
+          <GlassButtonGroupText className="!w-7 !px-0 !opacity-100">
+            <span aria-hidden className="capsule-dot size-1.5 rounded-full bg-current" />
+          </GlassButtonGroupText>
+        </GlassButtonGroup>
+      )}
       <GlassButtonGroup aria-label="录音胶囊" size="sm" className="!gap-1.5">
         <GlassButtonGroup size="sm" className="bg-neutral-900/85 text-white">
           <GlassButtonGroupItem aria-label="取消" className="!w-7 !px-0" onClick={onCancel}>
@@ -162,6 +185,7 @@ export function CapsuleView({
           )}
         </GlassButtonGroup>
       </GlassButtonGroup>
+      {withTypeless && <span aria-hidden className="w-8 shrink-0" />}
     </div>
   )
 }
@@ -184,7 +208,8 @@ function Face({
   nothing: boolean
 }) {
   if (state === 'listening') return <>
-    {note && <span className="mr-1.5 text-meta font-semibold text-white">{note}</span>}
+    {/* 文字占实际字宽，剩余宽度给波形。三字「仅记录」比两字「改写」多占一格。 */}
+    {note && <span className="mr-1.5 shrink-0 text-meta font-semibold whitespace-nowrap text-white">{note}</span>}
     <Wave rewrite={!!note} levelRef={levelRef} level={level} running={running} />
   </>
   if (state === 'working') {
@@ -218,7 +243,7 @@ const COLORS = Array.from({ length: BARS }, (_, i) => waveBarColor(i))
 function Wave({ rewrite, levelRef, level, running }: { rewrite: boolean; levelRef?: RefObject<Meter>; level?: number; running: boolean }) {
   const root = useWave(running, levelRef, level, rewrite)
   return (
-    <span ref={root} className="flex h-5 items-center gap-[3px]" aria-hidden>
+    <span ref={root} className="flex h-5 min-w-0 items-center gap-[3px]" aria-hidden>
       {(rewrite ? COLORS.slice(2, -2) : COLORS).map((color, i) => (
         <span key={i} className="capsule-wave-bar"
           style={{ background: color, opacity: 0.78 + 0.22 * TAPERS[rewrite ? i + 2 : i] }} />

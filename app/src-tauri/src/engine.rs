@@ -39,12 +39,14 @@ pub struct Reply {
     pub error: String,
 }
 
-/// 识别运行库和模型的位置。开发期指向项目里的 runtime，打包时可通过 VALLEY_ASSETS 覆盖。
+/// 识别运行库和模型的位置：设置里的 asr_runtime / asr_model 优先，空着就用 runtime 里的默认值（见 config::assets_root）。
 pub fn default_paths() -> (PathBuf, PathBuf) {
     let base = crate::config::assets_root().join("transcribe.cpp");
+    let cfg = crate::config::get();
+    let pick = |set: &str, default: PathBuf| if set.trim().is_empty() { default } else { PathBuf::from(set.trim()) };
     (
-        base.join("transcribe-native-windows-x86_64-cuda"),
-        crate::models::Model::Asr.path(),
+        pick(&cfg.asr_runtime, base.join("transcribe-native-windows-x86_64-cuda")),
+        if cfg.asr_model.trim().is_empty() { crate::models::Model::Asr.path() } else { PathBuf::from(cfg.asr_model.trim()) },
     )
 }
 
@@ -248,18 +250,11 @@ impl Asr {
             let raw = if t.is_null() {
                 String::new()
             } else {
-                CStr::from_ptr(t).to_string_lossy().into_owned()
+                CStr::from_ptr(t).to_string_lossy().trim().to_string()
             };
-            // Keep the model output intact for one-shot comparison. The ordinary
-            // text pass collapses loops outside URLs, code and identifiers.
-            Ok(raw)
+            Ok(collapse_asr_loops(&raw))
         }
     }
-}
-
-/// 启动和长时间空闲后的预热只使用合成信号；不打开麦克风，也不保留结果。
-fn warmup_pcm() -> Vec<f32> {
-    (0..16000).map(|i| ((i as f32) * 0.07).sin() * 0.001).collect()
 }
 
 fn say(r: &Reply) {
@@ -279,10 +274,8 @@ pub fn serve(runtime: &Path, model: &Path) {
         }
     };
     // 预热：第一次推理要建 CUDA 图和缓存，放在就绪之前做掉。
-    if let Err(error) = asr.transcribe(&warmup_pcm(), Style::Clean as c_int) {
-        say(&Reply { error: format!("识别预热失败：{error}"), ..Default::default() });
-        return;
-    }
+    let warm: Vec<f32> = (0..16000).map(|i| ((i as f32) * 0.07).sin() * 0.001).collect();
+    let _ = asr.transcribe(&warm, Style::Clean as c_int);
     say(&Reply { ready: true, ok: true, ms: t0.elapsed().as_millis() as u64, ..Default::default() });
 
     let mut input = std::io::stdin().lock();
@@ -456,11 +449,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    /// 0 号会话仅供预热，不会与实际听写的请求号重叠。
-    pub(super) fn rewarm(&mut self) -> Result<(), String> {
-        self.transcribe(&warmup_pcm(), Style::Clean, [0, 0]).map(|_| ())
     }
 
     pub fn alive(&mut self) -> bool {

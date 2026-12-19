@@ -3,7 +3,7 @@
 /* 深色：<html data-theme=dark> 下面都算深色，但标了 data-theme=light 的一块除外（设置页的胶囊预览：胶囊永远是浅色玻璃）。 */
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *:not([data-theme=light], [data-theme=light] *)));
 
-/* 设计 token 唯一来源。字体和字号（MiSans VF，正文 15px 起），
+/* 设计 token 唯一来源。字体和字号沿用 TestBridge 那套（MiSans VF，正文 15px 起），
    浅色保持雾里的浅绿和晨光，深色为中性石墨灰、山谷绿仅用于强调。新颜色一律进这个文件，页面里不写裸色值。 */
 @theme {
   --font-sans: 'MiSans VF', 'MiSans', 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI Variable Text', sans-serif;
@@ -216,7 +216,7 @@
 
 /* 面板、顶栏这些自己的样式不放进 @layer components：组件库的 <style precedence>（React 19 提到 <head> 最前面）
    里也有 @layer components，它先出现，components 层就排到了 base 下面，preflight 会把顶栏的内边距清成 0
-   。这里的类都不和 Tailwind 工具类抢同一个属性。 */
+   （2026-12-10 发现）。这里的类都不和 Tailwind 工具类抢同一个属性。 */
 
 /* 整个窗口不滚：顶栏、卡叠、固定在窗口底部的翻卡胶囊，三段占满一屏。 */
 .shell {
@@ -253,15 +253,6 @@
 }
 [data-theme='dark'] .page-stage {
   background-image: none;
-}
-.page-pane {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
-.page-pane[hidden] {
-  display: none;
 }
 
 .card {
@@ -311,11 +302,11 @@ html[data-theme-transition]::view-transition-old(root),
 html[data-page-transition]::view-transition-old(page) {
   z-index: 2;
   mix-blend-mode: normal;
-  animation: valley-fade-old 112ms ease-out 38ms both;
+  animation: valley-fade-old 112ms ease-out 16ms both;
 }
 html[data-theme-transition]::view-transition-old(root) {
-  animation-duration: 160ms;
-  animation-delay: 40ms;
+  animation-duration: 150ms;
+  animation-delay: 16ms;
 }
 html[data-wait-glass][data-theme-transition]::view-transition-old(root),
 html[data-wait-glass][data-page-transition]::view-transition-old(page) {
@@ -426,7 +417,7 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
 }
 @media (min-width: 880px) {
   .settings-stage {
-    align-items: safe center;
+    align-items: center;
   }
 }
 .settings-grid {
@@ -446,8 +437,6 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
   display: flex;
   flex-direction: column;
   min-height: 464px;
-  height: clamp(464px, calc(100dvh - 128px), 552px);
-  min-width: 0;
   border-radius: 26px;
   background: var(--mat-card);
   box-shadow: var(--mat-shadow);
@@ -572,14 +561,15 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
   );
 }
 
-/* 录音胶囊波形条与加载点：纯 transform 合成，避免 21 根细条各自升格独立 GPU 图层。 */
+/* 录音胶囊波形条与加载点：纯 GPU 合成变换，零布局回流。 */
 .capsule-wave-bar {
   transform: scaleY(0.12);
-  transition: transform 85ms linear;
+  transition: transform 64ms linear;
   width: 3px;
   height: 100%;
   border-radius: 9999px;
   transform-origin: center;
+  will-change: transform;
 }
 @keyframes capsule-dot-pulse {
   0%, 100% {

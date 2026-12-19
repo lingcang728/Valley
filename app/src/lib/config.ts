@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
 
-export type Mode = 'faithful' | 'tidy' | 'deep'
+/** faithful 忠实听写（纯本地）/ deep 整理（DeepSeek API）。本地整理 2026-12-15 删了。 */
+export type Mode = 'faithful' | 'deep'
 export type Trigger = 'toggle' | 'hold'
+export type TypelessMode = 'off' | 'shadow' | 'both'
 
 export interface Config {
   mode: Mode
@@ -12,50 +13,67 @@ export interface Config {
   paste_keys: number[]
   esc_raw: boolean
   shake_ball: boolean
-  rewrite_selection: boolean
   mic: string
   learn: boolean
+  keep_history: boolean
+  autostart: boolean
+  typeless: boolean
+  typeless_mode: TypelessMode
+  sync_typeless: boolean
   api_base: string
   api_key: string
   api_model: string
 }
 
-export interface PolishStatus {
-  state: 'off' | 'loading' | 'ready' | 'failed'
-  detail: string
-}
-
 export const DEFAULT_CONFIG: Config = {
-  mode: 'faithful',
+  mode: 'deep',
   trigger: 'toggle',
   talk_keys: [0xa2, 0xa4],
   paste_keys: [0xa2, 0xa1, 0x56],
   esc_raw: true,
   shake_ball: true,
-  rewrite_selection: true,
   mic: '',
   learn: true,
-  api_base: '',
+  keep_history: true,
+  autostart: true,
+  typeless: false,
+  typeless_mode: 'off',
+  sync_typeless: false,
+  api_base: 'https://api.deepseek.com',
   api_key: '',
-  api_model: '',
+  api_model: 'deepseek-flash',
 }
 
 export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 const LS_KEY = 'valley.config.v2'
 
+function normalizeConfig(saved: Partial<Config>): Config {
+  const typeless_mode: TypelessMode =
+    saved.typeless_mode === 'off' || saved.typeless_mode === 'shadow' || saved.typeless_mode === 'both'
+      ? saved.typeless_mode
+      : typeof saved.typeless === 'boolean'
+        ? (saved.typeless ? 'shadow' : 'off')
+        : DEFAULT_CONFIG.typeless_mode
+  const typeless = typeless_mode !== 'off'
+  const keep_history = saved.keep_history ?? DEFAULT_CONFIG.keep_history
+  return {
+    ...DEFAULT_CONFIG,
+    ...saved,
+    typeless,
+    typeless_mode,
+    sync_typeless: keep_history && typeless,
+  }
+}
+
 function readLocalConfig(): Config {
   try {
     const raw = localStorage.getItem(LS_KEY)
-    if (raw) return { ...DEFAULT_CONFIG, ...(JSON.parse(raw) as Partial<Config>) }
-    // 兼容旧版分散存储的 localStorage 字段
-    const legacyMode = localStorage.getItem('valley.mode')
-    const legacyEsc = localStorage.getItem('valley.escUsesRaw')
-    return {
-      ...DEFAULT_CONFIG,
-      mode: legacyMode ? (JSON.parse(legacyMode) as Mode) : DEFAULT_CONFIG.mode,
-      esc_raw: legacyEsc ? Boolean(JSON.parse(legacyEsc)) : DEFAULT_CONFIG.esc_raw,
-    }
+    if (!raw) return DEFAULT_CONFIG
+    const saved = JSON.parse(raw) as Partial<Config>
+    // 本地副本只为首屏不闪，真值在 Rust。读出来的 API key 一律清空：publishConfig 遇到相同配置不重写，
+    // 不清空的话，旧副本里残留的 key 会一直留在 WebView 存储里。
+    return { ...normalizeConfig(saved), mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
   } catch {
     return DEFAULT_CONFIG
   }
@@ -74,6 +92,7 @@ function publishConfig(next: Config) {
   if (JSON.stringify(cachedConfig) === JSON.stringify(next)) return
   cachedConfig = next
   try {
+    // API key 不进 WebView 的本地存储（审查 C3），只在 Rust 的 config.json 里。
     localStorage.setItem(LS_KEY, JSON.stringify({ ...next, api_key: '' }))
   } catch {
     // ignore storage errors
@@ -89,7 +108,7 @@ export async function loadConfig(): Promise<Config> {
   loading = invoke<Config>('get_config').then(cfg => {
     if (requested === revision) {
       loadedFromBackend = true
-      publishConfig({ ...DEFAULT_CONFIG, ...cfg })
+      publishConfig(normalizeConfig(cfg))
     }
     return cachedConfig
   }).catch(() => cachedConfig).finally(() => { loading = undefined })
@@ -98,7 +117,7 @@ export async function loadConfig(): Promise<Config> {
 
 export async function patchConfig(patch: Partial<Config>): Promise<Config> {
   const requested = ++revision
-  const optimistic = { ...cachedConfig, ...patch }
+  const optimistic = normalizeConfig({ ...cachedConfig, ...patch })
   publishConfig(optimistic)
   if (!isTauri()) return optimistic
   pendingWrites++
@@ -107,7 +126,7 @@ export async function patchConfig(patch: Partial<Config>): Promise<Config> {
       const saved = await invoke<Config>('set_config', { patch })
       if (requested === revision) {
         loadedFromBackend = true
-        publishConfig({ ...DEFAULT_CONFIG, ...saved })
+        publishConfig(normalizeConfig(saved))
       }
     } catch {
       if (requested === revision) {
@@ -136,39 +155,6 @@ export function useConfig() {
   }, [])
 
   return [config, patchConfig] as const
-}
-
-let cachedPolish: PolishStatus = { state: 'off', detail: '' }
-const polishListeners = new Set<(s: PolishStatus) => void>()
-let polishSubscribed = false
-
-export function usePolishStatus(): PolishStatus {
-  const [status, setStatus] = useState<PolishStatus>(cachedPolish)
-
-  useEffect(() => {
-    const on = (s: PolishStatus) => setStatus(s)
-    polishListeners.add(on)
-    if (isTauri()) {
-      void invoke<PolishStatus>('get_polish_status')
-        .then((s) => {
-          cachedPolish = s
-          polishListeners.forEach((fn) => fn(s))
-        })
-        .catch(() => {})
-      if (!polishSubscribed) {
-        polishSubscribed = true
-        void listen<PolishStatus>('polish-status', ({ payload }) => {
-          cachedPolish = payload
-          polishListeners.forEach((fn) => fn(payload))
-        })
-      }
-    }
-    return () => {
-      polishListeners.delete(on)
-    }
-  }, [])
-
-  return status
 }
 
 const VK_MAP: Record<number, string> = {

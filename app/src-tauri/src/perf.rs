@@ -79,7 +79,7 @@ fn hot_paths() {
         })
         .collect();
     let matcher = dict::Matcher::build(&entries);
-    let mixed = "先检查 Cloud Atlas SoundRelay Liquid Class 和 Claude Code，再看 Deep Seek v4 flash、Typeles、Grok Build、Open API、GitHub、Windows Power Shell、Android Studio。";
+    let mixed = "先检查 Test Bridge DemoRelay Liquid Class 和 Claude Code，再看 Deep Seek v4 flash、Typeles、Grok Build、Open API、GitHub、Windows Power Shell、Android Studio。";
     let (aliased, _) = matcher.apply(mixed);
     println!("candidates={:?}", matcher.candidates_for(&aliased, 12));
     measure("candidates-mixed", || {

@@ -8,13 +8,11 @@ import { execFileSync } from 'node:child_process'
 import models from './models.json' with { type: 'json' }
 
 const asrDir = 'transcribe.cpp/transcribe-native-windows-x86_64-cuda'
-const llamaDir = 'llama.cpp/bin'
-const llamaRelease = 'https://github.com/ggml-org/llama.cpp/releases/download/b13171/'
 const base = [
   {
     url: 'https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cuda.tar.gz',
     sha: '6478edc9fba3c0be3b7c8b53a657624175b61a10acbc3680ec4507f70f855246',
-    dir: asrDir, files: ['transcribe.dll', 'ggml.dll', 'ggml-cuda.dll'],
+    dir: asrDir, files: ['transcribe.dll', 'ggml.dll', 'ggml-cuda.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll'],
   },
   {
     url: 'https://files.pythonhosted.org/packages/30/a5/a515b7600ad361ea14bfa13fb4d6687abf500adc270f19e89849c0590492/nvidia_cuda_runtime_cu12-12.8.90-py3-none-win_amd64.whl',
@@ -28,20 +26,6 @@ const base = [
   },
   models.asr,
 ]
-const polish = [
-  {
-    url: llamaRelease + 'llama-b13171-bin-win-cuda-12.4-x64.zip',
-    sha: 'eeb76673d161f9711eccc069628d922ed2e21447f9204908a8b51c48bf07207b',
-    dir: llamaDir, files: ['llama-server.exe', 'llama.dll', 'ggml-cuda.dll'],
-  },
-  {
-    url: llamaRelease + 'cudart-llama-bin-win-cuda-12.4-x64.zip',
-    sha: '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6',
-    dir: llamaDir, files: ['cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll'],
-  },
-  models.polish,
-]
-
 async function digest(path) {
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(path)) hash.update(chunk)
@@ -98,13 +82,13 @@ async function prepare(item, root, download) {
 
 const args = process.argv.slice(2)
 const options = ['--list', '--check', '--download']
-if (args.some(arg => !options.includes(arg) && arg !== '--polish' && arg !== '--engines-only') ||
+if (args.some(arg => !options.includes(arg) && arg !== '--engines-only') ||
     args.filter(arg => options.includes(arg)).length !== 1) {
-  console.error('Usage: node scripts/runtime.mjs (--list | --check | --download) [--polish] [--engines-only]')
+  console.error('Usage: node scripts/runtime.mjs (--list | --check | --download) [--engines-only]')
   process.exitCode = 2
 } else {
   const root = resolve(fileURLToPath(new URL('../runtime/', import.meta.url)))
-  for (const item of args.includes('--polish') ? [...base, ...polish] : base) {
+  for (const item of base) {
     if (args.includes('--engines-only') && !item.files) continue
     if (args.includes('--list')) console.log(item.sha, item.url)
     else {

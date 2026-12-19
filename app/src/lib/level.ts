@@ -97,7 +97,7 @@ export function whisperTest(quiet: number[], speaking: number[]): WhisperTest | 
   return { floor, speech: percentile(voiced, 50), at: new Date().toISOString() }
 }
 
-/** 轻声比底噪高多少：15 dB 以上识别稳，8 到 15 dB 能认但容易漏字，再低就该调高麦克风增益了。 */
+/** 轻声比底噪高多少：15 dB 以上识别稳，8 到 15 dB 能认但容易漏字，再低就该调高 Relay 的增益了。 */
 export function verdict(t: WhisperTest): Verdict {
   const margin = t.speech - t.floor
   if (margin >= 15) return { tone: 'green', label: '电平充足' }

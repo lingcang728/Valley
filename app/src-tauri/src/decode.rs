@@ -6,10 +6,10 @@ use super::{
 };
 use crossbeam_channel as mpsc;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) type Outcome = Result<Option<Piece>, String>;
 
@@ -37,46 +37,6 @@ impl Drop for Pending {
 pub(super) struct Decoder {
     tx: mpsc::Sender<Job>,
     ready: Arc<AtomicBool>,
-    prewarm: mpsc::Sender<()>,
-    last_warm_ms: Arc<AtomicU64>,
-}
-
-// 沿用 Hex 在录音开始时唤醒空闲模型的思路，见 docs/licenses/hex-runtime.md。
-// 新进程已在 serve 内做过一次预热，正常连续听写绝不重复推理。
-fn warm_due(resident: bool, idle: Duration) -> bool {
-    !resident || idle >= Duration::from_secs(120)
-}
-
-fn warm_start(engine: &mut Option<Engine>, idle: Duration, ready: &AtomicBool, ms: &AtomicU64) -> bool {
-    let resident = engine.as_mut().is_some_and(|e| e.ready && e.alive());
-    if !warm_due(resident, idle) {
-        return false;
-    }
-    ready.store(false, Ordering::Release);
-    let start = Instant::now();
-    let result = if let Some(e) = engine.as_mut().filter(|_| resident) {
-        e.rewarm()
-    } else {
-        *engine = None;
-        Engine::spawn().and_then(|mut child| {
-            child.wait_ready(Duration::from_secs(60))?;
-            *engine = Some(child);
-            Ok(())
-        })
-    };
-    match result {
-        Ok(()) => {
-            ms.store(start.elapsed().as_millis() as u64, Ordering::Release);
-            ready.store(true, Ordering::Release);
-        }
-        Err(e) => {
-            // 不让坏进程吞掉接下来实际录音的重试机会。
-            *engine = None;
-            ms.store(0, Ordering::Release);
-            eprintln!("识别预热失败：{e}");
-        }
-    }
-    true
 }
 
 impl Decoder {
@@ -84,27 +44,18 @@ impl Decoder {
         let (tx, rx) = mpsc::unbounded::<Job>();
         let ready = Arc::new(AtomicBool::new(false));
         let status = ready.clone();
-        let (prewarm, hints) = mpsc::bounded(1);
-        let last_warm_ms = Arc::new(AtomicU64::new(0));
-        let ms = last_warm_ms.clone();
         std::thread::Builder::new()
             .name("asr".into())
             .spawn(move || {
-                let mut engine = None;
-                warm_start(&mut engine, Duration::ZERO, &status, &ms);
-                let mut last = Instant::now();
-                loop {
-                    // 录音优先。多个唤醒提示合并，冷启动期间不会再排一次预热。
-                    let job = mpsc::select_biased! {
-                        recv(rx) -> job => match job { Ok(job) => job, Err(_) => break },
-                        recv(hints) -> hint => {
-                            if hint.is_err() { break; }
-                            if warm_start(&mut engine, last.elapsed(), &status, &ms) {
-                                last = Instant::now();
-                            }
-                            continue;
-                        }
-                    };
+                let mut engine = Engine::spawn()
+                    .and_then(|mut eng| {
+                        eng.wait_ready(Duration::from_secs(60))?;
+                        Ok(eng)
+                    })
+                    .map_err(|e| eprintln!("识别预热失败：{e}"))
+                    .ok();
+                status.store(engine.is_some(), Ordering::Release);
+                for job in rx {
                     if job.cancelled.load(Ordering::Acquire) {
                         continue;
                     }
@@ -117,25 +68,11 @@ impl Decoder {
                         status.store(eng.ready, Ordering::Release);
                         text
                     });
-                    last = Instant::now();
                     let _ = job.reply.send(result);
                 }
             })
             .expect("ASR worker");
-        Self {
-            tx,
-            ready,
-            prewarm,
-            last_warm_ms,
-        }
-    }
-
-    pub fn prewarm(&self) {
-        let _ = self.prewarm.try_send(());
-    }
-
-    pub fn last_warm_ms(&self) -> u64 {
-        self.last_warm_ms.load(Ordering::Acquire)
+        Self { tx, ready }
     }
 
     pub fn ready(&self) -> bool {
@@ -187,20 +124,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_idle_or_dead_workers_need_another_warmup() {
-        assert!(warm_due(false, Duration::ZERO));
-        assert!(!warm_due(true, Duration::from_secs(119)));
-        assert!(warm_due(true, Duration::from_secs(120)));
-    }
-
-    #[test]
     fn cancel_disables_retry_and_isolates_the_next_recording() {
         let (tx, rx) = mpsc::unbounded();
         let decoder = Decoder {
             tx,
             ready: Arc::new(AtomicBool::new(true)),
-            prewarm: mpsc::bounded(1).0,
-            last_warm_ms: Arc::new(AtomicU64::new(0)),
         };
         let pcm = (0..16000).map(|i| (i as f32 * 0.12).sin() * 0.03).collect();
         let old = decoder.submit(pcm, 16000, Style::Clean, [1, 0]);

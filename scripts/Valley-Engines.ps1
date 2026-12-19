@@ -3,23 +3,20 @@
 # Default / -List: show the pinned sources. No requests unless -Download is used.
 # -Check: presence check only, not a signature or integrity check of existing DLLs.
 # -ArchiveDir 'E:\Packages': local installation from the original named archives.
-# Add -Polish for llama.cpp; -InstallDir should point to the folder with valley.exe.
 [CmdletBinding(DefaultParameterSetName='List')]
 param(
     [Parameter(ParameterSetName='List')][switch]$List,
     [Parameter(Mandatory, ParameterSetName='Download')][switch]$Download,
     [Parameter(Mandatory, ParameterSetName='Check')][switch]$Check,
     [Parameter(Mandatory, ParameterSetName='Local')][string]$ArchiveDir,
-    [string]$InstallDir = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Valley'),
-    [switch]$Polish
+    [string]$InstallDir = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Valley')
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# Keep in sync with scripts/runtime.mjs. No model files or third-party binaries here.
+# SHA-256 pinned downloads. No model files or third-party binaries here.
 $asr = 'transcribe.cpp\transcribe-native-windows-x86_64-cuda'
-$llama = 'llama.cpp\bin'
 $packages = @(
     @{
         Engine = $asr
@@ -40,25 +37,6 @@ $packages = @(
         Required = @('cublas64_12.dll', 'cublasLt64_12.dll')
     }
 )
-if ($Polish) {
-    $packages += @(
-        @{
-            Engine = $llama
-            Url = 'https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cuda-12.4-x64.zip'
-            Sha = 'eeb76673d161f9711eccc069628d922ed2e21447f9204908a8b51c48bf07207b'
-            Required = @(
-                'llama-server.exe', 'llama-server-impl.dll', 'llama.dll', 'llama-common.dll',
-                'ggml.dll', 'ggml-cuda.dll', 'ggml-base.dll', 'ggml-cpu-x64.dll', 'libomp.dll', 'mtmd.dll'
-            )
-        },
-        @{
-            Engine = $llama
-            Url = 'https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-bin-win-cuda-12.4-x64.zip'
-            Sha = '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6'
-            Required = @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')
-        }
-    )
-}
 if ($PSCmdlet.ParameterSetName -eq 'List') {
     foreach ($p in $packages) { Write-Output ($p.Sha + ' ' + $p.Url) }
     return
@@ -123,7 +101,7 @@ function Add-Package($Package, [string]$Temp, [string]$OutputDir, [int]$Index) {
     }
     foreach ($file in $files) {
         # Preserve backend DLLs but not unrelated command-line tools.
-        if ($file.Extension -eq '.dll' -or $file.Name -eq 'llama-server.exe') {
+        if ($file.Extension -eq '.dll') {
             $dest = Join-Path $OutputDir $file.Name
         } elseif ($file.Name -match '^(license|copying|notice)') {
             $relative = $file.FullName.Substring($unpack.Length + 1)

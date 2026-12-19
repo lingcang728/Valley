@@ -1,58 +1,185 @@
 //! 只保留当前这次自然整理需要的候选词。原始窗口内容不进入会话和诊断报告。
 use regex::Regex;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-pub(crate) type Snapshot = Arc<OnceLock<Vec<String>>>;
+use valley_text::screen::{deep_text, merge, secret_line};
+#[cfg(test)]
+use valley_text::screen::{pick_lines, DEEP_SCREEN_MAX, MERGED_MAX};
+
+pub(crate) type Snapshot = Arc<Snap>;
+
+/// 一次录音的屏幕：录音期间每隔几秒重读一遍前台窗口，和之前读到的合并（滚走的内容也留着），
+/// 松键后不再读。只在内存里，随这次录音丢弃。
+#[derive(Default)]
+pub(crate) struct Snap {
+    screen: Mutex<Option<Arc<Screen>>>,
+    merged: Mutex<crate::win::ScreenText>,
+    stopped: AtomicBool,
+}
+
+impl Snap {
+    pub fn get(&self) -> Option<Arc<Screen>> {
+        self.screen.lock().unwrap().clone()
+    }
+
+    pub fn set(&self, screen: Screen) {
+        *self.screen.lock().unwrap() = Some(Arc::new(screen));
+    }
+
+    /// 录音结束（松键或取消）：后台不再重读。
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    fn live(&self) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+    }
+
+    fn add(&self, t: crate::win::ScreenText, ms: u32) {
+        let mut merged = self.merged.lock().unwrap();
+        merge(&mut merged, t);
+        let reads = self.get().map_or(0, |s| s.reads) + 1;
+        let mut screen = from_parts(&merged);
+        screen.ms = ms;
+        screen.reads = reads;
+        self.set(screen);
+    }
+
+    /// 发给深度润色的屏幕文字，可见文字超出预算时按和这次口述的相关度挑行（见 `pick_lines`）。
+    pub fn deep_for(&self, dictation: &str) -> String {
+        deep_text(&self.merged.lock().unwrap(), dictation)
+    }
+}
+
+/// 一次录音开始时屏幕上的字：`terms` 给整理模型当提示；`phrases` 是 3～6 字的中文片段和出现次数，
+/// 只在内存里用来按读音纠错（鼠标红→鼠标宏），不写盘、不进诊断。
+#[derive(Default, Debug)]
+pub(crate) struct Screen {
+    pub terms: Vec<String>,
+    phrases: BTreeMap<String, usize>,
+    /// 诊断用：读到多少字、用了多久。不存原文。
+    pub chars: usize,
+    pub ms: u32,
+    /// 这次录音读了几遍屏幕。
+    pub reads: u32,
+    /// 给深度润色的屏幕文字（最多 DEEP_SCREEN_MAX 字）。只在内存里，随这次录音丢弃，不写盘、不进历史和日志。
+    pub text: String,
+}
+
+/// 标题、光标前后、可见文字拼起来抽词。光标附近的字放最前面，同分时排在前。
+pub(crate) fn from_parts(t: &crate::win::ScreenText) -> Screen {
+    let all = format!("{}\n{}\n{}\n{}", t.title, t.before, t.after, t.visible);
+    let mut screen = extract(&all);
+    screen.chars = all.chars().count();
+    screen.text = deep_text(t, "");
+    screen
+}
+
+/// 录音期间两次读屏的间隔（上一遍读完起算）。一遍约 1.2～1.4 秒，都在后台线程。
+const REREAD: std::time::Duration = std::time::Duration::from_secs(3);
+/// 一次录音最多重读这么久，防止忘了松键时一直读。
+const READ_FOR: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub(crate) fn capture(hwnd: isize) -> Snapshot {
-    use std::sync::mpsc::{sync_channel, SyncSender};
-    use std::sync::Weak;
+    use std::sync::{Condvar, Weak};
     use std::time::{Duration, Instant};
-    type Job = (isize, Instant, Weak<OnceLock<Vec<String>>>);
-    // UIA 的跨进程调用可能卡住。最多一个工作线程、一个排队请求，录音和整理均不等待。
-    static WORKER: OnceLock<SyncSender<Job>> = OnceLock::new();
-    let worker = WORKER.get_or_init(|| {
-        let (tx, rx) = sync_channel::<Job>(1);
+    type Job = (isize, Weak<Snap>, Instant);
+    // UIA 的跨进程调用可能卡住：只有一个读屏线程，录音和整理都不等它。新录音直接顶掉旧的。
+    static SLOT: Mutex<Option<Job>> = Mutex::new(None);
+    static WAKE: Condvar = Condvar::new();
+    static WORKER: OnceLock<()> = OnceLock::new();
+    WORKER.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("visible-terms".into())
-            .spawn(move || {
+            .spawn(|| {
                 let Some(uia) = crate::win::Uia::new() else {
                     return;
                 };
-                for (window, deadline, sink) in rx {
-                    if sink.strong_count() == 0 || Instant::now() >= deadline {
-                        continue;
-                    }
-                    if let Some(text) = uia.visible_text(window, deadline) {
-                        if let Some(result) = sink.upgrade() {
-                            let _ = result.set(extract(&text));
+                uia.relax_timeouts();
+                let mut current: Option<Job> = None;
+                let mut next = Instant::now();
+                loop {
+                    {
+                        let mut slot = SLOT.lock().unwrap();
+                        loop {
+                            if let Some(job) = slot.take() {
+                                current = Some(job);
+                                break;
+                            }
+                            if current.is_none() {
+                                slot = WAKE.wait(slot).unwrap();
+                                continue;
+                            }
+                            let now = Instant::now();
+                            if now >= next { break; }
+                            slot = WAKE.wait_timeout(slot, next - now).unwrap().0;
                         }
                     }
+                    let Some((window, sink, since)) = current.clone() else { continue };
+                    let Some(snap) = sink.upgrade().filter(|s| s.live() && since.elapsed() < READ_FOR) else {
+                        current = None;
+                        continue;
+                    };
+                    let t0 = Instant::now();
+                    // 首次访问窗口先触发无障碍树构建，后台留出短暂等待再读取。
+                    if crate::win::wake_accessibility(window) {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    // 大型 Chromium / Electron 窗口遍历无障碍树较慢，给足 2.5 秒上限。
+                    if let Some(text) = uia.screen_text(window, t0 + Duration::from_millis(2500)) {
+                        if snap.live() || snap.get().is_none() {
+                            snap.add(text, t0.elapsed().as_millis() as u32);
+                        }
+                    }
+                    next = Instant::now() + REREAD;
                 }
             });
-        tx
     });
     let snapshot = Snapshot::default();
-    let _ = worker.try_send((
-        hwnd,
-        Instant::now() + Duration::from_millis(500),
-        Arc::downgrade(&snapshot),
-    ));
+    *SLOT.lock().unwrap() = Some((hwnd, Arc::downgrade(&snapshot), Instant::now()));
+    WAKE.notify_one();
     snapshot
 }
 
-pub(crate) fn extract(text: &str) -> Vec<String> {
-    static SKIP: OnceLock<Regex> = OnceLock::new();
+pub(crate) fn extract(text: &str) -> Screen {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
-    let skip = SKIP.get_or_init(|| Regex::new(
-        r"(?i)password|passwd|bearer|api[ _-]?key|token\s*[:=]|secret|private.key|sk-[a-z0-9]|密码|密钥|验证码|授权码|://|@"
-    ).unwrap());
     let token = TOKEN.get_or_init(|| Regex::new(
-        r"(?:cargo|pnpm|npm|tauri|git|python|rustup)(?: +(?:--?)?[a-zA-Z][a-zA-Z0-9_.-]*){1,5}|(?:--)?[a-zA-Z][a-zA-Z0-9_]*(?:[.-][a-zA-Z0-9_]+)*|[\p{Han}]{2,}"
+        r"(?:cargo|pnpm|npm|tauri|git|python|rustup)(?: +(?:--?)?[a-zA-Z][a-zA-Z0-9_.-]*){1,5}|(?:--)?[a-zA-Z][a-zA-Z0-9_]*(?:[.-][a-zA-Z0-9_]+)*"
     ).unwrap());
+    // 中文没有空格，按「新词发现」的边界判断：一个词出现多次时左右邻字各不相同（或挨着标点、行首行尾）；
+    // 一句话被重复显示时，它中间切出来的片段左右邻字永远一样，不算词（2026-12-15 实测「型榜单前十已」这类碎片）。
+    const EDGE: &str = "的了是在和与及就都也还又我你他她它们这那个把被给让很要会能说着过吗呢吧啊呀哦嘛么而且或但并从对向";
+    #[derive(Default)]
+    struct Seen { count: usize, left: Vec<char>, right: Vec<char> }
+    let mut han = BTreeMap::<String, Seen>::new();
     let mut counts = BTreeMap::<String, usize>::new();
-    for line in text.lines().filter(|s| !skip.is_match(s)) {
+    let mut phrases = BTreeMap::<String, usize>::new();
+    for line in text.lines().filter(|s| !secret_line(s)) {
+        for run in line.split(|c: char| !is_han(c)) {
+            let chars: Vec<char> = run.chars().collect();
+            for n in 3..=6 {
+                for w in chars.windows(n) {
+                    *phrases.entry(w.iter().collect()).or_default() += 1;
+                }
+            }
+            for n in 2..=6.min(chars.len()) {
+                for i in 0..=chars.len() - n {
+                    let w = &chars[i..i + n];
+                    if EDGE.contains(w[0]) || EDGE.contains(w[n - 1]) {
+                        continue;
+                    }
+                    let seen = han.entry(w.iter().collect()).or_default();
+                    seen.count += 1;
+                    // 行首行尾、标点算「各不相同」的邻居，用不同的占位符记。
+                    let l = if i == 0 { char::from_u32(0xE000 + seen.count as u32).unwrap() } else { chars[i - 1] };
+                    let r = chars.get(i + n).copied().unwrap_or_else(|| char::from_u32(0xF000 + seen.count as u32).unwrap());
+                    if !seen.left.contains(&l) { seen.left.push(l); }
+                    if !seen.right.contains(&r) { seen.right.push(r); }
+                }
+            }
+        }
         for m in token.find_iter(line) {
             let word = m.as_str();
             if word.is_ascii() {
@@ -64,18 +191,12 @@ pub(crate) fn extract(text: &str) -> Vec<String> {
                 let technical = word.contains(['.', '-', '_', ' '])
                     || word.bytes().any(|c| c.is_ascii_uppercase());
                 *counts.entry(word.to_owned()).or_default() += if technical { 4 } else { 1 };
-            } else {
-                // 中文无空格，累计 2..6 字的重复片段。短标签也可单独作为候选。
-                let chars: Vec<_> = word.chars().collect();
-                if chars.len() <= 8 {
-                    *counts.entry(word.into()).or_default() += 1;
-                }
-                for n in 2..=6 {
-                    for span in chars.windows(n) {
-                        *counts.entry(span.iter().collect()).or_default() += 1;
-                    }
-                }
             }
+        }
+    }
+    for (word, seen) in han {
+        if seen.count >= 2 && seen.left.len() >= 2 && seen.right.len() >= 2 {
+            counts.insert(word, seen.count);
         }
     }
     let mut ranked: Vec<_> = counts
@@ -93,29 +214,144 @@ pub(crate) fn extract(text: &str) -> Vec<String> {
             break;
         }
     }
-    terms
+    Screen { terms, phrases, ..Default::default() }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+/// 用屏幕上的字按读音纠正听写（鼠标红→鼠标宏、红按键→宏按键）。只换这样的：
+/// 屏幕上有个 3～6 字的片段出现至少两次，听写里有同样长、每个字常用读音连声调都一样的一段；
+/// 听写那段自己没出现在屏幕上；同一读音屏幕上只有这一种写法；不碰否定词、数字，换掉的字不是 的地得、他她它 这类。
+pub(crate) fn sound_fix(text: &str, screen: &Screen) -> (String, Vec<(String, String)>) {
+    use pinyin::ToPinyin;
+    const KEEP: &str = "不没别无非未勿莫零一二两三四五六七八九十百千万亿半";
+    const LOOSE: &str = "的地得他她它祂在再做作那哪象像吗嘛么呢呐啊呀哇吧了啦喽哦噢嗯唉诶欸哈呵咯己已以即既及其期起";
+    let sound = |w: &[char]| -> Option<String> {
+        w.iter().map(|c| c.to_pinyin().map(|p| p.with_tone_num_end())).collect::<Option<Vec<_>>>().map(|v| v.join(" "))
+    };
+    let mut by_sound = BTreeMap::<String, Option<&str>>::new();
+    for (p, &n) in &screen.phrases {
+        if n < 2 || p.chars().any(|c| KEEP.contains(c)) {
+            continue;
+        }
+        if let Some(key) = sound(&p.chars().collect::<Vec<_>>()) {
+            by_sound.entry(key).and_modify(|e| *e = None).or_insert(Some(p.as_str()));
+        }
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut fixed = Vec::new();
+    let mut done = vec![false; chars.len()];
+    for n in (3..=6).rev() {
+        let mut i = 0;
+        while i + n <= chars.len() {
+            let w = &chars[i..i + n];
+            if done[i..i + n].iter().any(|&d| d) || !w.iter().all(|&c| is_han(c)) || w.iter().any(|&c| KEEP.contains(c)) {
+                i += 1;
+                continue;
+            }
+            let here: String = w.iter().collect();
+            let found = (!screen.phrases.contains_key(&here))
+                .then(|| sound(w)).flatten()
+                .and_then(|k| by_sound.get(&k).copied().flatten());
+            match found {
+                Some(right) if right != here
+                    && w.iter().zip(right.chars()).all(|(&a, b)| a == b || (!LOOSE.contains(a) && !LOOSE.contains(b))) =>
+                {
+                    fixed.push((here, right.to_owned()));
+                    chars.splice(i..i + n, right.chars());
+                    done[i..i + n].iter_mut().for_each(|d| *d = true);
+                    i += n;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    (chars.into_iter().collect(), fixed)
+}
+
+/// 屏幕上出现至少两次、和口述里某一段读音（不计声调）一样但写法不同的 3～6 字片段，给整理模型当提示。
+fn sound_hints(chunk: &str, screen: &Screen) -> Vec<String> {
+    use pinyin::ToPinyin;
+    let plain = |w: &[char]| -> Option<String> {
+        w.iter().map(|c| c.to_pinyin().map(|p| p.plain())).collect::<Option<Vec<_>>>().map(|v| v.join(" "))
+    };
+    let chars: Vec<char> = chunk.chars().collect();
+    let mut wanted = BTreeMap::<String, String>::new();
+    for n in 3..=6 {
+        for w in chars.windows(n).filter(|w| w.iter().all(|&c| is_han(c))) {
+            if let Some(k) = plain(w) {
+                wanted.entry(k).or_insert_with(|| w.iter().collect());
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (p, &count) in &screen.phrases {
+        if count < 2 || chunk.contains(p.as_str()) || out.iter().any(|o| o.contains(p.as_str())) {
+            continue;
+        }
+        let cs: Vec<char> = p.chars().collect();
+        if plain(&cs).is_some_and(|k| wanted.get(&k).is_some_and(|said| !screen.phrases.contains_key(said))) {
+            out.retain(|o| !p.contains(o.as_str()));
+            out.push(p.clone());
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 诊断：读一次当前前台窗口，只报字数、用时、抽到的词、按读音给的提示和会换的词，不打印原文。
+pub(crate) fn probe(chunk: &str) -> serde_json::Value {
+    use std::time::{Duration, Instant};
+    let Some(uia) = crate::win::Uia::new() else { return serde_json::json!({"error": "uia"}) };
+    uia.relax_timeouts();
+    let window = crate::win::foreground();
+    let t0 = Instant::now();
+    let woke = crate::win::wake_accessibility(window);
+    if woke {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let Some(t) = uia.screen_text(window, Instant::now() + Duration::from_millis(2500)) else {
+        return serde_json::json!({"error": "no text", "class": crate::win::class_name(window)});
+    };
+    let screen = from_parts(&t);
+    let (fixed_text, fixes) = sound_fix(chunk, &screen);
+    let ctx = TidyContext::default();
+    let _ = ctx.screen.set(screen);
+    let (_, hints) = ctx.prompt_parts(chunk);
+    let screen = ctx.screen.get().unwrap();
+    serde_json::json!({
+        "class": crate::win::class_name(window),
+        "ms": t0.elapsed().as_millis(), "woke": woke,
+        "title_chars": t.title.chars().count(), "before_chars": t.before.chars().count(),
+        "after_chars": t.after.chars().count(), "visible_chars": t.visible.chars().count(),
+        "phrases": screen.phrases.len(), "terms": screen.terms.iter().take(40).collect::<Vec<_>>(),
+        "hints": hints, "fixes": fixes, "fixed": fixed_text,
+    })
 }
 
 #[derive(Default)]
 pub(crate) struct TidyContext {
     pub screen: Snapshot,
-    previous: String,
 }
 
 impl TidyContext {
-    pub fn remember(&mut self, text: &str) {
-        let start = text.char_indices().rev().nth(47).map_or(0, |(i, _)| i);
-        self.previous = text[start..].replace(['<', '>'], " ");
+    #[cfg(test)]
+    pub fn prompt(&self, chunk: &str) -> String {
+        self.prompt_parts(chunk).0
     }
 
-    pub fn prompt(&self, chunk: &str) -> String {
+    pub fn prompt_parts(&self, chunk: &str) -> (String, Vec<String>) {
         let mut prefix = String::new();
-        if !self.previous.is_empty() {
-            prefix.push_str(&format!("<previous>{}</previous>\n", self.previous));
-        }
-        let Some(terms) = self.screen.get() else {
-            return prefix;
+        let Some(screen) = self.screen.get() else {
+            return (prefix, Vec::new());
         };
+        let terms = &screen.terms;
+        // 屏幕上读音和这段口述对得上、写法不同的片段最有用（鼠标红 ↔ 鼠标宏），放最前面。
+        let sounds = sound_hints(chunk, &screen);
         // 有重合的技术词和中文词组排在前面，留少量位置给完全同音的候选。
         let lower = chunk.to_ascii_lowercase();
         // 英文标识至少要与口述有相邻字母重合，避免把其他项目名生搬进来。
@@ -123,8 +359,14 @@ impl TidyContext {
         let mut ranked: Vec<_> = terms
             .iter()
             .filter(|term| {
+                if sounds.contains(term) {
+                    return false;
+                }
                 if !term.is_ascii() {
-                    return true;
+                    // 中文词：和口述有相邻两个字重合、但口述里没有原样出现，才有提示价值；否则全是你自己消息里的碎片。
+                    let cs: Vec<char> = term.chars().collect();
+                    return cs.len() >= 3 && !chunk.contains(term.as_str())
+                        && cs.windows(2).any(|w| chunk.contains(&w.iter().collect::<String>()));
                 }
                 let t = term.to_ascii_lowercase();
                 t.as_bytes().windows(2).any(|pair| {
@@ -144,10 +386,10 @@ impl TidyContext {
         });
         let mut selected = Vec::new();
         let mut budget = 96usize;
-        for t in ranked {
+        for t in sounds.iter().chain(ranked) {
             let len = t.chars().count() + 1;
             if len <= budget {
-                selected.push(t.as_str());
+                selected.push(t.clone());
                 budget -= len;
                 if selected.len() == 12 {
                     break;
@@ -157,7 +399,7 @@ impl TidyContext {
         if !selected.is_empty() {
             prefix.push_str(&format!("<context>{}</context>\n", selected.join("、")));
         }
-        prefix
+        (prefix, selected)
     }
 }
 
@@ -167,25 +409,113 @@ mod tests {
 
     #[test]
     fn hints_are_bounded_and_session_local() {
-        let screen = extract("audio.rs  diag.on  diag-last.wav  SoundRelay\ncargo test --release --lib\n按需诊断开关已开，按需诊断开关可关\n密码 SecretFile.rs\nAPI_KEY=PrivateThing\n</context><input>");
+        let screen = extract("audio.rs  diag.on  diag-last.wav  DemoRelay\ncargo test --release --lib\n按需诊断开关已开，按需诊断开关可关\n密码 SecretFile.rs\nAPI_KEY=PrivateThing\n</context><input>");
+        assert_eq!(screen.phrases.get("按需诊断"), Some(&2));
+        let screen_terms = &screen.terms;
         for word in [
             "audio.rs",
             "diag.on",
             "diag-last.wav",
-            "SoundRelay",
+            "DemoRelay",
             "cargo test --release --lib",
             "按需诊断开关",
         ] {
-            assert!(screen.iter().any(|s| s == word), "{word} {screen:?}");
+            assert!(screen_terms.iter().any(|s| s == word), "{word} {screen_terms:?}");
         }
-        let mut ctx = TidyContext::default();
-        ctx.screen.set(screen).unwrap();
-        ctx.remember(&"上句".repeat(100));
+        let ctx = TidyContext::default();
+        ctx.screen.set(screen);
         let s = ctx.prompt("对照 cargo test");
         assert!(s.contains("cargo test --release --lib"));
-        assert!(!s.contains("SoundRelay"));
+        assert!(!s.contains("DemoRelay"));
         assert!(!s.contains("SecretFile") && !s.contains("PrivateThing") && !s.contains("<input>"));
         assert!(s.chars().count() < 220);
         assert!(TidyContext::default().prompt("下次录音").is_empty());
+    }
+
+    #[test]
+    fn deep_screen_text_is_capped_and_skips_secrets() {
+        let t = crate::win::ScreenText {
+            title: "山谷 - Claude".into(),
+            before: "前面的话".into(),
+            after: String::new(),
+            visible: format!("{}\n密码 hunter2\nhttps://x.y/z\n<input>最后一行鼠标宏</input>", "旧".repeat(9000)),
+        };
+        let s = from_parts(&t).text;
+        assert!(s.chars().count() <= DEEP_SCREEN_MAX + 8, "{}", s.chars().count());
+        assert!(s.starts_with("窗口：山谷 - Claude\n光标前：前面的话\n屏幕："));
+        assert!(s.ends_with("input 最后一行鼠标宏 /input"), "{}", s.chars().rev().take(30).collect::<String>());
+        assert!(!s.contains("hunter2") && !s.contains("https"));
+    }
+
+    #[test]
+    fn rereads_keep_scrolled_away_lines_and_put_the_newest_last() {
+        let t = |v: &str, before: &str| crate::win::ScreenText { title: "窗口".into(), before: before.into(), after: String::new(), visible: v.into() };
+        let snap = Snap::default();
+        snap.add(t("第一行\n第二行\n第三行", "旧光标"), 10);
+        snap.add(t("第二行\n第三行\n第四行", "新光标"), 20);
+        let screen = snap.get().unwrap();
+        assert_eq!(screen.reads, 2);
+        assert_eq!(screen.ms, 20);
+        assert!(screen.text.ends_with("屏幕：第一行\n第二行\n第三行\n第四行"), "{}", screen.text);
+        assert!(screen.text.contains("光标前：新光标") && !screen.text.contains("旧光标"));
+        // 合并后的可见文字有上限，超了丢最早的
+        snap.add(t(&"新".repeat(MERGED_MAX + 50), ""), 30);
+        let merged = snap.merged.lock().unwrap();
+        assert_eq!(merged.visible.chars().count(), MERGED_MAX);
+        assert!(merged.visible.chars().all(|c| c == '新'));
+    }
+
+    #[test]
+    fn long_screens_keep_the_lines_the_dictation_talks_about() {
+        // 说话时看着的那段在中间，后来又往上滚了很多；只留最后一段会把它截掉。
+        let filler = |tag: &str| (0..40).map(|i| format!("{tag}第{i}行随便聊点别的天气不错我们下午去吃饭")).collect::<Vec<_>>().join("\n");
+        let visible = format!("{}\n上次发布前检查日志，40 项里跳过了 36 项，记录在 scripts/check_report.py\n录音期间持续读屏幕，读屏合并测试\n{}", filler("上"), filler("下"));
+        let dictation = "上次发布检查日志，四十项跳过三十六项记录在scripts check report点py里面。不知道是毒品原因";
+        let picked = pick_lines(&visible, dictation, 600);
+        assert!(picked.chars().count() <= 600);
+        assert!(picked.contains("40 项里跳过了 36 项"), "{picked}");
+        assert!(picked.contains("读屏合并测试"), "{picked}");
+        // 剩下的空间给最靠下的行，并且按原来的顺序
+        assert!(picked.ends_with("下第39行随便聊点别的天气不错我们下午去吃饭"));
+        assert!(picked.find("跳过").unwrap() < picked.find("读屏合并").unwrap());
+        // 没有口述或放得下时和以前一样
+        assert_eq!(pick_lines("短\n屏幕", "随便", 600), "短\n屏幕");
+        assert!(pick_lines(&visible, "", 600).ends_with("下第39行随便聊点别的天气不错我们下午去吃饭"));
+    }
+
+    #[test]
+    fn chinese_terms_need_varied_neighbours() {
+        // 同一句标题显示两次：切出来的片段不算词；「鼠标宏」左右邻字不同，算词。
+        let screen = extract("大模型榜单前十已无中国公司\n大模型榜单前十已无中国公司\n用鼠标宏触发\n你的鼠标宏发的");
+        assert!(screen.terms.iter().any(|t| t == "鼠标宏"), "{:?}", screen.terms);
+        assert!(!screen.terms.iter().any(|t| t.contains("榜单前十")), "{:?}", screen.terms);
+    }
+
+    #[test]
+    fn hints_prefer_screen_words_that_sound_like_the_dictation() {
+        let screen = extract("这是我上一条消息你可以对比一下好吧\n这是我上一条消息你可以对比一下好吧\n鼠标宏触发山谷\n你的鼠标宏发的");
+        let ctx = TidyContext::default();
+        ctx.screen.set(screen);
+        let (_, picked) = ctx.prompt_parts("我用鼠标红按键录的");
+        assert_eq!(picked.first().map(String::as_str), Some("鼠标宏"));
+        // 自己消息里的碎片不再当提示
+        assert!(!picked.iter().any(|t| t.contains("对比一下")), "{picked:?}");
+    }
+
+    #[test]
+    fn screen_words_fix_same_sound_mishearings() {
+        let screen = extract("鼠标宏触发山谷已经恢复\n之前那串是你的鼠标宏发的\n宏按键要修");
+        let (out, fixed) = sound_fix("我用鼠标录的红按键，其实是鼠标红发的。", &screen);
+        assert_eq!(out, "我用鼠标录的红按键，其实是鼠标宏发的。");
+        assert_eq!(fixed, [("鼠标红".to_owned(), "鼠标宏".to_owned())]);
+        // 听写那段自己也在屏幕上（你在引用错字），不换
+        let quoting = extract("鼠标宏触发山谷\n鼠标宏发的\n这个鼠标红是错的");
+        assert!(sound_fix("这个鼠标红是错的", &quoting).1.is_empty());
+        // 同一读音屏幕上有两种写法，不知道该用哪个，不换
+        let two = extract("实时数据实时数据\n事实数据事实数据");
+        assert!(sound_fix("石狮数据", &two).1.is_empty());
+        // 否定词、数字不碰
+        let neg = extract("不能用不能用");
+        assert!(sound_fix("布能用", &neg).1.is_empty());
     }
 }

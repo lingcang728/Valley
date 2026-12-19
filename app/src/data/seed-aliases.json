@@ -18,5 +18,15 @@
         "git hub"
       ]
     }
+  ],
+  "context": [
+    {
+      "triggers": [
+        "山谷录音"
+      ],
+      "terms": [
+        "Valley"
+      ]
+    }
   ]
 }

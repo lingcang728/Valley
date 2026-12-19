@@ -48,10 +48,10 @@ __pycache__/
 diag.*
 diag-*
 config.json
+vocab.json
 learned.json
 dict.json
 dictionary-v2.json
-**/typeless-dictionary.json
 /app/src/data/*
 !/app/src/data/starter-dictionary.json
 !/app/src/data/seed-aliases.json

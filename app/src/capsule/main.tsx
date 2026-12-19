@@ -17,20 +17,25 @@ interface CapsulePayload {
   generation?: number
   drag_id?: number
   floating?: boolean
+  /** Typeless 也在录或在整理（它的录音条被山谷藏起来了）。 */
+  typeless?: boolean
   text: string
   note: string
 }
 
 function CapsuleApp() {
   const [payload, setPayload] = useState<CapsulePayload>({ state: 'hidden', text: '', note: '' })
+  const [typeless, setTypeless] = useState(false)
   // 电平直接写进 Ref，只有波纹条订阅采样。
   const levelRef = useRef({ value: 0, at: -Infinity })
 
   useEffect(() => {
     const unlistenCapsule = listen<CapsulePayload>('capsule', ({ payload: next }) => {
       if (next.state === 'listening') levelRef.current = { value: 0, at: -Infinity }
+      if (next.typeless !== undefined) setTypeless(next.typeless)
       setPayload(next)
     })
+    const unlistenTypeless = listen<boolean>('typeless', ({ payload: on }) => setTypeless(on))
     const unlistenLevel = listen<number>('level', ({ payload: v }) => {
       levelRef.current = { value: v, at: performance.now() }
       window.dispatchEvent(new Event('valley-level'))
@@ -42,12 +47,13 @@ function CapsuleApp() {
     return () => {
       void unlistenCapsule.then((f) => f())
       void unlistenLevel.then((f) => f())
+      void unlistenTypeless.then((f) => f())
       document.removeEventListener('keydown', onKey)
     }
   }, [])
 
   if (payload.orb && (payload.state === 'ball' || payload.state === 'listening' || payload.state === 'working')) {
-    return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} rewrite={payload.note === '改写'} level={levelRef} />
+    return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} level={levelRef} />
   }
   if (payload.state === 'ball') return null
   if (payload.floating && (payload.state === 'error' || payload.state === 'toast')) {
@@ -64,6 +70,7 @@ function CapsuleApp() {
       dragId={payload.drag_id}
       state={payload.state}
       active={payload.state !== 'hidden'}
+      typeless={typeless}
       levelRef={levelRef}
       text={payload.text}
       note={payload.note}

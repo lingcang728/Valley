@@ -1,7 +1,7 @@
 // 页面共用的卡片框架、行、标签、问号与玻璃控件封装。
 // 玻璃只用在控件和浮层上，卡片本体是普通元素。
 // 所有玻璃控件始终保持挂载，不在翻卡起止时切换静态壳与真玻璃，彻底消除翻卡时的问号、开关与按钮闪烁。
-import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, Fragment, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Cancel01Icon, HelpCircleIcon } from '@hugeicons/core-free-icons'
 import { GlassButton, GlassTabs, type GlassButtonProps, type GlassTabsProps } from '@/components/liquid-glass'
@@ -10,10 +10,6 @@ import { Switch } from '@/components/liquid-glass/controls/Switch'
 import { usePopup } from '@/lib/popup'
 import { useResolvedTheme } from '@/lib/theme'
 
-/** 当前顶级页面是否处于可见状态（切走时页面常驻保活，暂停麦克风、诊断与预览动画）。 */
-export const PageActiveContext = createContext(true)
-export const usePageActive = () => useContext(PageActiveContext)
-
 /** 卡叠内每张卡是否位于正中（仅用于开关麦克风采音等副效果，不再卸载控件）。 */
 export interface CardContextValue {
   centered: boolean
@@ -21,9 +17,13 @@ export interface CardContextValue {
 export const CardContext = createContext<CardContextValue>({ centered: true })
 export const useCardState = () => useContext(CardContext)
 
-/** 按当前主题返回山谷品牌绿十六进制（Switch 只接受色值，不接受 CSS 变量）。 */
+/** 按当前主题从 --color-brand token 读取山谷品牌绿（Switch 只接受色值，不接受 CSS 变量）。 */
 export function useBrandColor(): string {
-  return useResolvedTheme() === 'dark' ? '#3f916e' : '#2f7a5d'
+  const theme = useResolvedTheme()
+  return useMemo(() => {
+    if (typeof document === 'undefined') return ''
+    return getComputedStyle(document.documentElement).getPropertyValue('--color-brand').trim()
+  }, [theme])
 }
 
 /** 一张卡的完整内容：标题、问号、右上角状态/控件直接挂在标题栏里，下面是撑满剩余高度的正文区。 */
@@ -102,14 +102,15 @@ export function Help({ title, children }: { title?: string; children: ReactNode 
   )
 }
 
-/** 卡片内按钮：常驻真实 tinted 液态玻璃，零 drawDom 重采样，避免透出后卡字影与鼠标移动卡顿。 */
-export function CardButton({ size = 'sm', material = 'tinted', className = '', ...rest }: GlassButtonProps) {
-  return <GlassButton size={size} material={material} className={`glass-fallback bg-btn-neutral text-ink border border-line ${className}`} {...rest} />
+/** 卡片内按钮：常驻真实 GlassButton，不再翻卡卸载重建。 */
+export function CardButton({ size = 'sm', className = '', ...rest }: GlassButtonProps) {
+  return <GlassButton size={size} className={`glass-fallback ${className}`} {...rest} />
 }
 
-/** 主题由玻璃引擎观察和重绘，保持分段控件及其焦点。 */
+/** 按生效主题重建 GlassTabs，确保 GlassLens 始终用新主题的文字色与胶囊色重测，杜绝深切浅出现白字白底。 */
 export function CardTabs<T extends string>(props: GlassTabsProps<T>) {
-  return <GlassTabs {...props} />
+  const theme = useResolvedTheme()
+  return <GlassTabs key={theme} {...props} />
 }
 
 /** 卡片内开关：常驻真实液态玻璃 Switch，不再翻卡卸载导致画布空白闪烁。 */

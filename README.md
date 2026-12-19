@@ -1,117 +1,49 @@
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
-
-<p align="center">
-  <img src="app/public/valley-icon-1024.png" width="104" height="104" alt="">
-</p>
-
+<p align="center"><img src="app/public/valley-icon-1024.png" width="86" alt=""></p>
 <h1 align="center">山谷 Valley</h1>
-
+<p align="center"><strong>在 Windows 上，说一句话，把它写进光标所在的地方。</strong></p>
 <p align="center">
-  <strong>Windows 本地中文语音输入法</strong><br>
-  在输入框里按一次 <kbd>左 Ctrl</kbd> + <kbd>左 Alt</kbd>（可自定义）开始说话，再按一次，文字就写到光标处。
+  <a href="https://github.com/lingcang728/Valley/releases/download/v0.1.0-preview.2/Valley_0.1.0-preview.2_x64-setup.exe"><strong>下载 Windows x64 安装包</strong></a>　·　<a href="https://github.com/lingcang728/Valley/releases/tag/v0.1.0-preview.2">版本说明与校验值</a>　·　<a href="docs/privacy.md">数据与隐私</a>
 </p>
+<p align="center"><img src="docs/media/capsule.gif" alt="录音胶囊，中间是随声音变化的波形，左侧取消，右侧完成。"></p>
 
-<p align="center">
-  <a href="https://github.com/lingcang728/Valley/releases/download/v0.1.0-preview.1/Valley_0.1.0-preview.1_x64-setup.exe"><strong>下载 Windows 安装包</strong></a>　·　<a href="#安装与首次使用">安装步骤</a>　·　<a href="https://github.com/lingcang728/Valley/releases/tag/v0.1.0-preview.1">版本说明</a>　·　<a href="https://github.com/lingcang728/Valley/releases/download/v0.1.0-preview.1/Valley-Demo-4K60.mp4">界面演示 · 4K 60 fps</a>
-</p>
+在记事本、聊天框或代码编辑器里按一下 **左 Ctrl + 左 Alt**，说完再按一次。你可以保留原话，也可以让 DeepSeek 把改口、重复和分段整理好再写进去。
 
-<p align="center">
-  <a href="https://github.com/lingcang728/Valley/releases/download/v0.1.0-preview.1/Valley-Demo-4K60.mp4">
-    <img width="960" src="docs/media/valley-cover.webp" alt="查看山谷 4K 60 fps 界面演示：切换听写卡片、检查电平、试用词典和预览录音胶囊。">
-  </a>
-</p>
+比如说「帮我把 GitHub 上的文档改一下，周四发，哦不，周五发，先别合并」。试试「整理」能否保留 **GitHub、周五、先别合并** 这三个关键信息。
 
-只想听写，装一个 **Cohere Transcribe 2.0** 就够了。想让山谷听懂你说到一半的改口，或用一句话改写选中的文字，再加上 **Qwen3.5-4B**。两个模型都在本机运行，离线可用，无需 API Key。
+## 第一次使用
 
-## 从记事本试第一句
+需要 **Windows 10/11 x64、支持 CUDA 12 的 NVIDIA 显卡和兼容驱动**。识别用的是 Cohere Transcribe 2.0 标准版的混合量化模型。模型约 1.64 GB，运行库另计。首次下载需要联网。
 
-[装好山谷](#安装与首次使用)后，到「听写 → 模式」选「忠实听写」。打开记事本，点一下空白文档，按说话键试试：「明天下午三点，我把初稿发给小林。」
+1. 运行上面的安装包。打开山谷，在 **听写 → 模式** 或 **设置 → 关于 → 识别模型** 点 **下载**。已有组件会复用，下载完成后显示绿色勾勾。下载受限时可按[手动安装说明](docs/runtime.md)放置文件。
+2. 先选 **忠实听写**。允许 Windows 桌面应用访问麦克风，点进记事本正文，用左 Ctrl + 左 Alt 试第一句。此模式无需账号和 API Key。
+3. 需要整理时，切到 **整理**，填入自己的 [DeepSeek API Key](https://platform.deepseek.com/api_keys)，点 **测试连通**。新装已填好端点 `https://api.deepseek.com` 和模型 `deepseek-flash`。测试和整理可能产生 [API 费用](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)。
 
-<p align="center">
-  <img src="docs/media/capsule.gif" alt="录音胶囊：左边取消，右边完成，中间的波形跟随音量变化。">
-</p>
+| 模式 | 写进输入框的内容 | 山谷发送到外部的内容 |
+| --- | --- | --- |
+| 忠实听写 | 尽量保留原话，处理部分口吃、语气词和词典别名 | 无，识别在本机完成 |
+| 整理（默认） | 处理改口、重复和分段，结合当前窗口纠正专名 | 转写、相关候选词和最多 6000 字窗口上下文发送给 DeepSeek API |
 
-在「听写 → 快捷键」可以切换到「按住说话」，松手就结束。录音时按住波形可拖动胶囊，按 <kbd>Esc</kbd> 取消。想再粘贴上一条，按 <kbd>左 Ctrl</kbd> + <kbd>右 Shift</kbd> + <kbd>V</kbd>（可自定义）。
+山谷不把麦克风录音发给 DeepSeek。没有配置 Key 或整理失败时会提示并使用本机结果。处理敏感内容时请选「忠实听写」，并确认其他录音软件已停止。
 
-| 用鼠标开始和结束 | 试试小声说话 |
-| :--- | :--- |
-| ![快速左右晃动鼠标，点击悬浮球开始录音，再点一次完成](docs/media/mouse.gif) | ![轻声测试先测底噪，再显示说话时的电平和两者的差值](docs/media/quiet-voice.gif) |
-| 快速左右或上下大幅晃动鼠标三个来回。点屏幕中央的悬浮球开始说话，再点一次完成，右键取消。 | 在「听写 → 麦克风 → 轻声测试」点「开始」。先安静 2 秒，再用平时的音量轻声说 4 秒，看声音比底噪高出多少。 |
+## 用起来
 
-换到另一个窗口？在结果条里检查、复制这一句。
+- **改一次，记住写法。** 在原输入框里纠正听错的专名。山谷会尝试记住合适的更正，单字和有歧义的改动留在「词典 → 待确认」。在「试一句」里试试 `git hub 和 mark down`。
+- **手离开键盘也能录。** 快速大幅晃动鼠标三个来回，点屏幕中央的球开始，再点完成，右键取消。按住波形可以拖动。
+- **换了窗口也能找回文字。** 焦点变化时查看结果卡。左 Ctrl + 右 Shift + V 可再次粘贴上一条。说话键和按住说话可在「听写 → 快捷键」调整。
+- **看用量。** 在「听写 → 模式 → 洞察」查看听写字数、时长、活跃天数和 DeepSeek 估算费用。实际扣费以服务商账单为准。
 
-## 把 git hub 写成 GitHub
+## 还在用 Typeless
 
-在「词典 → 试一句」输入 `请把 type script 的示例和 mark down 文档发到 git hub。`，就能看到 TypeScript、Markdown 和 GitHub 三处替换。
+山谷可以独立使用。需要保留原有工作习惯时，有两种选择。
 
-![词典用绿色标出 TypeScript、Markdown 和 GitHub](docs/media/dictionary.png)
+- **只导入历史。** 在「听写 → 模式 → 历史记录」点「同步 Typeless」。山谷只读本机已完成的记录，支持搜索、复制。有原音时从原位置播放。不会迁移账号、订阅或个人词典。
+- **两边一起录。** 在「设置 → 关于 → Typeless 协同」选 **隐藏跟录**（平时隐藏 Typeless 录音条、阻止重复粘贴，只让山谷上屏，后台留两份对照）或 **同时显示**（保留两边录音条与输出）。两款程序都运行，设置相同的快捷键和触发方式。稍后在「双录对照」中核对差异，自己选用哪份文字。想并排演示两边结果，可试[两个记事本并排演示](docs/compare.md)。
 
-- **自己的名字和项目名**：在「学词」填入标准写法，也可以补上经常听错的写法。
-- **改过的词自动记住**：听写后，直接在原输入框里纠正拼写。不同次听写里重复出现、读音或拼写相近的英文专名更正可以自动收入。中文和有歧义的改动由你确认。
-- **英文近音纠正**：打开后，山谷会尝试把 `type skript` 改成词典里的 `TypeScript`。这个选项默认关闭。「试一句」用琥珀色标出近音纠正，用绿色标出已知别名。
+跟录默认关闭。Typeless 独立处理录音，可能联网。跟录依赖客户端行为，可能影响其他软件模拟的粘贴，无法保证每次配对或连续天数。详见[限制与关闭方法](docs/privacy.md)。
 
-## 哪些话要整理，由你选
+## 本机数据
 
-| 模式 | 怎么处理 | 用到什么 |
-| :--- | :--- | :--- |
-| 忠实听写 | 尽量保留原话，去掉部分口头语和重复，整理标点，套用词典。 | 本机 Cohere |
-| 自然整理 | 处理改口和断句。参考当前窗口里的术语。 | 本机 Cohere + Qwen |
-| 深度润色 | 把转写和相关词典候选发给你指定的文本 API，音频留在本机。 | 本机 Cohere + 兼容 Chat Completions 的服务 |
+历史和开机自启动默认开启，可在「历史记录 → 记录设置」和「设置 → 关于」关闭。配置、词典和历史在 `%APPDATA%\local.valley.voice\`。API Key 以明文保存在 `config.json`，请勿分享这个文件。山谷历史库不存录音，诊断模式有例外。
 
-**改写一段现成的文字。** 在支持的输入框里选中文字，停留一秒，点「改写」，说「精简成一句话」或「翻译成英文」。改写由本地 Qwen 完成。
-
-**看看哪一步改了你的话。** 在「听写 → 诊断」点「只看下一条」，切到记事本说一句，再回来对照识别原文、规则与词典处理结果、最终结果。支持忠实听写和自然整理。离开卡片或开启满两分钟后，对照自动清除。
-
-<p align="center">
-  <a href="docs/media/local.png"><img src="docs/media/local.png" width="48%" alt="自然整理使用本机的 Cohere 和 Qwen。"></a>
-  <a href="docs/media/comparison.png"><img src="docs/media/comparison.png" width="48%" alt="诊断卡片里的「只看下一条」。"></a>
-</p>
-
-## 安装与首次使用
-
-**系统要求：** Windows 10/11 x64、支持 CUDA 12 的 NVIDIA 显卡和兼容驱动。
-
-1. 从 [v0.1.0-preview.1 发布页](https://github.com/lingcang728/Valley/releases/tag/v0.1.0-preview.1) 下载 `Valley_0.1.0-preview.1_x64-setup.exe` 和 `Valley-Engines.ps1`。校验值见发布页。
-2. 安装山谷，先保持程序退出。在脚本所在目录打开 PowerShell，运行下面的命令安装识别引擎。想同时使用自然整理和选区改写，在命令末尾加 `-Polish`。
-
-   ```powershell
-   .\Valley-Engines.ps1 -Download
-   ```
-
-   如果更改过安装目录，追加 `-InstallDir 'D:\Valley'`，替换为自己的安装路径。也可以[手动放置引擎](docs/runtime.md#已经有文件应该放在哪里)。
-3. 打开山谷，在「设置 → 本地模型」下载需要的模型。允许 Windows 桌面应用访问麦克风，就可以[试第一句](#从记事本试第一句)。
-
-| 模型 | 下载大小 | 用途与版本 |
-| :--- | ---: | :--- |
-| [Cohere Transcribe 2.0](docs/runtime.md#识别模型) | 1.64 GB | 听写必需。2.15B 标准版，采用 `Q8_0` 和编码器前馈层 `Q4_K` 混合量化。 |
-| [Qwen3.5-4B](docs/runtime.md#文字模型) | 2.74 GB | 自然整理和选区改写。Unsloth `Q4_K_M` 版，按需加载。 |
-
-Cohere 从 Hugging Face 下载，Qwen 可选魔搭或 Hugging Face。下载后会校验文件大小和 SHA-256。只安装识别引擎时，请在「听写 → 快捷键」关闭「选中文字后语音改写」。
-
-![在「设置 → 本地模型」查看两个模型的大小和下载源](docs/media/models.png)
-
-关掉设置窗口后山谷会留在系统托盘。右键托盘图标可以退出。已有模型或需要离线部署？见[运行库、模型目录与校验](docs/runtime.md)。
-
-## 从源码安装
-
-按 [Tauri 的 Windows 指南](https://v2.tauri.app/start/prerequisites/) 准备 Microsoft C++ Build Tools、Windows SDK、WebView2 和 Rust 稳定版 MSVC 工具链。另需 [Node.js 24](https://nodejs.org/) 和 [pnpm 11](https://pnpm.io/installation)。
-
-从 GitHub 下载源码，解压后在仓库根目录打开 PowerShell。要同时安装文字引擎，给下面两条 `node` 命令都加上 `--polish`。
-
-```powershell
-node scripts/runtime.mjs --download --engines-only
-node scripts/runtime.mjs --check --engines-only
-Set-Location app
-pnpm install --frozen-lockfile
-pnpm exec tauri build --no-bundle
-```
-
-打开构建输出指向的 `valley.exe`，默认在 `app/src-tauri/target/release/`，然后在「设置 → 本地模型」下载权重。移动程序或自定义构建目录时，请把 `runtime/` 放到程序旁，或设置 `VALLEY_ASSETS`。
-
-## 数据与许可
-
-录音默认不保存为文件。山谷通过 Windows 剪贴板回填文本。开启自动学词后，它还会短暂读取原输入框里的更正。配置和词典保存在本机。可选的 API 密钥以明文保存在本机配置文件中。详见[隐私说明](docs/privacy.md)。
-
-山谷代码采用 [GPL-3.0-only](LICENSE)。[liquid-glass](app/src/components/liquid-glass/LICENSE) 和[改编自 Hex 的部分](docs/licenses/)保留 MIT 许可。模型和运行库遵循[各自的上游许可](docs/runtime.md#第三方许可)。
-
-[参与开发与复现演示](CONTRIBUTING.md) · [反馈问题](https://github.com/lingcang728/Valley/issues)
+[构建和贡献](CONTRIBUTING.md) · [GPL-3.0-only](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES.md)

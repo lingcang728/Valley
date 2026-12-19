@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Valley",
   "mainBinaryName": "valley",
-  "version": "0.1.0-preview.1",
+  "version": "0.1.0-preview.2",
   "identifier": "local.valley.voice",
   "build": {
     "devUrl": "http://localhost:5178",
@@ -45,6 +45,7 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
+      "../../THIRD-PARTY-NOTICES.md": "licenses/THIRD-PARTY-NOTICES.md",
       "../../LICENSE": "licenses/Valley-GPL-3.0.txt",
       "../../docs/licenses/hex-runtime.md": "licenses/hex-runtime.md",
       "../../docs/licenses/hex-vocab.md": "licenses/hex-vocab.md",
