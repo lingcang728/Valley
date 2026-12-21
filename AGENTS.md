@@ -17,7 +17,7 @@
 
 - **顶部导航，三项**：听写 / 词典 / 设置，放在顶栏正中的 `GlassTabs` 里（照 ZeppBridge 的悬浮顶栏）。不要改回左侧侧栏，不要加第四项；新内容进页面里，不占导航位。
   - 听写 = 模式、快捷键、麦克风（含 Relay 和轻声测试）。模式卡右上角进二级页「洞察」和「历史记录」（返回键回卡叠，不占导航位）。
-  - 词典 = 待确认（学词建议 + Typeless 导入待分拣，一张卡）、词条（含学到的、已忽略）、试一句。
+  - 词典 = 待确认（手动添加 + 历史导入待分拣，一张卡，已移除后台自动学词开关）、词条（含收到的、已忽略）、试一句。历史页双录对照支持一键「收词」。
   - 设置 = 胶囊预览、关于。
   - 听写（3 张卡）与词典（3 张卡）是等高垂直居中的卡叠（`app/src/pages/deck.tsx` + `app/src/lib/coverflow.ts`，照搬 ZeppBridge 设置页的 coverflow）：所有卡统一高度、顶底齐平，正中一张正对人，左右紧邻侧转 46°、100% 不透明加同色调遮罩暗化，超过 ±1 格在过首尾接缝前平滑淡隐避免瞬移与露脚；左右拖（卡上除按钮、开关、输入框等控件外任意处横向拖超过 6px 即可翻卡，纵向拖交给列表滚动）/ 滚轮 / ← → / 点侧卡 / 底下玻璃胶囊的箭头翻，首尾相接。**不展开**：所有真玻璃控件常驻挂载，不在翻卡起止时卸载切换静态壳，翻卡零闪烁；换页用 View Transition 只对内容区做约 150ms 淡变（等新页可见玻璃画完再淡出旧页，顶栏实时滑动、不闪白屏）；没有开场动画；翻卡胶囊固定在窗口底部；卡片标题左边不放圆形小图标；卡上文字默认禁选（仅输入框与「试一句」结果可选）。
   - **设置页（2 张卡：胶囊预览、关于）不用卡叠**：直接等高并排居中两列展示（窄屏自动纵向排布），不倾斜、不需要底部翻卡胶囊。
@@ -35,7 +35,7 @@
 - 先读 `docs/decisions.md`（已定的决定）。里面的决定不许擅自推翻，要改先问用户。
 - 修 bug 追到让它发生的那一层，不在表面打补丁。例：快捷键改不了，根因是设置窗口在前台时键盘钩子收不到按键，修法是网页和钩子两路一起录（`app/src/lib/hotkey.ts`），而不是加长超时。
 - 删 > 改 > 加。新加的东西说清楚为什么不能删。
-- 验收要在用户真实入口上做：桌面快捷方式「山谷 Valley」启动的正式版（`app/release/valley.exe`，构建后从 `G:\build_cache\cargo-target\release\valley.exe` 拷入），不是只看 `pnpm dev`。浏览器预览里麦克风和全局热键都不可用，不能拿它证明录音或热键好了。
+- 验收要在用户真实入口上做：运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/valley-ops.ps1 ship` 串行过门禁、构建并拷贝到 `app/release/valley.exe`，核对 `cargo-target`、`app/release/valley.exe`、桌面快捷方式「山谷 Valley」三处 SHA-256 一致且实际进程已启动，不是只看 `pnpm dev`。浏览器预览里麦克风和全局热键都不可用，不能拿它证明录音或热键好了。
 - 收尾分开写：已验证 / 推断 / 没验证。没测过的不要写成“已完成”。
 
 ## 4. 目录
@@ -67,8 +67,10 @@ cd app
 pnpm dev                     # 网页预览 http://localhost:5178（没有麦克风、没有全局热键）
 pnpm build                   # 类型检查 + 打包前端
 pnpm check                   # 词典分拣和别名替换的回归检查
-cd src-tauri && cargo test --release --lib -p valley -p valley-text   # Rust 单测（文本规则、学词差分、防护、分段；两个包都要测）
+cd src-tauri && cargo test --release --lib -p valley -p valley-text   # Rust 单测（文本规则、拼音提示、熔断、分段；两个包都要测）
 python -I ../../eval/golden.py check   # 黄金回放：18 条忠实成品逐字比对（重活，会加载识别模型）
-pnpm exec tauri build --no-bundle # 出 release 版（Cargo 缓存输出在 G:\build_cache\cargo-target\release\valley.exe，构建后拷入 app\release\valley.exe）
+powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 ship   # 串行门禁 + 出正式版 + 三处 SHA-256 核对 + 重启验证
+powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 audit-dict   # 词典脏词体检
+powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 brief   # 近期双录与交付健康摘要
 python -I ../eval/run_eval.py --per-set 150    # 识别评测（重活，单独跑）
 ```
