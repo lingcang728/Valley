@@ -107,9 +107,10 @@ export function CardButton({ size = 'sm', className = '', ...rest }: GlassButton
   return <GlassButton size={size} className={`glass-fallback ${className}`} {...rest} />
 }
 
-/** 主题由玻璃引擎观察和重绘，保持分段控件及其焦点。 */
+/** 按生效主题重建 GlassTabs，确保 GlassLens 始终用新主题的文字色与胶囊色重测，杜绝深切浅出现白字白底。 */
 export function CardTabs<T extends string>(props: GlassTabsProps<T>) {
-  return <GlassTabs {...props} />
+  const theme = useResolvedTheme()
+  return <GlassTabs key={theme} {...props} />
 }
 
 /** 卡片内开关：常驻真实液态玻璃 Switch，不再翻卡卸载导致画布空白闪烁。 */

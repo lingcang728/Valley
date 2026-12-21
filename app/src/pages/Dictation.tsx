@@ -4,6 +4,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { Analytics01Icon, ArrowDown01Icon, Mic01Icon, TransactionHistoryIcon } from '@hugeicons/core-free-icons'
 import { History } from './History'
 import { InsightsPage } from './Insights'
+import { ModelRow } from './ModelsCard'
 import { runPageTransition } from '@/lib/theme'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import {
@@ -31,11 +32,11 @@ const MODE_HELP = `#### 忠实听写
 完全在本机：原话照写，只去掉**嗯、呃**和口吃式重复，词典词自动改对。
 
 #### 整理
-去口水词、处理改口、自动分段，调用你配的文本 API。录音开始时读一遍前台窗口的文字，一起发过去帮它认专名和同音字。**只发文字，语音不出本机。**没配 API 或断网时自动用原话，胶囊上会提示。
+去口水词、处理改口、自动分段。录音时会多次读取前台窗口文字，取最多 6000 字，连同转写和候选词发给 DeepSeek API。**山谷不发送录音。**没填 API Key 或断网时用原话，胶囊上会提示。双录时 Typeless 独立处理语音。
 
 #### 模型
-- 识别：Cohere Transcribe 2，在本机显卡上
-- 整理：你配的文本 API`
+- 识别：Cohere Transcribe 2.0，在本机显卡上
+- 整理：DeepSeek API`
 
 const TRIGGERS = [
   { value: 'toggle', label: '按一下开始，再按结束' },
@@ -44,7 +45,7 @@ const TRIGGERS = [
 
 /** 只在出问题时才挂一个状态：整理模式没配 API。正常的时候什么都不写。 */
 function trouble(mode: Mode, apiReady: boolean): { label: string; tone: Tone } | null {
-  if (mode === 'deep' && !apiReady) return { label: 'API 未配置，暂用原话', tone: 'amber' }
+  if (mode === 'deep' && !apiReady) return { label: '未填 DeepSeek Key，暂用原话', tone: 'amber' }
   return null
 }
 
@@ -75,7 +76,7 @@ function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
 
   useEffect(() => setApi({ base: config.api_base, key: config.api_key, model: config.api_model }), [config.api_base, config.api_key, config.api_model])
 
-  const apiReady = Boolean(api.base.trim() && api.model.trim())
+  const apiReady = Boolean(api.base.trim() && api.model.trim() && api.key.trim())
   const save = () => void patch({ api_base: api.base.trim(), api_key: api.key.trim(), api_model: api.model.trim() })
   const test = async () => {
     save()
@@ -102,20 +103,18 @@ function ModeCard({ open }: { open: (page: 'history' | 'insights') => void }) {
       <CardTabs aria-label="模式" size="lg" options={MODES} value={config.mode} onValueChange={(v) => void patch({ mode: v as Mode })} />
 
       <div className="mt-3">
-        <Row label="识别">
-          <span className="text-body text-ink-2">Cohere Transcribe 2</span>
-        </Row>
+        <ModelRow label="识别" />
         <Row label="整理">
-          <span className="text-body text-ink-2">{config.mode === 'faithful' ? '只去嗯、呃和重复' : '文本 API'}</span>
+          <span className="text-body text-ink-2">{config.mode === 'faithful' ? '只去嗯、呃和重复' : 'DeepSeek API'}</span>
         </Row>
         <Row label="联网">
-          <span className="text-body text-ink-2">{config.mode === 'deep' ? '只发文字' : '不联网'}</span>
+          <span className="text-body text-ink-2">{config.mode === 'deep' ? '转写、候选词和窗口文字' : '不联网'}</span>
         </Row>
       </div>
 
       {config.mode === 'deep' && (
         <div className="well mt-4 grid grid-cols-1 gap-3 px-4 py-4 sm:grid-cols-2">
-          <Field label="端点" className="sm:col-span-2" value={api.base} placeholder="https://api.openai.com/v1" onChange={(base) => setApi({ ...api, base })} onBlur={save} />
+          <Field label="端点" className="sm:col-span-2" value={api.base} placeholder="https://api.deepseek.com" onChange={(base) => setApi({ ...api, base })} onBlur={save} />
           <Field label="API Key" type="password" value={api.key} placeholder="sk-…" onChange={(key) => setApi({ ...api, key })} onBlur={save} />
           <Field label="模型" value={api.model} placeholder="deepseek-flash" onChange={(model) => setApi({ ...api, model })} onBlur={save} />
           <div className="flex items-center justify-between gap-3 sm:col-span-2">
@@ -244,7 +243,6 @@ function toDevices(list: MediaDeviceInfo[]): Device[] {
     .map((d, i) => ({ id: d.deviceId, rawLabel: d.label, name: d.label.replace(/\s*\([^()]*(\([^()]*\))?[^()]*\)\s*$/, '') || `输入设备 ${i + 1}` }))
 }
 
-const isRelay = (d: Device) => /relay|cable\s+output/i.test(d.rawLabel)
 type Phase = 'idle' | 'quiet' | 'speak'
 
 function MicCard() {
@@ -285,7 +283,7 @@ function MicCard() {
       if (token !== generation.current) return
       setDevices(list)
       // 只在进卡片时按设置自动选设备；手动选过就听用户的。
-      const want = auto && (config.pin_relay ? list.find(isRelay) : list.find((d) => d.rawLabel === config.mic))
+      const want = auto && list.find((d) => d.rawLabel === config.mic)
       if (want && want.id !== id) {
         setDeviceId(want.id)
       }
@@ -321,12 +319,12 @@ function MicCard() {
       document.removeEventListener('visibilitychange', sync)
       stop()
     }
-  }, [centered, deviceId, config.pin_relay, config.mic])
+  }, [centered, deviceId, config.mic])
 
   const pick = (id: string) => {
     setDeviceId(id)
     const d = devices.find((x) => x.id === id)
-    void patch({ mic: d?.rawLabel ?? '', ...(!d || !isRelay(d) ? { pin_relay: false } : {}) })
+    void patch({ mic: d?.rawLabel ?? '' })
   }
 
   const runTest = async () => {
@@ -349,7 +347,6 @@ function MicCard() {
   const current = devices.find((d) => d.id === deviceId)
   const fallbackMic = config.mic ? config.mic.replace(/\s*\([^()]*(\([^()]*\))?[^()]*\)\s*$/, '') : '系统默认'
   const shownMic = current?.name ?? fallbackMic
-  const relay = devices.find(isRelay)
   const v = test && verdict(test)
 
   const triggerLabel = (
@@ -381,17 +378,6 @@ function MicCard() {
               </GlassMenuGroup>
             </GlassMenuContent>
           </GlassMenu>
-        </Row>
-        <Row label="固定用 Relay" help={relay ? `已连接「${relay.name}」。开着时插拔后也优先用它，不跳回系统默认。` : '接上名字带 Relay 的麦克风后，开着时总是优先用它，插拔后不跳回系统默认。'}>
-          <CardSwitch
-            checked={config.pin_relay}
-            onChange={(on) => {
-              void patch({ pin_relay: on })
-              if (on && relay) {
-                setDeviceId(relay.id)
-              }
-            }}
-          />
         </Row>
         <Row
           label="轻声测试"

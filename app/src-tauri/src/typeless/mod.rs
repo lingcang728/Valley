@@ -5,17 +5,21 @@
 //! - 只读导入它的历史、读它的录音给历史页播放（`history`）。
 
 mod bar;
+mod demo;
+pub(crate) use demo::Pair;
 pub(crate) mod history;
 
 pub use bar::{active as bar_active, on_change as on_bar};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::config::Config;
+use crate::config::{Config, TypelessMode};
 use crate::win;
 
 /// 说话键和 Typeless 共用：不注册 RegisterHotKey、钩子里也不吞，Typeless 同样收得到。
 static SHARED: AtomicBool = AtomicBool::new(false);
+/// 隐藏 Typeless 原生录音条并拦截其晚到的自动粘贴（仅 `TypelessMode::Shadow` 启用）。
+static HIDE_BAR: AtomicBool = AtomicBool::new(false);
 /// 到这个时刻（`win::now_ms`）之前，别的程序注入的 Ctrl+V 吞掉——Typeless 比山谷晚 5 秒左右才出结果，
 /// 不拦的话你已经发送了它又贴一遍。真人按的 Ctrl+V 不带 LLKHF_INJECTED，山谷自己的带 OURS，都不受影响。
 static PASTE_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -25,16 +29,29 @@ pub fn installed() -> bool {
     history::root().is_ok_and(|d| d.join("typeless.db").exists())
 }
 
-/// Typeless 在后台跟录（用户 2026-12-15 定）：总开关开着、保存听写历史、本机又装了 Typeless 时，
-/// 两边共用说话键，历史页 / 洞察页攒双录对照，山谷拦下 Typeless 晚到的粘贴。
+/// 当前生效的 Typeless 协同模式：未安装 Typeless 时一律视为 Off。
+pub fn active_mode(cfg: &Config) -> TypelessMode {
+    if installed() { cfg.typeless_mode() } else { TypelessMode::Off }
+}
+
+/// 兼容旧调用：是否开启了 Typeless 协同（`Shadow` 或 `Both`）。
 pub fn enabled(cfg: &Config) -> bool {
-    cfg.typeless && cfg.keep_history && installed()
+    active_mode(cfg) != TypelessMode::Off
 }
 
 /// 设置变了以后调用，之后再换键盘钩子的绑定（`win::set_bindings` 会按它重注册热键）。
-pub fn set_shared(on: bool) {
+pub fn set_mode(mode: TypelessMode) {
+    let on = mode != TypelessMode::Off;
+    let hide = mode == TypelessMode::Shadow;
     SHARED.store(on, Ordering::Relaxed);
-    if on { bar::restore(); }
+    HIDE_BAR.store(hide, Ordering::Relaxed);
+    if hide {
+        bar::restore();
+    } else {
+        allow_paste();
+        bar::stop();
+        bar::restore();
+    }
 }
 
 #[inline]
@@ -42,20 +59,46 @@ pub(crate) fn shared() -> bool {
     SHARED.load(Ordering::Relaxed)
 }
 
-/// 山谷开始录音（麦克风已打开）：Typeless 的录音条一撑开就藏。
-pub fn recording_started() {
-    if shared() {
-        bar::hide_until(u64::MAX);
+#[inline]
+pub(crate) fn hiding() -> bool {
+    HIDE_BAR.load(Ordering::Relaxed)
+}
+
+/// 双窗演示在两个指定的记事本窗口同时匹配时自动并排定位；
+/// 普通窗口下按当前协同模式决定是否隐藏 Typeless 录音条（`Shadow` 隐藏，`Both` 保留原样）。
+pub(crate) fn recording_started(pair: Option<Pair>) {
+    if !shared() { return; }
+    if let Some(p) = pair {
+        allow_paste();
+        bar::watch_until(u64::MAX, Some(p.right_x));
+    } else if hiding() {
+        bar::watch_until(u64::MAX, None);
+    } else {
+        allow_paste();
+        bar::stop();
     }
 }
 
-/// 山谷这次录音结束（松键或取消）时调用：从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴，它的录音条也藏到那时。
-pub fn recording_ended(ms: u64) {
-    if shared() {
-        let until = win::now_ms() + ms;
-        PASTE_UNTIL.store(until, Ordering::Relaxed);
-        bar::hide_until(until);
+/// 山谷这次录音结束（松键或取消）时调用：
+/// - `Shadow`（非双窗）：从现在起 `ms` 毫秒内拦 Typeless 的那次粘贴，它的录音条也藏到那时。
+/// - `Both` 或双窗演示：不拦粘贴，双窗时继续保持左右定位，普通窗口不干预 Typeless 录音条。
+pub(crate) fn recording_ended(ms: u64, pair: Option<Pair>) {
+    if !shared() { return; }
+    let until = win::now_ms() + ms;
+    if let Some(p) = pair {
+        arm_paste(until, true);
+        bar::watch_until(until, Some(p.right_x));
+    } else if hiding() {
+        arm_paste(until, false);
+        bar::watch_until(until, None);
+    } else {
+        allow_paste();
+        bar::stop();
     }
+}
+
+fn arm_paste(until: u64, demo: bool) {
+    PASTE_UNTIL.store(if demo { 0 } else { until }, Ordering::Relaxed);
 }
 
 /// 山谷用说话键开始的录音被 × 或 Esc 取消时调用（点按模式）：Typeless 那边还在录——Esc 被山谷吞了，
@@ -93,18 +136,27 @@ mod tests {
 
     #[test]
     fn paste_block_lasts_until_allowed_or_first_paste() {
-        set_shared(true);
         let now = win::now_ms();
-        recording_ended(30_000);
+        arm_paste(now + 30_000, false);
         assert!(swallow_paste(now, true));
         // 吞到一次按下后只再留 0.8 秒吃抬键。
         assert!(swallow_paste(now + 500, false));
         assert!(!swallow_paste(now + 900, true));
-        recording_ended(30_000);
+        arm_paste(now + 30_000, false);
+        arm_paste(now + 30_000, true);
+        assert!(!swallow_paste(now, true));
+        arm_paste(now + 30_000, false);
         allow_paste();
         assert!(!swallow_paste(win::now_ms(), true));
-        set_shared(false);
-        recording_ended(30_000);
+        // Both 模式共用热键但不隐藏也不拦粘贴。
+        set_mode(TypelessMode::Both);
+        assert!(shared() && !hiding());
+        recording_ended(30_000, None);
+        assert!(!swallow_paste(win::now_ms(), true));
+        // Off 模式全关。
+        set_mode(TypelessMode::Off);
+        assert!(!shared() && !hiding());
+        recording_ended(30_000, None);
         assert!(!swallow_paste(win::now_ms(), true));
     }
 }

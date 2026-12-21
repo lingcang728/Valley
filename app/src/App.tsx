@@ -5,7 +5,7 @@ import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
 import { GlassToaster } from '@/components/liquid-glass/glass-toast'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
 import { lessMotion } from '@/lib/motion'
-import { runPageTransition, useTheme, type ThemeChoice } from '@/lib/theme'
+import { runPageTransition, useResolvedTheme, useTheme, type ThemeChoice } from '@/lib/theme'
 import { DictationPage } from '@/pages/Dictation'
 import { DictionaryPage } from '@/pages/Dictionary'
 import { SettingsPage } from '@/pages/Settings'
@@ -58,6 +58,7 @@ export function App() {
   const [page, setPage] = useState<Page>(fromHash)
   const [shown, setShown] = useState<Page>(page)
   const [theme, setTheme] = useTheme()
+  const resolvedTheme = useResolvedTheme()
   const navSeq = useRef(0)
 
   useEffect(() => {
@@ -73,6 +74,12 @@ export function App() {
     afterLensLands(() => { if (seq === navSeq.current) runPageTransition(() => setShown(p)) })
   }
 
+  const pickTheme = (next: ThemeChoice) => {
+    // 正在等待切页落位时如果立刻切换外观，把待切换页面合进同一次主题提交，避免两次过渡互相打断。
+    navSeq.current++
+    setTheme(next, shown !== page ? () => setShown(page) : undefined)
+  }
+
   useEffect(() => {
     const on = () => go(fromHash())
     addEventListener('hashchange', on)
@@ -83,9 +90,14 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <span className="justify-self-start text-[17px] font-semibold tracking-wide">山谷</span>
-        <GlassTabs aria-label="页面" size="md" options={PAGES} value={page} onValueChange={(v) => go(v as Page)} />
-        <GlassTabs aria-label="外观" size="sm" className="justify-self-end" options={THEMES} value={theme} onValueChange={(v) => setTheme(v as ThemeChoice)} />
+        <img
+          src="/valley-icon.svg"
+          alt="山谷 Valley"
+          className="size-9 justify-self-start select-none"
+          draggable={false}
+        />
+        <GlassTabs key={`pages-${resolvedTheme}`} aria-label="页面" size="md" options={PAGES} value={page} onValueChange={(v) => go(v as Page)} />
+        <GlassTabs key={`themes-${resolvedTheme}`} aria-label="外观" size="sm" className="justify-self-end" options={THEMES} value={theme} onValueChange={(v) => pickTheme(v as ThemeChoice)} />
       </header>
 
       <main className="page-stage">

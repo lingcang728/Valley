@@ -7,6 +7,7 @@
 
 pub mod audio;
 pub mod config;
+mod models;
 mod context;
 mod decode;
 pub mod dict;
@@ -149,13 +150,17 @@ fn panel_size(expanded: bool) -> (f64, f64) {
     if expanded { (456., 228.) } else { (324., 76.) }
 }
 
-/// 换说话键、粘贴键，以及是否和 Typeless 共用说话键。
+/// 换说话键、粘贴键，以及与 Typeless 的协同模式。
 fn apply_bindings(cfg: &config::Config) {
-    typeless::set_shared(typeless::enabled(cfg));
+    typeless::set_mode(typeless::active_mode(cfg));
     win::set_bindings(&cfg.talk_keys, &cfg.paste_keys);
 }
 
 fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
+    show_at(app, near, c, None)
+}
+
+fn show_at(app: &AppHandle, near: isize, c: Capsule, left_x: Option<i32>) -> u64 {
     let g = OVERLAY.next();
     #[derive(Clone, Serialize)]
     struct View {
@@ -172,6 +177,7 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
     let keyboard = orb == 0 && matches!(c.state, CapsuleState::Listening | CapsuleState::Working);
     // 极快的第二次点击也要先把原生窗口摆好。处理中保留原拖动 ID。
     let initial = keyboard && c.state == CapsuleState::Listening;
+    if let Some(x) = left_x { place = win::Placement::Split(x); }
     if matches!(c.state, CapsuleState::Error | CapsuleState::Toast | CapsuleState::Card) && OVERLAY.drag() != 0 {
         place = win::Placement::NearOverlay;
     }
@@ -189,7 +195,7 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         CapsuleState::Error | CapsuleState::Toast if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
         CapsuleState::Error => (448.0, 96.0),
         CapsuleState::Toast => (432.0, 88.0),
-        _ if typeless::shared() => CAPSULE_SIZE_TYPELESS,
+        _ if typeless::hiding() && left_x.is_none() => CAPSULE_SIZE_TYPELESS,
         _ => CAPSULE_SIZE,
     };
     let app_ui = app.clone();
@@ -402,6 +408,7 @@ struct Recording {
     busy: Option<win::Busy>,
     started: i64,
     raw_parts: Vec<String>,
+    demo: Option<typeless::Pair>,
     target: isize,
     field: Option<Vec<i32>>,
     from_ball: bool,
@@ -452,6 +459,7 @@ impl Recording {
             busy: Some(win::Busy::hold()),
             started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
             raw_parts: Vec::new(),
+            demo: None,
             target,
             field: None,
             from_ball: false,
@@ -986,9 +994,10 @@ impl Controller {
             show_toast(app, near, "密码框不录入", Duration::from_secs(2));
             return None;
         }
-        if st.cfg.mode == Mode::Deep { st.screen = context::capture(near); }
-        typeless::recording_started();
-        show(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
+        if st.cfg.mode == Mode::Deep && st.cfg.api_ready() { st.screen = context::capture(near); }
+        if !from_ball && typeless::shared() { st.demo = typeless::Pair::detect(near); }
+        typeless::recording_started(st.demo);
+        show_at(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() }, st.demo.map(|p| p.left_x));
         st.field = field;
         st.from_ball = from_ball;
         st.diag = st.cfg.keep_history && diag_dir(app).is_some();
@@ -1002,7 +1011,7 @@ impl Controller {
     fn cancel(&mut self, by_user: bool) {
         let Some(st) = self.recording.take() else { return };
         st.screen.stop();
-        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10, None);
         if by_user && !st.from_ball && st.cfg.trigger == Trigger::Toggle {
             typeless::stop_recording(st.cfg.talk_keys.clone());
         }
@@ -1029,10 +1038,23 @@ impl Controller {
             polished.guard_reasons.clear();
         }
         let t_deliver = Instant::now();
-        let (how, focus) = deliver_final(
-            &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
-            st.cfg.learn, st.field.as_deref(), st.from_ball,
-        );
+        let (how, focus) = if let Some(pair) = st.demo {
+            if pair.insert(&polished.text) {
+                if polished.toast.is_empty() { hide(&self.app); }
+                else { show_toast(&self.app, st.target, &polished.toast, Duration::from_millis(2500)); }
+                ("demo:left", "Notepad".into())
+            } else {
+                show(&self.app, st.target, Capsule {
+                    state: CapsuleState::Card, text: polished.text.clone(), note: "左侧记事本写入未确认，请检查".into(),
+                });
+                ("card:demo", "Notepad".into())
+            }
+        } else {
+            deliver_final(
+                &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
+                st.cfg.learn, st.field.as_deref(), st.from_ball,
+            )
+        };
         // 交付完就算处理完，后面写历史和日志时热键、悬浮球、Typeless 同步已经可以用。
         st.busy = None;
         if how == "blocked:password" { return; }
@@ -1047,7 +1069,7 @@ impl Controller {
         win::swallow_alt_menu_if_held();
         st.screen.stop();
         // Typeless 在后台跟录：它的结果晚几秒才到，拦下它那次粘贴（长录音它更慢，多给些时间）。
-        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10, st.demo);
         log_keys(app, "结束");
         let held = released.saturating_duration_since(st.t0);
         win::return_overlay_focus(st.target);
@@ -1167,7 +1189,7 @@ impl Controller {
             let api = st.cfg.deep_api();
             // 屏幕文字一起发给 DeepSeek 纠错（2026-12-15 A/B 差别很大）。短句松键时后台可能还没读完，最多再等 400 ms。
             let until = Instant::now() + Duration::from_millis(400);
-            while st.screen.get().is_none() && Instant::now() < until {
+            while api.ready() && st.screen.get().is_none() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
             // 屏幕长了按和这次口述的相关度挑行（valley_text::screen::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
@@ -1320,6 +1342,7 @@ struct AppInfo {
     version: &'static str,
     rev: &'static str,
     diag: bool,
+    typeless_installed: bool,
 }
 
 #[tauri::command]
@@ -1328,7 +1351,29 @@ fn get_app_info(app: AppHandle) -> AppInfo {
         version: env!("CARGO_PKG_VERSION"),
         rev: env!("VALLEY_GIT_REV"),
         diag: diag_dir(&app).is_some(),
+        typeless_installed: typeless::installed(),
     }
+}
+
+#[tauri::command]
+fn set_diagnostic(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let dir = app.path().app_log_dir().map_err(|e| format!("无法定位日志目录：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建日志目录：{e}"))?;
+    let flag = dir.join("diag.on");
+    if enabled {
+        if !flag.exists() {
+            std::fs::write(&flag, b"").map_err(|e| format!("开启诊断失败：{e}"))?;
+        }
+    } else {
+        for name in ["diag.on", "diag-last.wav", "diag-last.json"] {
+            match std::fs::remove_file(dir.join(name)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("关闭诊断失败：{e}")),
+            }
+        }
+    }
+    Ok(diag_dir(&app).is_some())
 }
 
 #[tauri::command]
@@ -1351,7 +1396,8 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
         if cfg.autostart != previous.autostart { win::set_autostart(cfg.autostart); }
         if previous.learn && !cfg.learn { learn::cancel_watch(); }
         if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys
-            || cfg.keep_history != previous.keep_history || cfg.typeless != previous.typeless {
+            || cfg.keep_history != previous.keep_history || cfg.typeless != previous.typeless
+            || cfg.typeless_mode() != previous.typeless_mode() {
             apply_bindings(&cfg);
         }
         if cfg.talk_keys != previous.talk_keys || cfg.trigger != previous.trigger {
@@ -1509,12 +1555,17 @@ pub fn run() {
             history::history_delete,
             history::history_sync,
             get_app_info,
+            set_diagnostic,
             get_config,
             set_config,
             capture_hotkey,
             cancel_capture,
             test_polish_api,
             get_decisions,
+            models::model_status,
+            models::download_model,
+            models::cancel_model_download,
+            models::install_engine,
             preview_dictionary,
             set_dictionary,
             get_learned,
@@ -1537,6 +1588,7 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("local.valley.voice"));
+            if let Ok(local) = app.path().app_local_data_dir() { models::init(local); }
             config::init(data_dir);
             if let Err(e) = config::ensure_identity() {
                 eprintln!("{e}");

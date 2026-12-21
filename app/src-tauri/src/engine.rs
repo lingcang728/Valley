@@ -46,7 +46,7 @@ pub fn default_paths() -> (PathBuf, PathBuf) {
     let pick = |set: &str, default: PathBuf| if set.trim().is_empty() { default } else { PathBuf::from(set.trim()) };
     (
         pick(&cfg.asr_runtime, base.join("transcribe-native-windows-x86_64-cuda")),
-        pick(&cfg.asr_model, base.join("models").join("cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf")),
+        if cfg.asr_model.trim().is_empty() { crate::models::Model::Asr.path() } else { PathBuf::from(cfg.asr_model.trim()) },
     )
 }
 

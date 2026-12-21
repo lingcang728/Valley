@@ -4468,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "valley"
-version = "0.1.0"
+version = "0.1.0-preview.2"
 dependencies = [
  "arboard",
  "cpal",
@@ -4480,9 +4480,11 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "tempfile",
  "unicode-normalization",
  "ureq",
  "valley-text",

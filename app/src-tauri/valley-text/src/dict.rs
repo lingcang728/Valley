@@ -209,7 +209,85 @@ impl<'a> AsciiProbe<'a> {
     }
 }
 
-fn extract_latin_probes(text: &str) -> Vec<String> {
+/// 常见高频普通英文词（严格字典序，供 binary_search）：
+/// 1) 音近召回 `candidates_for` 跳过这些单探针（双词组合如 `cloudcode`/`liquidclass` 仍保留），
+///    避免 `Cloud Drive` 召回 `Claude`、`Eagle Light` 召回 `Alight`、英文口语拖出大量无关词典项；
+/// 2) 学词 `learn.rs` 复用它，避免把常见英文词（如 `head`、`ultra`）一次就自动学成全局硬替换。
+/// 注意：刻意不收录常见专名误听词（如 `tablet`/`template`/`typescript`/`class`/`grass`/`aligned`/`file`/`fire`/`hour`/`market`/`cookie`/`zebra`）。
+const COMMON_EN_WORDS: &[&str] = &[
+    "about", "above", "across", "actually", "after", "again", "against", "agree",
+    "allow", "almost", "along", "already", "also", "always", "among", "another",
+    "anything", "around", "audio", "available", "back", "base", "basically", "because",
+    "become", "been", "before", "behind", "being", "below", "best", "better",
+    "between", "beyond", "both", "branch", "bring", "build", "button", "cache",
+    "call", "campus", "cannot", "cant", "change", "chat", "check", "clean",
+    "clear", "click", "client", "close", "cloud", "colleague", "colleagues", "color",
+    "come", "commit", "common", "communicate", "communication", "complete", "config", "consider",
+    "considered", "constraint", "constraints", "content", "continue", "copy", "core", "could",
+    "count", "create", "currently", "custom", "data", "debug", "default", "delete",
+    "describe", "design", "designing", "detail", "developer", "development", "different", "direct",
+    "directly", "discover", "discuss", "does", "done", "dont", "down", "download",
+    "drive", "during", "each", "early", "easily", "easy", "edit", "either",
+    "empty", "enough", "ensure", "error", "especially", "even", "every", "everyone",
+    "exactly", "example", "expect", "expectation", "expectations", "export", "fake", "fast",
+    "feature", "feel", "filter", "final", "finally", "find", "fine", "first",
+    "folder", "follow", "format", "forward", "four", "fourth", "free", "from",
+    "full", "function", "generally", "give", "going", "good", "great", "group",
+    "grow", "hard", "hasn", "have", "having", "head", "help", "here",
+    "high", "highlight", "history", "hook", "however", "image", "implication", "implications",
+    "import", "important", "improve", "include", "increase", "index", "info", "input",
+    "inside", "install", "instead", "into", "invite", "issue", "issues", "junior",
+    "just", "keep", "kill", "kind", "know", "large", "last", "late",
+    "later", "lead", "learn", "leave", "level", "light", "like", "limit",
+    "line", "link", "live", "local", "long", "look", "lose", "love",
+    "main", "make", "manage", "manual", "many", "match", "maybe", "mean",
+    "means", "meet", "meeting", "meetings", "memory", "merge", "message", "method",
+    "might", "minute", "misunderstanding", "mode", "model", "month", "more", "moreover",
+    "most", "move", "much", "music", "must", "name", "native", "need",
+    "neither", "network", "never", "next", "nice", "none", "normal", "normally",
+    "note", "nothing", "notice", "noticed", "number", "object", "offer", "often",
+    "okay", "only", "open", "opinion", "opinions", "option", "options", "order",
+    "organize", "other", "otherwise", "output", "outside", "over", "package", "page",
+    "paper", "parse", "part", "path", "people", "photo", "ping", "place",
+    "plan", "please", "plus", "point", "possible", "pretty", "print", "private",
+    "probably", "problem", "process", "progress", "project", "prompt", "provide", "public",
+    "pull", "push", "quality", "query", "question", "questions", "quickly", "quite",
+    "range", "rather", "reach", "read", "real", "really", "reasonable", "recently",
+    "record", "refresh", "release", "reload", "remain", "remember", "remote", "remove",
+    "report", "request", "reset", "response", "result", "review", "right", "risk",
+    "risks", "route", "rule", "rules", "said", "same", "save", "score",
+    "screen", "script", "search", "second", "section", "send", "serve", "server",
+    "session", "setting", "shall", "short", "should", "show", "side", "sides",
+    "simple", "simply", "since", "single", "site", "size", "slow", "slowly",
+    "small", "solve", "some", "someone", "something", "sometimes", "sorry", "source",
+    "speak", "specific", "spend", "stand", "star", "start", "state", "status",
+    "stay", "step", "still", "stop", "store", "string", "study", "style",
+    "such", "summary", "support", "sure", "sync", "system", "table", "take",
+    "talk", "target", "task", "tasks", "team", "teammate", "teammates", "tell",
+    "test", "text", "than", "thank", "thanks", "that", "thats", "their",
+    "them", "then", "there", "therefore", "these", "they", "thing", "things",
+    "think", "third", "this", "those", "though", "thread", "three", "through",
+    "time", "title", "today", "together", "token", "tool", "tools", "total",
+    "totally", "toward", "towards", "trace", "true", "turn", "ultra", "under",
+    "understand", "unreasonable", "until", "update", "upload", "used", "user", "using",
+    "usually", "value", "version", "very", "video", "view", "voice", "wait",
+    "walk", "want", "watch", "weather", "week", "well", "were", "what",
+    "when", "where", "whether", "which", "while", "will", "window", "with",
+    "within", "without", "wont", "word", "words", "work", "workload", "world",
+    "would", "write", "wrong", "yeah", "year", "years", "your", "youre",
+];
+
+/// 判断纯英文词是否为常见普通词（不分大小写；用于跳过音近误召回与防学词误杀）。
+pub fn is_common_english_word(word: &str) -> bool {
+    let trimmed = word.trim();
+    if trimmed.len() < 3 || !trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    COMMON_EN_WORDS.binary_search(&lower.as_str()).is_ok()
+}
+
+fn extract_latin_probes(text: &str) -> Vec<(String, bool)> {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
@@ -226,12 +304,12 @@ fn extract_latin_probes(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     for i in 0..words.len() {
         if words[i].len() >= 3 && seen.insert(words[i].clone()) {
-            probes.push(words[i].clone());
+            probes.push((words[i].clone(), false));
         }
         if i + 1 < words.len() {
             let pair = format!("{}{}", words[i], words[i + 1]);
             if pair.len() >= 4 && pair.len() <= 24 && seen.insert(pair.clone()) {
-                probes.push(pair);
+                probes.push((pair, true));
             }
         }
     }
@@ -342,7 +420,17 @@ impl Matcher {
             return Vec::new();
         }
         let mut scores = vec![0.0f32; self.phonetic_terms.len()];
-        for probe in &probes {
+        for (probe, is_pair) in &probes {
+            // 1) 单个常见普通英文词不做音近召回（防 `Cloud Drive` 拖出 `Claude`、`Eagle Light` 拖出 `Alight`）；
+            //    双词组合探针（如 `cloudcode`、`liquidclass`）照常参与。
+            if !*is_pair && is_common_english_word(probe) {
+                continue;
+            }
+            // 2) 原文已经精确命中词典里的标准写法（如 `OpenCode`、`DeepSeek`），
+            //    不再拿它去做模糊匹配拖出无关亲戚词（`OpenBot`、`OpenClaw`、`DeepSWE`）。
+            if self.canonicals.contains(probe.as_str()) {
+                continue;
+            }
             let psk = phonetic_skeleton(probe);
             let probe_has_digit = probe.bytes().any(|b| b.is_ascii_digit());
             let spelling = AsciiProbe::new(probe);
@@ -350,7 +438,7 @@ impl Matcher {
             for (term, best) in self.phonetic_terms.iter().zip(&mut scores) {
                 let len_max = probe.len().max(term.compact.len()) as f32;
                 let len_diff = probe.len().abs_diff(term.compact.len());
-                if *best >= 1.0 || (len_diff > 4 && len_diff as f32 / len_max > 0.45) {
+                if *best >= 1.0 || len_diff > 4 || len_diff as f32 / len_max > 0.35 {
                     continue;
                 }
                 // 纯英文探针（如 tablet）不召回带数字版本号的型号词（如 Fable 5 / DeepSeek V4）。
@@ -364,6 +452,10 @@ impl Matcher {
                 let sk_sim = 1.0 - sk_edit as f32 / sk_max;
                 let same_head = probe.as_bytes().first() == term.compact.as_bytes().first();
                 let same_sk_head = psk.as_bytes().first() == term.skeleton.as_bytes().first();
+                // 短词（<=5 字母）跨首读音骨架不允许模糊召回，防止 `light→Alight`、`work→Hark` 这类硬凑。
+                if (probe.len() <= 5 || term.compact.len() <= 5) && !same_sk_head {
+                    continue;
+                }
                 let strong_spelling = sim >= 0.62 && (sk_edit <= 1 || (sk_sim >= 0.50 && same_sk_head));
                 let strong_sound = term.skeleton.len() >= 3
                     && psk.len() >= 3
@@ -736,6 +828,44 @@ mod tests {
         assert!(cands.contains(&"VioRelay".to_string()), "cands={cands:?}");
         assert!(cands.contains(&"Liquid Glass".to_string()), "cands={cands:?}");
         assert!(!cands.contains(&"Antigravity".to_string()), "unrelated term should not be recalled");
+    }
+
+    #[test]
+    fn common_en_list_is_sorted_and_blocks_false_recalls() {
+        assert!(COMMON_EN_WORDS.windows(2).all(|w| w[0] < w[1]), "COMMON_EN_WORDS must stay strictly sorted");
+        let entries = vec![
+            AliasEntry { canonical: "Claude".into(), aliases: vec![] },
+            AliasEntry { canonical: "Claude Code".into(), aliases: vec![] },
+            AliasEntry { canonical: "Alight".into(), aliases: vec![] },
+            AliasEntry { canonical: "OpenCode".into(), aliases: vec![] },
+            AliasEntry { canonical: "OpenBot".into(), aliases: vec![] },
+            AliasEntry { canonical: "OpenClaw".into(), aliases: vec![] },
+            AliasEntry { canonical: "DeepSeek".into(), aliases: vec![] },
+            AliasEntry { canonical: "DeepSWE".into(), aliases: vec![] },
+            AliasEntry { canonical: "Hark".into(), aliases: vec![] },
+            AliasEntry { canonical: "Lite".into(), aliases: vec![] },
+            AliasEntry { canonical: "Manus".into(), aliases: vec![] },
+            AliasEntry { canonical: "Canto".into(), aliases: vec![] },
+            AliasEntry { canonical: "WorkBuddy".into(), aliases: vec![] },
+            AliasEntry { canonical: "Liquid Glass".into(), aliases: vec![] },
+        ];
+        let m = Matcher::build(&entries);
+        // 真实线上翻车 #1：Cloud Drive 不应召回 Claude
+        assert!(!m.candidates_for("帮我卸载电脑上的 Cloud Drive", 10).contains(&"Claude".to_string()));
+        // 真实线上翻车 #2：Eagle Light 不应召回 Alight
+        assert!(!m.candidates_for("为我讲解一下 Eagle Light 是什么浏览器", 10).contains(&"Alight".to_string()));
+        // 真实线上翻车 #3：已精确命中的 OpenCode / DeepSeek 不应拖出无关亲戚词
+        let oc = m.candidates_for("打开 OpenCode 对比 DeepSeek", 10);
+        for noise in ["OpenBot", "OpenClaw", "DeepSWE"] {
+            assert!(!oc.contains(&noise.to_string()), "unexpected noise {noise} in {oc:?}");
+        }
+        // 真实线上翻车 #4：普通英文口语不应召回 Lite / Manus / Canto / Hark / WorkBuddy
+        let en = m.candidates_for("Because people arrive late which means we cant work on this workload", 10);
+        assert!(en.is_empty(), "expected no noise for plain English, got {en:?}");
+        // 正例不能丢：双词组合 Cloud Code 仍召回 Claude Code；Aligned 仍召回 Alight；Liquid Class 仍召回 Liquid Glass
+        assert!(m.candidates_for("用 cloud code 写代码", 10).contains(&"Claude Code".to_string()));
+        assert!(m.candidates_for("这个 Aligned 应用不错", 10).contains(&"Alight".to_string()));
+        assert!(m.candidates_for("看看 liquid class 效果", 10).contains(&"Liquid Glass".to_string()));
     }
 
     #[test]

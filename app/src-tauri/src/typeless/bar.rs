@@ -3,7 +3,7 @@
 //! 山谷录音和等它结果的这段时间把这个窗口藏起来，它回到空闲大小再还原。
 //! 2026-12-16 实测：藏起来以后它照常录完、照常往历史库写记录，也不会自己再显示出来。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetWindowRect, IsWindow, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOWNOACTIVATE,
+    SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
 use crate::win;
@@ -18,6 +19,8 @@ use crate::win;
 /// 到这个时刻（`win::now_ms`）之前，Typeless 的条一撑开就藏。录音期间是 `u64::MAX`。
 static HIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static WATCHING: AtomicBool = AtomicBool::new(false);
+const HIDDEN: i32 = i32::MIN;
+static DEMO_X: AtomicI32 = AtomicI32::new(HIDDEN);
 /// 藏着的这段时间 Typeless 在录或在整理：胶囊左边的小球跟着它。
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SINK: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
@@ -78,7 +81,12 @@ pub(super) fn restore() {
     }
 }
 
-pub(super) fn hide_until(until: u64) {
+pub(super) fn stop() {
+    HIDE_UNTIL.store(0, Ordering::Release);
+}
+
+pub(super) fn watch_until(until: u64, right_x: Option<i32>) {
+    DEMO_X.store(right_x.unwrap_or(HIDDEN), Ordering::Release);
     HIDE_UNTIL.store(until, Ordering::Release);
     if !WATCHING.swap(true, Ordering::AcqRel)
         && std::thread::Builder::new().name("typeless-bar".into()).spawn(watch).is_err() {
@@ -90,7 +98,9 @@ fn watch() {
     let mut hwnd = 0isize;
     let mut hidden = false;
     loop {
-        let hiding = win::now_ms() < HIDE_UNTIL.load(Ordering::Acquire);
+        let watching = win::now_ms() < HIDE_UNTIL.load(Ordering::Acquire);
+        let x = DEMO_X.load(Ordering::Acquire);
+        let hiding = watching && x == HIDDEN;
         let mut state = if hwnd != 0 { probe(hwnd) } else { None };
         if state.is_none() {
             hwnd = find().unwrap_or(0);
@@ -99,7 +109,19 @@ fn watch() {
         }
         let (visible, busy) = state.unwrap_or((false, false));
         let h = HWND(hwnd as _);
-        if hiding && busy && visible {
+        if watching && !hiding && busy && visible {
+            // 只平移录音中的原生条。空闲小窗由 Typeless 自己管理。
+            unsafe {
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_ok() {
+                    let left = x - (r.right - r.left) / 2;
+                    if (left - r.left).abs() > 1 {
+                        let _ = SetWindowPos(h, None, left, r.top, 0, 0,
+                            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                    }
+                }
+            }
+        } else if hiding && busy && visible {
             unsafe { let _ = ShowWindowAsync(h, SW_HIDE); }
             hidden = true;
         } else if hidden && (!busy || !hiding) {
@@ -108,7 +130,7 @@ fn watch() {
             hidden = false;
         }
         set_active(hiding && busy);
-        if !hiding && !hidden {
+        if !watching && !hidden {
             WATCHING.store(false, Ordering::Release);
             // 刚好又开始一段录音：那边的 hide_until 看到 WATCHING 还是 true 就没起新线程，这里接着看。
             if win::now_ms() >= HIDE_UNTIL.load(Ordering::Acquire) || WATCHING.swap(true, Ordering::AcqRel) {

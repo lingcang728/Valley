@@ -96,6 +96,7 @@ interface EntryMeta {
 // 「双录对照」要等 Typeless 写完库、20 秒一轮的同步配上对才出现，不适合当默认。
 const filters = [
   { value: 'valley', label: '山谷全部' },
+  { value: 'typeless', label: 'Typeless' },
   { value: 'pairs', label: '双录对照' },
   { value: 'issues', label: '需关注' },
 ] as const
@@ -104,6 +105,9 @@ const kinds: Record<string, string> = {
   faithful: '忠实听写',
   tidy: '本地整理（已停用）',
   deep: '整理',
+  voice_transcript: '听写',
+  voice_translation: '翻译',
+  voice_command: '指令',
 }
 
 const verdictTone: Record<VerdictTag, Tone> = {
@@ -115,17 +119,20 @@ const verdictTone: Record<VerdictTag, Tone> = {
 }
 
 const HISTORY_HELP = `#### 数据与存储
-山谷只保存文字与全链路诊断信息，不保存音频文件。双录配对后直接只读本机 Typeless 录音用于播放与下载。
+山谷历史库保存文字和诊断信息。点「同步 Typeless」只读导入本机已完成的历史，在「Typeless」查看。原音仍由 Typeless 管理，删除山谷内的副本不影响原记录。
+
+#### 双窗演示
+在「设置 → Typeless 协同」选「隐藏跟录」或「同时显示」，两边使用同一说话键和触发方式。用记事本分别打开两个空文件，左侧「山谷 Valley.txt」，右侧「Typeless.txt」。点右侧正文再按说话键。两条录音条同时可见时，山谷写左边，Typeless 写右边。每轮先清空两边。
 
 #### 归因标签
-- **润色改偏**：原始识别比终稿更接近参考稿，说明润色改坏了。
+- **整理差异**：原始识别比终稿更接近另一份文字。两份文字都可能有错，判断时请核对原话。
 - **护栏退回**：润色被护栏拦截退回原文。
 - **识别差异**：核心词与参考稿差异较大，常见于专名漏词或轻声误听。
 - **风格差异**：核心词都在，只是 Typeless 做了更大幅度精简或分段。
 - **基本一致**：两边文本高度吻合。
 
 #### 给 Agent 排查
-点右上角**复制给 Agent**可一键导出近期诊断摘要；全量 1 万余条 Typeless 存量语料留在底层库中，不在此处分页铺开，供离线脚本和 Agent 直接读取。`
+点**复制给 Agent**会把近期诊断和听写内容放到剪贴板。分享前请先检查隐私。`
 
 const day = (ms: number) => new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })
 const clock = (ms: number) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
@@ -208,11 +215,11 @@ function SummaryBar({ s, onPickIssues }: { s: Summary; onPickIssues: () => void 
           <strong className={issues ? 'font-semibold text-danger' : 'font-semibold text-brand-strong'}>{issues}</strong>
         </span>
       </CardButton>
-      <span className="text-muted">润色改偏 <strong className="font-medium text-ink-2">{s.polish_drift}</strong></span>
+      <span className="text-muted">整理差异 <strong className="font-medium text-ink-2">{s.polish_drift}</strong></span>
       <span className="text-muted">护栏退回 <strong className="font-medium text-ink-2">{s.guard_fallback}</strong></span>
       <span className="text-muted">识别差异 <strong className="font-medium text-ink-2">{s.asr_gap}</strong></span>
       <span className="text-muted">风格差异 <strong className="font-medium text-ink-2">{s.style_diff}</strong></span>
-      <span className="ml-auto text-meta text-muted">语料库 {s.typeless_corpus.toLocaleString()}</span>
+      <span className="ml-auto text-meta text-muted">Typeless 历史 {s.typeless_corpus.toLocaleString()}</span>
     </div>
   )
 }
@@ -259,7 +266,8 @@ function EntryCard({
 
   const meta = useMemo(() => parseMeta(e.meta_json), [e.meta_json])
   const usage = meta?.deep_usage ?? null
-  const audioId = e.other && e.other_audio ? e.other : ''
+  const imported = e.source === 'typeless'
+  const audioId = e.other_audio ? (imported ? e.id : e.other ?? '') : ''
   const playing = Boolean(audioId && player.playing === audioId)
 
   return (
@@ -270,10 +278,10 @@ function EntryCard({
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-hint font-semibold text-brand-strong">山谷</span>
+          <span className="text-hint font-semibold text-brand-strong">{imported ? 'Typeless' : '山谷'}</span>
           <span className="text-meta text-muted">{kinds[e.kind] ?? e.kind}</span>
           {e.verdict && <Tag tone={verdictTone[e.verdict.tag]}>{e.verdict.label}</Tag>}
-          {!e.other && <Tag>未配对</Tag>}
+          {!imported && !e.other && <Tag>未配对</Tag>}
           {usage && (
             <span title={usageDetail(usage)}>
               <Tag tone="blue">
@@ -283,7 +291,7 @@ function EntryCard({
           )}
           <div className="ml-auto flex gap-1.5">
             {e.body && (
-              <CardButton className={iconStyle} material="tinted" aria-label="复制山谷文字" title="复制山谷文字" onClick={() => copy(e.body)}>
+              <CardButton className={iconStyle} material="tinted" aria-label="复制这条文字" title="复制这条文字" onClick={() => copy(e.body)}>
                 <HugeiconsIcon icon={Copy01Icon} />
               </CardButton>
             )}
@@ -418,7 +426,7 @@ function EntryCard({
 }
 
 export function History({ back }: { back: () => void }) {
-  const [filter, setFilter] = useState<'pairs' | 'issues' | 'valley'>('valley')
+  const [filter, setFilter] = useState<(typeof filters)[number]['value']>('valley')
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
   const [data, setData] = useState<Page>()
@@ -473,6 +481,9 @@ export function History({ back }: { back: () => void }) {
     try {
       const count = await invoke<number>('history_sync')
       toast(count ? '已同步 ' + count + ' 条 Typeless 记录' : 'Typeless 记录已是最新')
+      setFilter('typeless')
+      setQuery('')
+      setPage(0)
       refresh()
     } catch (e) { warn(e) }
   }
@@ -531,7 +542,7 @@ export function History({ back }: { back: () => void }) {
           aria-label="历史视角"
           options={filters}
           value={filter}
-          onValueChange={v => { setFilter(v as 'pairs' | 'issues' | 'valley'); setPage(0) }}
+          onValueChange={v => { setFilter(v as (typeof filters)[number]['value']); setPage(0) }}
         />
         <GlassInput
           className="w-48"
@@ -559,8 +570,8 @@ export function History({ back }: { back: () => void }) {
                 : filter === 'issues'
                   ? '近期双录里没有需要关注的异常差异'
                   : filter === 'pairs'
-                    ? '开启「Typeless 当老师」后，这里会自动展示与 Typeless 的对照'
-                    : '还没有山谷听写记录'}
+                    ? '在「设置 → Typeless 协同」开启跟录后，共用说话键录制并等待配对'
+                    : filter === 'typeless' ? '点「同步 Typeless」导入这台电脑上的听写历史' : '还没有山谷听写记录'}
           </div>
         )}
         {data?.items.map((e, i, rows) => (

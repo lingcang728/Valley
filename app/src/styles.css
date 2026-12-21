@@ -302,11 +302,11 @@ html[data-theme-transition]::view-transition-old(root),
 html[data-page-transition]::view-transition-old(page) {
   z-index: 2;
   mix-blend-mode: normal;
-  animation: valley-fade-old 112ms ease-out 38ms both;
+  animation: valley-fade-old 112ms ease-out 16ms both;
 }
 html[data-theme-transition]::view-transition-old(root) {
-  animation-duration: 160ms;
-  animation-delay: 40ms;
+  animation-duration: 150ms;
+  animation-delay: 16ms;
 }
 html[data-wait-glass][data-theme-transition]::view-transition-old(root),
 html[data-wait-glass][data-page-transition]::view-transition-old(page) {

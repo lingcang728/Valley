@@ -191,6 +191,11 @@ fn import_reads_metadata_only_and_serves_audio_from_recordings_dir() -> Result<(
     let mut db = fixture()?;
     assert_eq!(typeless::import(&mut db, &root, true)?, 1);
     assert_eq!(typeless::import(&mut db, &root, false)?, 0);
+    let imported = list(&db, "typeless", "词", 0)?;
+    assert_eq!(imported.total, 1);
+    assert_eq!(imported.items[0].source, "typeless");
+    assert!(imported.items[0].other_audio);
+    assert!(imported.items[0].reference.is_none());
     let page = list(&db, "pairs", "", 0)?;
     assert_eq!(page.total, 1);
     assert!(page.items[0].other_audio);

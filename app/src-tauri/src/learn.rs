@@ -487,6 +487,8 @@ fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Res
                 || word.contains(['\n', '。', '，', '！', '？', ',', '!', '?']) { return None; }
         }
         if wrong.chars().count() == 1 || right.chars().count() == 1 { auto = false; }
+        // 纯数字/时间（如 24 → 2 sol）或常见高频英文词（如 head → have、Ultra → Astra）绝不自动生效为全局硬替换，进待确认。
+        if is_num_or_time_only(&wrong) || valley_text::dict::is_common_english_word(&wrong) { auto = false; }
         // 纯中文、两边字数差 2 个以上（「报了个诊断 → 误杀」）多半是改意思而不是听错，进待确认（用户 2026-12-15 定）。
         let han_only = |w: &str| w.chars().any(is_han) && !w.chars().any(|c| c.is_ascii_alphabetic());
         if han_only(&wrong) && han_only(&right) && wrong.chars().count().abs_diff(right.chars().count()) >= 2 { auto = false; }
@@ -664,5 +666,12 @@ mod tests {
         assert_eq!((meaning[0].wrong.as_str(), meaning[0].right.as_str(), meaning[0].auto), ("报了个诊断", "误杀", false));
         assert!(super::corrections("调一下精神测试", "", "", "调一下轻声测试")[0].auto);
         assert!(super::corrections("发给千问模型", "", "", "发给 Qwen 模型")[0].auto);
+        // 纯数字（24 → 2 sol）和常见高频英文词（head → have、Ultra → Astra）绝不自动生效为全局硬替换，进待确认。
+        let num = super::corrections("用24跑这个任务", "", "", "用2 sol跑这个任务");
+        assert_eq!((num[0].wrong.as_str(), num[0].right.as_str(), num[0].auto), ("24", "2 sol", false));
+        let common_en = super::corrections("小米 13 Ultra 手机", "", "", "小米 13 Astra 手机");
+        assert_eq!((common_en[0].wrong.as_str(), common_en[0].right.as_str(), common_en[0].auto), ("Ultra", "Astra", false));
+        let head = super::corrections("check the head file", "", "", "check the have file");
+        assert_eq!((head[0].wrong.as_str(), head[0].right.as_str(), head[0].auto), ("head", "have", false));
     }
 }

@@ -272,7 +272,7 @@ pub(crate) fn classify_pair(
         && norm_chars(base) != norm_chars(body)
         && ((sim_body + 0.04 < sim_base) || (sim_body <= sim_base && cov_body + 0.06 < cov_base))
     {
-        ("polish_drift", "润色改偏", true)
+        ("polish_drift", "整理差异", true)
     } else if fallback && (sim_body < 0.88 || fallback_hurt) {
         ("guard_fallback", "护栏退回", true)
     } else if sim_body >= 0.88 || (cov_body >= 0.92 && sim_body >= 0.80) {
@@ -469,7 +469,7 @@ fn list(db: &Connection, filter: &str, query: &str, page: u32) -> Result<Page> {
         let items = tx
             .prepare(&format!(
                 "SELECT e.id,e.source,e.kind,e.started,e.ms,e.body,e.raw,e.draft,e.meta_json,
-                t.id,t.body,coalesce(t.has_audio,0) {from}
+                t.id,t.body,coalesce(t.has_audio,e.has_audio,0) {from}
                 ORDER BY e.started DESC,e.id DESC LIMIT ?2 OFFSET ?3"
             ))?
             .query_map(
@@ -514,7 +514,7 @@ fn agent_brief(db: &Connection, limit: usize) -> Result<String> {
         summary.analyzed_pairs, summary.total_pairs, summary.typeless_corpus, summary.valley_only
     ));
     md.push_str(&format!(
-        "  - 润色改偏：{} | 护栏退回：{} | 识别差异：{} | 仅风格差异：{} | 基本一致：{}\n\n",
+        "  - 整理差异：{} | 护栏退回：{} | 识别差异：{} | 仅风格差异：{} | 基本一致：{}\n\n",
         summary.polish_drift,
         summary.guard_fallback,
         summary.asr_gap,
@@ -659,7 +659,7 @@ pub async fn history_agent_brief(limit: Option<usize>) -> std::result::Result<St
 pub async fn history_sync() -> std::result::Result<usize, String> {
     work(|| {
         // 后台正在全量同步时不排队干等，它做完会自己刷新历史页。
-        let Ok(_lock) = IMPORT.try_lock() else { return Ok(0) };
+        let _lock = IMPORT.try_lock().map_err(|_| "正在同步 Typeless，请稍后查看")?;
         let n = typeless::import(&mut database()?, &typeless::root()?, true)?;
         *SYNC_ERROR.lock().unwrap() = None;
         Ok(n)

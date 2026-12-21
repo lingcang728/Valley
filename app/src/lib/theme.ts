@@ -48,7 +48,7 @@ function refreshGlass(theme: boolean, seq: number) {
   document.body.dispatchEvent(new Event('scroll'))
   const scope = theme ? document.body : document.querySelector('.page-stage')
   if (!scope) return
-  const deadline = performance.now() + 80
+  const deadline = performance.now() + 32
   const check = () => {
     if (seq !== sequence || !active) return
     if (!document.hidden && performance.now() < deadline) {
@@ -76,6 +76,7 @@ function transition(kind: Change, apply: () => void) {
   closePopup()
   pending.set(kind, apply)
   const seq = ++sequence
+  const hadActive = Boolean(active)
   active?.skipTransition()
   releaseGlassWait()
   active = undefined
@@ -89,7 +90,10 @@ function transition(kind: Change, apply: () => void) {
     pending.clear()
     flushSync(() => updates.forEach(update => update()))
   }
-  if (!document.startViewTransition || lessMotion() || document.hidden) {
+  // 快速连续切换时，若上一段 View Transition 正在运行，直接跳过并同步提交：
+  // 在 Chromium/WebView2 里紧接着 skipTransition() 同帧再调 startViewTransition()
+  // 会截到未合成的旧帧或白屏，且让顶栏短暂卡住。
+  if (hadActive || !document.startViewTransition || lessMotion() || document.hidden) {
     commit()
     return
   }
@@ -150,10 +154,13 @@ function transitionToTheme(next: ResolvedTheme, commit?: () => void) {
 export function useTheme() {
   const [choice, setChoice] = useState<ThemeChoice>(readChoice)
 
-  const select = useCallback((next: ThemeChoice) => {
+  const select = useCallback((next: ThemeChoice, onCommit?: () => void) => {
     localStorage.setItem(KEY, next)
     const resolved = resolveTheme(next)
-    transitionToTheme(resolved, () => setChoice(next))
+    transitionToTheme(resolved, () => {
+      setChoice(next)
+      onCommit?.()
+    })
   }, [])
 
   // 跟随系统时，系统明暗切换也走同一套 200ms 整屏同步淡变。

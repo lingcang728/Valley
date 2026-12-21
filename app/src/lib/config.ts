@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 
-/** faithful 忠实听写（纯本地）/ deep 整理（云端）。本地整理 2026-12-15 删了。 */
+/** faithful 忠实听写（纯本地）/ deep 整理（DeepSeek API）。本地整理 2026-12-15 删了。 */
 export type Mode = 'faithful' | 'deep'
 export type Trigger = 'toggle' | 'hold'
+export type TypelessMode = 'off' | 'shadow' | 'both'
 
 export interface Config {
   mode: Mode
@@ -13,10 +14,11 @@ export interface Config {
   esc_raw: boolean
   shake_ball: boolean
   mic: string
-  pin_relay: boolean
   learn: boolean
   keep_history: boolean
   autostart: boolean
+  typeless: boolean
+  typeless_mode: TypelessMode
   sync_typeless: boolean
   api_base: string
   api_key: string
@@ -31,19 +33,38 @@ export const DEFAULT_CONFIG: Config = {
   esc_raw: true,
   shake_ball: true,
   mic: '',
-  pin_relay: true,
   learn: true,
   keep_history: true,
   autostart: true,
-  sync_typeless: false,
-  api_base: '',
+  typeless: true,
+  typeless_mode: 'shadow',
+  sync_typeless: true,
+  api_base: 'https://api.deepseek.com',
   api_key: '',
-  api_model: '',
+  api_model: 'deepseek-flash',
 }
 
 export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 const LS_KEY = 'valley.config.v2'
+
+function normalizeConfig(saved: Partial<Config>): Config {
+  const typeless_mode: TypelessMode =
+    saved.typeless_mode === 'off' || saved.typeless_mode === 'shadow' || saved.typeless_mode === 'both'
+      ? saved.typeless_mode
+      : typeof saved.typeless === 'boolean'
+        ? (saved.typeless ? 'shadow' : 'off')
+        : DEFAULT_CONFIG.typeless_mode
+  const typeless = typeless_mode !== 'off'
+  const keep_history = saved.keep_history ?? DEFAULT_CONFIG.keep_history
+  return {
+    ...DEFAULT_CONFIG,
+    ...saved,
+    typeless,
+    typeless_mode,
+    sync_typeless: keep_history && typeless,
+  }
+}
 
 function readLocalConfig(): Config {
   try {
@@ -52,7 +73,7 @@ function readLocalConfig(): Config {
     const saved = JSON.parse(raw) as Partial<Config>
     // 本地副本只为首屏不闪，真值在 Rust。读出来的 API key 一律清空：publishConfig 遇到相同配置不重写，
     // 不清空的话，旧副本里残留的 key 会一直留在 WebView 存储里。
-    return { ...DEFAULT_CONFIG, ...saved, mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
+    return { ...normalizeConfig(saved), mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
   } catch {
     return DEFAULT_CONFIG
   }
@@ -87,7 +108,7 @@ export async function loadConfig(): Promise<Config> {
   loading = invoke<Config>('get_config').then(cfg => {
     if (requested === revision) {
       loadedFromBackend = true
-      publishConfig({ ...DEFAULT_CONFIG, ...cfg })
+      publishConfig(normalizeConfig(cfg))
     }
     return cachedConfig
   }).catch(() => cachedConfig).finally(() => { loading = undefined })
@@ -96,7 +117,7 @@ export async function loadConfig(): Promise<Config> {
 
 export async function patchConfig(patch: Partial<Config>): Promise<Config> {
   const requested = ++revision
-  const optimistic = { ...cachedConfig, ...patch }
+  const optimistic = normalizeConfig({ ...cachedConfig, ...patch })
   publishConfig(optimistic)
   if (!isTauri()) return optimistic
   pendingWrites++
@@ -105,7 +126,7 @@ export async function patchConfig(patch: Partial<Config>): Promise<Config> {
       const saved = await invoke<Config>('set_config', { patch })
       if (requested === revision) {
         loadedFromBackend = true
-        publishConfig({ ...DEFAULT_CONFIG, ...saved })
+        publishConfig(normalizeConfig(saved))
       }
     } catch {
       if (requested === revision) {

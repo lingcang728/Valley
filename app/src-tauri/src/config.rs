@@ -55,6 +55,18 @@ impl From<String> for Trigger {
     }
 }
 
+/// 与 Typeless 的协同方式：
+/// - `off`：仅用山谷（不共用说话键、不干预其界面与粘贴、不自动后台同步）
+/// - `shadow`：隐藏跟录（共用说话键，隐藏其录音条并在山谷胶囊左侧显示小圆点，拦下其重复粘贴）
+/// - `both`：同时显示（共用说话键，不隐藏其录音条、不拦粘贴，两边同时可见）
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TypelessMode {
+    Off,
+    Shadow,
+    Both,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
@@ -69,16 +81,15 @@ pub struct Config {
     pub shake_ball: bool,
     /// 麦克风名字，空 = 系统默认。
     pub mic: String,
-    /// 有名字带 Relay 的输入设备时总是用它。
-    pub pin_relay: bool,
     /// 纠错学习：上屏后观察输入框里的改动。
     pub learn: bool,
     pub keep_history: bool,
     /// 开机登录后自动在托盘启动（写当前用户的 Run 注册表项）。
     pub autostart: bool,
-    /// Typeless 总开关（默认开）：后台跟录、拦它的粘贴、导入它的历史都跟着它。Typeless 订阅到期就关（用户 2026-12-16 定），
-    /// 只在 config.json 里改，界面不放。
+    /// Typeless 开关（与 `typeless_mode` 保持同步，供历史同步与旧配置兼容）。
     pub typeless: bool,
+    /// 与 Typeless 的协同模式。旧配置缺少此字段时按 `typeless` 自动推导为 `shadow` / `off`。
+    pub typeless_mode: Option<TypelessMode>,
     /// 只读同步本机 Typeless 历史到历史页 / 洞察页做对照，跟着「保存听写历史」和 Typeless 总开关走。
     /// 「Typeless 当老师」2026-12-15 删了（一天 12 次双录就地修 0 处），旧配置里的 teacher / compare_only 字段读的时候忽略。
     pub sync_typeless: bool,
@@ -104,15 +115,15 @@ impl Default for Config {
             esc_raw: true,
             shake_ball: true,
             mic: String::new(),
-            pin_relay: true,
             learn: true,
             keep_history: true,
             autostart: true,
             typeless: true,
+            typeless_mode: None,
             sync_typeless: true,
-            api_base: String::new(),
+            api_base: "https://api.deepseek.com".into(),
             api_key: String::new(),
-            api_model: String::new(),
+            api_model: "deepseek-flash".into(),
             asr_runtime: String::new(),
             asr_model: String::new(),
             owner_id: String::new(),
@@ -128,11 +139,18 @@ impl Config {
     }
 
     pub fn api_ready(&self) -> bool {
-        !self.api_base.trim().is_empty() && !self.api_model.trim().is_empty()
+        self.deep_api().ready()
     }
 
-    /// 选区改写的 rewrite_selection 字段已删，旧配置里有也会被忽略。旧模式名在 `Mode::from` 里映射。
+    pub fn typeless_mode(&self) -> TypelessMode {
+        self.typeless_mode.unwrap_or(if self.typeless { TypelessMode::Shadow } else { TypelessMode::Off })
+    }
+
+    /// 选区改写的 rewrite_selection 和 pin_relay 字段已删，旧配置里有也会被忽略。旧模式名在 `Mode::from` 里映射。
     fn normalize(&mut self) {
+        let mode = self.typeless_mode();
+        self.typeless_mode = Some(mode);
+        self.typeless = mode != TypelessMode::Off;
         self.sync_typeless = self.keep_history && self.typeless;
     }
 }
@@ -175,6 +193,9 @@ pub fn patch(p: serde_json::Value) -> Result<Config, String> {
             if k != "owner_id" && k != "device_id" {
                 o.insert(k.clone(), val.clone());
             }
+        }
+        if pp.contains_key("typeless") && !pp.contains_key("typeless_mode") {
+            o.remove("typeless_mode");
         }
     }
     let mut c: Config = serde_json::from_value(v).map_err(|e| format!("设置格式不对：{e}"))?;
@@ -261,13 +282,30 @@ mod tests {
 
     #[test]
     fn typeless_switch_defaults_on_and_stops_history_import() {
-        // 旧配置没有这个字段：默认开，导入跟着「保存听写历史」。
+        use super::TypelessMode;
+        // 旧配置没有 typeless_mode 字段：默认开（shadow），导入跟着「保存听写历史」。
         let mut c: super::Config = serde_json::from_str(r#"{"keep_history":true}"#).unwrap();
         c.normalize();
         assert!(c.typeless && c.sync_typeless);
+        assert_eq!(c.typeless_mode(), TypelessMode::Shadow);
         let mut c: super::Config = serde_json::from_str(r#"{"keep_history":true,"typeless":false}"#).unwrap();
         c.normalize();
         assert!(!c.sync_typeless);
+        assert_eq!(c.typeless_mode(), TypelessMode::Off);
+        let mut c: super::Config = serde_json::from_str(r#"{"keep_history":true,"typeless_mode":"both"}"#).unwrap();
+        c.normalize();
+        assert!(c.typeless && c.sync_typeless);
+        assert_eq!(c.typeless_mode(), TypelessMode::Both);
+    }
+
+    #[test]
+    fn new_deepseek_config_requires_a_key() {
+        let mut c = super::Config::default();
+        assert_eq!(c.api_base, "https://api.deepseek.com");
+        assert_eq!(c.api_model, "deepseek-flash");
+        assert!(!c.api_ready());
+        c.api_key = "example".into();
+        assert!(c.api_ready());
     }
 
     #[test]
