@@ -15,6 +15,7 @@ import { toast } from '@/components/liquid-glass/glass-toast'
 import { isTauri, useConfig, type TypelessMode } from '@/lib/config'
 import { usePopup } from '@/lib/popup'
 import { ModelRow } from './ModelsCard'
+import { SyncDevicesCard } from './SyncDevicesCard'
 import { Card, CardSwitch, CardTabs, Row } from './ui'
 
 interface AppInfo {
@@ -81,6 +82,9 @@ export function SettingsPage() {
         </article>
         <article className="settings-card">
           <AboutCard />
+        </article>
+        <article className="settings-card settings-card-wide">
+          <SyncDevicesCard />
         </article>
       </div>
     </div>

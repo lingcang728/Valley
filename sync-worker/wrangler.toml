@@ -1,0 +1,10 @@
+name = "valley-sync-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# 独立 D1 数据库绑定（部署前执行 wrangler d1 create valley-sync-db 并填入 database_id）
+[[d1_databases]]
+binding = "DB"
+database_name = "valley-sync-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"

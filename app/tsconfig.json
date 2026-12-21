@@ -16,5 +16,5 @@
     "paths": { "@/*": ["src/*"] }
   },
   "include": ["src"],
-  "exclude": ["src/lib/triage.cli.ts"]
+  "exclude": ["src/lib/triage.cli.ts", "src/**/*.test.ts"]
 }

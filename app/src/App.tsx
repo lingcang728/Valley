@@ -3,9 +3,11 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { ComputerIcon, Moon02Icon, Sun03Icon } from '@hugeicons/core-free-icons'
 import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
 import { GlassToaster } from '@/components/liquid-glass/glass-toast'
+import { isTauri } from '@/lib/config'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
 import { lessMotion } from '@/lib/motion'
 import { runPageTransition, useResolvedTheme, useTheme, type ThemeChoice } from '@/lib/theme'
+import { MobileWorkbench } from '@/mobile/MobileWorkbench'
 import { DictationPage } from '@/pages/Dictation'
 import { DictionaryPage } from '@/pages/Dictionary'
 import { SettingsPage } from '@/pages/Settings'
@@ -54,7 +56,7 @@ const PageContent = memo(function PageContent({ page }: { page: Page }) {
   return <SettingsPage />
 })
 
-export function App() {
+function DesktopApp({ onSwitchToMobile }: { onSwitchToMobile?: () => void }) {
   const [page, setPage] = useState<Page>(fromHash)
   const [shown, setShown] = useState<Page>(page)
   const [theme, setTheme] = useTheme()
@@ -90,12 +92,23 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <img
-          src="/valley-icon.svg"
-          alt="山谷 Valley"
-          className="size-9 justify-self-start select-none"
-          draggable={false}
-        />
+        <div className="flex items-center gap-3 justify-self-start">
+          <img
+            src="/valley-icon.svg"
+            alt="山谷 Valley"
+            className="size-9 select-none"
+            draggable={false}
+          />
+          {onSwitchToMobile && (
+            <button
+              type="button"
+              onClick={onSwitchToMobile}
+              className="min-h-[34px] rounded-full border border-line-strong bg-card px-3 text-[13px] font-medium text-ink-2 transition-colors hover:text-ink"
+            >
+              移动端工作台
+            </button>
+          )}
+        </div>
         <GlassTabs key={`pages-${resolvedTheme}`} aria-label="页面" size="md" options={PAGES} value={page} onValueChange={(v) => go(v as Page)} />
         <GlassTabs key={`themes-${resolvedTheme}`} aria-label="外观" size="sm" className="justify-self-end" options={THEMES} value={theme} onValueChange={(v) => pickTheme(v as ThemeChoice)} />
       </header>
@@ -109,6 +122,38 @@ export function App() {
       {/* 词典里「不要 / 收入」的撤销提示，从右下角弹出来（组件库的 Toast）。 */}
       <GlassToaster gather={false} maxVisible={1} side="bottom" align="end" aria-label="提示" labels={{ less: '收起', clear: '清除' }} />
     </div>
+  )
+}
+
+export function App() {
+  const inTauri = isTauri()
+  const [surface, setSurface] = useState<'mobile' | 'desktop'>(() => {
+    if (inTauri) return 'desktop'
+    return location.hash === '#mobile' ? 'mobile' : 'desktop'
+  })
+
+  if (surface === 'desktop' || inTauri) {
+    return (
+      <DesktopApp
+        onSwitchToMobile={
+          inTauri
+            ? undefined
+            : () => {
+                history.replaceState(null, '', '#mobile')
+                setSurface('mobile')
+              }
+        }
+      />
+    )
+  }
+
+  return (
+    <MobileWorkbench
+      onSwitchToDesktop={() => {
+        history.replaceState(null, '', '#dictation')
+        setSurface('desktop')
+      }}
+    />
   )
 }
 
