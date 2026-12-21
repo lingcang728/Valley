@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="app_name">山谷</string>
-    <string name="accessibility_service_label">山谷安全上屏</string>
-    <string name="accessibility_service_description">仅用于保留系统输入法时的单次安全上屏</string>
-</resources>

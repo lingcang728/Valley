@@ -236,13 +236,18 @@ impl Asr {
 
     fn transcribe(&self, pcm: &[f32], style: c_int) -> Result<String, String> {
         static ZH: &CStr = c"zh";
+        const ERR_UNSUPPORTED_LANGUAGE: c_int = 10;
         unsafe {
             let mut rp: RunParams = std::mem::zeroed();
             (self.run_init)(&mut rp);
             rp.language = ZH.as_ptr();
             rp.timestamps = 0;
             rp.transcript_style = style;
-            let s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
+            let mut s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
+            if s == ERR_UNSUPPORTED_LANGUAGE {
+                rp.language = std::ptr::null();
+                s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
+            }
             if s != 0 {
                 return Err(CStr::from_ptr((self.status_string)(s)).to_string_lossy().into_owned());
             }

@@ -5,6 +5,7 @@ import { Analytics01Icon, ArrowDown01Icon, Mic01Icon, TransactionHistoryIcon } f
 import { History } from './History'
 import { InsightsPage } from './Insights'
 import { ModelRow } from './ModelsCard'
+import catalog from '../../../scripts/models.json'
 import { runPageTransition } from '@/lib/theme'
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import {
@@ -35,7 +36,7 @@ const MODE_HELP = `#### 忠实听写
 去口水词、处理改口、自动分段。录音时会多次读取前台窗口文字，取最多 6000 字，连同转写和候选词发给 DeepSeek API。**山谷不发送录音。**没填 API Key 或断网时用原话，胶囊上会提示。双录时 Typeless 独立处理语音。
 
 #### 模型
-- 识别：Cohere Transcribe 2.0，在本机显卡上
+- 识别：${catalog.asr.name}，在本机显卡上
 - 整理：DeepSeek API`
 
 const TRIGGERS = [

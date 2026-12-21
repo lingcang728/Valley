@@ -413,7 +413,12 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
   overflow-y: auto;
   justify-content: center;
   align-items: flex-start;
-  padding: 20px 28px 36px;
+  padding: 20px 28px 28px;
+}
+@media (min-width: 880px) {
+  .settings-stage {
+    align-items: center;
+  }
 }
 .settings-grid {
   display: grid;
@@ -435,10 +440,6 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
   border-radius: 26px;
   background: var(--mat-card);
   box-shadow: var(--mat-shadow);
-}
-.settings-card-wide {
-  grid-column: 1 / -1;
-  min-height: auto;
 }
 
 /* ------------------------------------------------------------ 卡叠（pages/deck.tsx） */
@@ -604,15 +605,4 @@ html[data-wait-glass][data-page-transition]::view-transition-old(page) {
 .meter-bar.lit {
   transform: scaleY(var(--height));
   background: color-mix(in oklab, var(--color-meter-from), var(--color-meter-to) var(--mix));
-}
-
-@keyframes valley-mobile-wave {
-  0% {
-    transform: scaleY(0.35);
-    opacity: 0.65;
-  }
-  100% {
-    transform: scaleY(1);
-    opacity: 1;
-  }
 }

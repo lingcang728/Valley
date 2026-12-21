@@ -135,7 +135,7 @@ export function ModelRow({ label, help }: { label: string; help?: string }) {
           </>
         ) : installed ? (
           <>
-            <span className="text-body text-ink-2">Cohere Transcribe 2.0</span>
+            <span className="text-body text-ink-2">{catalog.asr.name}</span>
             <span className="inline-flex items-center text-brand-strong" title="已下载" aria-label="已下载">
               <HugeiconsIcon icon={CheckmarkCircle02Icon} size={18} />
             </span>
@@ -148,15 +148,15 @@ export function ModelRow({ label, help }: { label: string; help?: string }) {
             </CardButton>
           </>
         ) : !isTauri() ? (
-          <span className="text-body text-ink-2">Cohere Transcribe 2.0</span>
+          <span className="text-body text-ink-2">{catalog.asr.name}</span>
         ) : !status && !error ? (
           <>
-            <span className="text-body text-ink-2">Cohere Transcribe 2.0</span>
+            <span className="text-body text-ink-2">{catalog.asr.name}</span>
             <span className="text-meta text-muted">检查中…</span>
           </>
         ) : (
           <>
-            <span className="text-body text-ink-2">Cohere Transcribe 2.0</span>
+            <span className="text-body text-ink-2">{catalog.asr.name}</span>
             <CardButton size="sm" disabled={disabled} onClick={() => void setup()}>
               下载
             </CardButton>

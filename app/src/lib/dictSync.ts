@@ -4,7 +4,6 @@ import { invoke } from '@tauri-apps/api/core'
 import source from '@/data/typeless-dictionary.json'
 import { triage } from '@/lib/triage'
 import { isTauri } from '@/lib/config'
-import { autoPublishEffectiveDictionary } from '@/lib/desktopSync'
 
 export interface AliasEntry {
   canonical: string
@@ -59,12 +58,10 @@ export function buildActiveEntries(d: DictionaryDecisions): AliasEntry[] {
 }
 
 async function persist(decisions: DictionaryDecisions) {
-  const entries = buildActiveEntries(decisions)
   if (isTauri()) {
-    await invoke('set_dictionary', { decisions, entries })
+    await invoke('set_dictionary', { decisions, entries: buildActiveEntries(decisions) })
   }
   publish(decisions)
-  await autoPublishEffectiveDictionary(entries)
 }
 
 export function updateDecisions(change: (previous: DictionaryDecisions) => DictionaryDecisions) {

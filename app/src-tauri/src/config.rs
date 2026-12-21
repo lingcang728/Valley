@@ -98,7 +98,7 @@ pub struct Config {
     /// 识别运行库目录和模型文件，空着就用 runtime 里的默认值（见 engine::default_paths）。换模型或挪了运行库时填绝对路径，不用重新编译。
     pub asr_runtime: String,
     pub asr_model: String,
-    /// 同步用的身份：所属人和这台设备，第一次启动正式版时生成（`ensure_identity`）。以后配对时手机沿用同一个所属人。
+    /// 同步用的身份：所属人和这台设备，第一次启动正式版时生成（`ensure_identity`）。以后跨端同步时其他设备沿用同一个所属人。
     pub owner_id: String,
     pub device_id: String,
 }

@@ -8,8 +8,7 @@ import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { GlassSearch, type GlassSearchLayer } from '@/components/liquid-glass/glass-search'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { isTauri } from '@/lib/config'
-import { autoPublishEffectiveDictionary } from '@/lib/desktopSync'
-import { buildActiveEntries, dictionaryItems, updateDecisions, useDecisions, type DictionaryDecisions } from '@/lib/dictSync'
+import { dictionaryItems, updateDecisions, useDecisions, type DictionaryDecisions } from '@/lib/dictSync'
 import { PILE_LABEL, type Pile, type TriageItem } from '@/lib/triage'
 import { Card, CardButton, CardTabs, Empty, Tag } from './ui'
 import { Deck } from './deck'
@@ -91,67 +90,12 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
     })
   }
 
-  const publishMergedDictionary = (learnedList: LearnedEntry[]) => {
-    const base = buildActiveEntries(d)
-    const byKey = new Map(base.map((e) => [e.canonical.toLowerCase(), { canonical: e.canonical, aliases: [...e.aliases] }]))
-    for (const l of learnedList) {
-      if (l.deleted) continue
-      const k = l.canonical.toLowerCase()
-      const existing = byKey.get(k)
-      if (!existing) {
-        byKey.set(k, { canonical: l.canonical, aliases: [...l.aliases] })
-      } else {
-        for (const a of l.aliases) {
-          if (a !== existing.canonical && !existing.aliases.includes(a)) existing.aliases.push(a)
-        }
-      }
-    }
-    return autoPublishEffectiveDictionary(Array.from(byKey.values()))
-  }
-
-  /** 学词建议和学到的词：Tauri 走 Rust learned.json，浏览器预览同步本地状态并自动加密发布词表。 */
+  /** 学词建议和学到的词：都走 Rust 的 learned.json。 */
   const act = async (cmd: string, args: Record<string, string>, done?: string, undo?: () => void) => {
-    let next: LearnedStore | null = null
-    if (isTauri()) {
-      next = await call(cmd, args)
-    } else {
-      const learned = [...store.learned]
-      const suggestions = [...store.suggestions]
-      if (cmd === 'accept_suggestion') {
-        const right = args.right?.trim()
-        const wrong = args.wrong?.trim()
-        if (right) {
-          const idx = learned.findIndex((e) => e.canonical === right)
-          if (idx >= 0) {
-            const aliases = wrong && !learned[idx].aliases.includes(wrong)
-              ? [...learned[idx].aliases, wrong]
-              : learned[idx].aliases
-            learned[idx] = { ...learned[idx], aliases, deleted: false }
-          } else {
-            learned.unshift({
-              canonical: right,
-              aliases: wrong ? [wrong] : [],
-              added: new Date().toISOString(),
-            })
-          }
-        }
-      } else if (cmd === 'remove_learned' || cmd === 'undo_learned') {
-        const target = args.canonical ?? args.right
-        const idx = learned.findIndex((e) => e.canonical === target)
-        if (idx >= 0) learned.splice(idx, 1)
-      }
-      next = { suggestions, learned }
-    }
+    const next = await call(cmd, args)
     if (!next) return null
     setStore(next)
-    const published = await publishMergedDictionary(next.learned)
-    if (done) {
-      const suffix = published ? ` · 已下发 v${published.version}` : ''
-      toast(`${done}${suffix}`, {
-        id: 'learn-decision',
-        ...(undo ? { action: { label: '撤销', onAction: undo } } : {}),
-      })
-    }
+    if (done) toast(done, { id: 'learn-decision', ...(undo ? { action: { label: '撤销', onAction: undo } } : {}) })
     return next
   }
 
