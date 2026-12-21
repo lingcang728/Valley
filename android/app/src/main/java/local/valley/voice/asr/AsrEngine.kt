@@ -11,6 +11,7 @@ data class PinnedModelManifest(
 )
 
 enum class AsrEngineMode {
+    OPENAI_COMPATIBLE_API,
     PHASE1_FAKE_TEXT,
     COHERE_NANO_ARM64_CPU,
 }

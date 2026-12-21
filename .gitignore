@@ -16,3 +16,7 @@ __pycache__/
 !.env.example
 Thumbs.db
 /eval/corpus/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties

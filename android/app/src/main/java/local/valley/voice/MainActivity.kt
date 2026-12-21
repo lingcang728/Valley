@@ -22,10 +22,11 @@ import local.valley.voice.ui.theme.ValleyTheme
 class MainActivity : ComponentActivity() {
 
     private var micPermissionGranted by mutableStateOf(false)
+    private var accessibilityEnabledInSettings by mutableStateOf(false)
 
-    private val requestMicLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            micPermissionGranted = granted
+    private val requestPermissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            refreshPermissions()
         }
 
     private val qrScanLauncher =
@@ -45,8 +46,15 @@ class MainActivity : ComponentActivity() {
             ValleyTheme {
                 ValleyMobileApp(
                     micPermissionGranted = micPermissionGranted,
+                    accessibilityEnabledInSettings = accessibilityEnabledInSettings,
                     onRequestMicPermission = {
-                        requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        val perms = buildList {
+                            add(Manifest.permission.RECORD_AUDIO)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                add(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }.toTypedArray()
+                        requestPermissionsLauncher.launch(perms)
                     },
                     onOpenAccessibilitySettings = {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -99,5 +107,10 @@ class MainActivity : ComponentActivity() {
             this,
             Manifest.permission.RECORD_AUDIO,
         ) == PackageManager.PERMISSION_GRANTED
+        val enabled = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ).orEmpty()
+        accessibilityEnabledInSettings = enabled.contains(packageName) && enabled.contains("ValleyAccessibilityService")
     }
 }

@@ -14,11 +14,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Book
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -47,7 +49,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import local.valley.voice.asr.AsrEngine
 import local.valley.voice.asr.AsrEngineMode
 import local.valley.voice.asr.DimensityBenchmarkReport
 import local.valley.voice.asr.DimensityBenchmarkRunner
@@ -55,6 +61,11 @@ import local.valley.voice.asr.FakeTextAsrEngine
 import local.valley.voice.asr.ModelArtifactDownloader
 import local.valley.voice.asr.ModelRegistry
 import local.valley.voice.asr.NativeNanoAsrEngine
+import local.valley.voice.asr.OpenAiCompatibleAsrEngine
+import local.valley.voice.polish.DeepSeekPolishClient
+import local.valley.voice.service.MicCaptureBus
+import local.valley.voice.service.ValleyAccessibilityService
+import local.valley.voice.service.ValleyMicForegroundService
 import local.valley.voice.sync.AllowlistedHistoryPayload
 import local.valley.voice.sync.AndroidKeystoreVault
 import local.valley.voice.sync.DictationMode
@@ -62,10 +73,12 @@ import local.valley.voice.sync.SyncActivityState
 import local.valley.voice.sync.SyncCoordinator
 import local.valley.voice.sync.ValleyMobileRepository
 import local.valley.voice.text.EffectiveAliasEntry
+import local.valley.voice.text.ValleyTextBridge
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 private enum class MobileTab(val label: String) {
     DICTATION("听写"),
@@ -76,6 +89,7 @@ private enum class MobileTab(val label: String) {
 @Composable
 fun ValleyMobileApp(
     micPermissionGranted: Boolean = false,
+    accessibilityEnabledInSettings: Boolean = false,
     onRequestMicPermission: () -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit = {},
     onLaunchQrScanner: (workerUrl: String) -> Unit = {},
@@ -87,16 +101,34 @@ fun ValleyMobileApp(
     val downloader = remember(context) {
         ModelArtifactDownloader(File(context.filesDir, "valley_models"))
     }
+    val polishClient = remember { DeepSeekPolishClient() }
+    val cloudAsrEngine = remember(vault) {
+        OpenAiCompatibleAsrEngine(
+            endpointProvider = { vault.getAsrEndpoint(OpenAiCompatibleAsrEngine.DEFAULT_ENDPOINT) },
+            modelProvider = { vault.getAsrModel(OpenAiCompatibleAsrEngine.DEFAULT_MODEL) },
+            apiKeyProvider = { vault.readAsrApiKeyInternal() },
+        )
+    }
 
     val scope = rememberCoroutineScope()
     var activeTab by remember { mutableStateOf(MobileTab.DICTATION) }
     var hasDeepSeekKey by remember(vault) { mutableStateOf(vault.hasDeepSeekApiKey()) }
+    var hasAsrKey by remember(vault) { mutableStateOf(vault.hasAsrApiKey()) }
     var showKeyDialog by remember { mutableStateOf(false) }
+    var showAsrDialog by remember { mutableStateOf(false) }
+    var showAddTermDialog by remember { mutableStateOf(false) }
     var showPairingDialog by remember { mutableStateOf(false) }
     var showModelDialog by remember { mutableStateOf(false) }
     var benchmarkRunning by remember { mutableStateOf(false) }
     var benchmarkReport by remember { mutableStateOf<DimensityBenchmarkReport?>(null) }
 
+    var inAppRecording by remember { mutableStateOf(false) }
+    var inAppProcessing by remember { mutableStateOf(false) }
+    var inAppStatus by remember { mutableStateOf<String?>(null) }
+    var scratchpad by remember { mutableStateOf("") }
+
+    val serviceConnected by ValleyAccessibilityService.serviceConnected.collectAsState()
+    val accessibilityReady = serviceConnected || accessibilityEnabledInSettings
     val mode by ValleyMobileRepository.mode.collectAsState()
     val offlineMode by ValleyMobileRepository.offlineMode.collectAsState()
     val asrEngineMode by ValleyMobileRepository.asrEngineMode.collectAsState()
@@ -108,6 +140,82 @@ fun ValleyMobileApp(
 
     val nanoInstalled = remember(downloader) {
         downloader.verifyInstalled(ModelRegistry.COHERE_NANO_Q8_BASELINE)
+    }
+
+    fun toggleInAppDictation() {
+        if (inAppProcessing) return
+        if (!micPermissionGranted) {
+            onRequestMicPermission()
+            inAppStatus = "请先授予麦克风权限"
+            return
+        }
+        if (!inAppRecording) {
+            inAppStatus = "正在录音… 说完再点一次完成"
+            inAppRecording = true
+            ValleyMicForegroundService.start(context)
+            return
+        }
+        inAppRecording = false
+        inAppProcessing = true
+        inAppStatus = "识别处理中…"
+        ValleyMicForegroundService.stop(context)
+        scope.launch {
+            delay(80L)
+            val health = MicCaptureBus.health()
+            if (!health.hasValidAudio) {
+                inAppProcessing = false
+                inAppStatus = "未采到有效声音（请靠近麦克风重试）"
+                return@launch
+            }
+            val sessionId = UUID.randomUUID().toString()
+            val decodeRes = withContext(Dispatchers.Default) {
+                val pcm = MicCaptureBus.pipeline.nextPendingChunk(flush = true)
+                val samples = pcm?.samples ?: ShortArray(0)
+                val engine: AsrEngine = when (asrEngineMode) {
+                    AsrEngineMode.OPENAI_COMPATIBLE_API -> cloudAsrEngine
+                    AsrEngineMode.COHERE_NANO_ARM64_CPU -> NativeNanoAsrEngine(downloader)
+                    AsrEngineMode.PHASE1_FAKE_TEXT -> FakeTextAsrEngine()
+                }
+                val res = engine.decodeChunk(samples, sessionId)
+                if (engine is NativeNanoAsrEngine) engine.close()
+                if (res.isSuccess && pcm != null) {
+                    MicCaptureBus.pipeline.markChunkDecoded(pcm.endFrame)
+                }
+                res
+            }
+            if (decodeRes.isFailure) {
+                inAppProcessing = false
+                inAppStatus = "识别失败：${decodeRes.exceptionOrNull()?.message?.take(60) ?: "未知错误"}"
+                return@launch
+            }
+            val raw = decodeRes.getOrDefault("")
+            val normalized = ValleyTextBridge.normalize(raw)
+            val faithful = ValleyTextBridge.applyEffectiveDictionary(normalized, ValleyMobileRepository.effectiveDictionary())
+            val polish = polishClient.polishOrFallback(
+                faithfulText = faithful,
+                mode = mode,
+                apiKeyProvider = { vault.readDeepSeekApiKeyInternal() },
+                isOffline = offlineMode,
+            )
+            val finalText = polish.text.trim()
+            if (finalText.isNotEmpty()) {
+                scratchpad = if (scratchpad.isBlank()) finalText else "$scratchpad\n$finalText"
+                ValleyMobileRepository.appendLocalHistory(
+                    AllowlistedHistoryPayload(
+                        recordUuid = UUID.randomUUID().toString(),
+                        text = finalText,
+                        createdAtEpochMs = System.currentTimeMillis(),
+                        mode = if (polish.usedPolish) DictationMode.DEEP else DictationMode.FAITHFUL,
+                        sourceDeviceId = ValleyMobileRepository.DEVICE_ID,
+                    ),
+                )
+                SyncCoordinator.triggerAutoSync("dictation_finished")
+                inAppStatus = polish.briefNote ?: "已完成听写（${finalText.length} 字）"
+            } else {
+                inAppStatus = "未识别到文字"
+            }
+            inAppProcessing = false
+        }
     }
 
     Scaffold(
@@ -141,6 +249,16 @@ fun ValleyMobileApp(
                     mode = mode,
                     onModeChange = { ValleyMobileRepository.setMode(it) },
                     history = history,
+                    micReady = micPermissionGranted,
+                    accessibilityReady = accessibilityReady,
+                    asrMode = asrEngineMode,
+                    isRecording = inAppRecording,
+                    isProcessing = inAppProcessing,
+                    statusMessage = inAppStatus,
+                    scratchpad = scratchpad,
+                    onScratchpadChange = { scratchpad = it },
+                    onToggleRecord = { toggleInAppDictation() },
+                    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                     onManualCopy = { text -> clipboard.setText(AnnotatedString(text)) },
                     onDeleteRecord = { recordUuid ->
                         ValleyMobileRepository.deleteHistory(recordUuid)
@@ -150,10 +268,13 @@ fun ValleyMobileApp(
                 MobileTab.DICTIONARY -> DictionaryScreen(
                     version = dictionary.version,
                     entries = dictionary.entries,
+                    onAddTermClick = { showAddTermDialog = true },
                 )
                 MobileTab.SETTINGS -> SettingsScreen(
                     micPermissionGranted = micPermissionGranted,
+                    accessibilityReady = accessibilityReady,
                     hasDeepSeekKey = hasDeepSeekKey,
+                    hasAsrKey = hasAsrKey,
                     isPaired = isPaired,
                     syncActivity = syncActivity,
                     offlineMode = offlineMode,
@@ -166,6 +287,7 @@ fun ValleyMobileApp(
                     },
                     onRequestMicPermission = onRequestMicPermission,
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                    onOpenAsrDialog = { showAsrDialog = true },
                     onOpenDeepSeekKeyDialog = { showKeyDialog = true },
                     onOpenPairingDialog = { showPairingDialog = true },
                     onOpenModelDialog = { showModelDialog = true },
@@ -208,6 +330,39 @@ fun ValleyMobileApp(
                 showPairingDialog = false
             },
             onDismiss = { showPairingDialog = false },
+        )
+    }
+
+    if (showAsrDialog) {
+        AsrApiDialog(
+            initialEndpoint = vault.getAsrEndpoint(OpenAiCompatibleAsrEngine.DEFAULT_ENDPOINT),
+            initialModel = vault.getAsrModel(OpenAiCompatibleAsrEngine.DEFAULT_MODEL),
+            hasExistingKey = hasAsrKey,
+            onSave = { endpoint, model, rawKey ->
+                vault.setAsrEndpoint(endpoint)
+                vault.setAsrModel(model)
+                if (rawKey.isNotBlank()) {
+                    vault.storeAsrApiKey(rawKey)
+                    hasAsrKey = vault.hasAsrApiKey()
+                }
+                ValleyMobileRepository.setAsrEngineMode(AsrEngineMode.OPENAI_COMPATIBLE_API)
+                showAsrDialog = false
+            },
+            onClearKey = {
+                vault.clearAsrApiKey()
+                hasAsrKey = false
+            },
+            onDismiss = { showAsrDialog = false },
+        )
+    }
+
+    if (showAddTermDialog) {
+        AddTermDialog(
+            onSave = { canonical, alias ->
+                ValleyMobileRepository.addLocalDictionaryEntry(canonical, alias)
+                showAddTermDialog = false
+            },
+            onDismiss = { showAddTermDialog = false },
         )
     }
 
@@ -348,19 +503,225 @@ private fun DevicePairingDialog(
 }
 
 @Composable
+private fun AsrApiDialog(
+    initialEndpoint: String,
+    initialModel: String,
+    hasExistingKey: Boolean,
+    onSave: (endpoint: String, model: String, apiKey: String) -> Unit,
+    onClearKey: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var endpoint by remember(initialEndpoint) { mutableStateOf(initialEndpoint) }
+    var model by remember(initialModel) { mutableStateOf(initialModel) }
+    var apiKey by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("语音识别接口 (OpenAI 兼容)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = endpoint,
+                    onValueChange = { endpoint = it },
+                    singleLine = true,
+                    label = { Text("接口地址") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it },
+                    singleLine = true,
+                    label = { Text("模型名称") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    singleLine = true,
+                    label = { Text("API Key（本地自建可留空）") },
+                    placeholder = { Text(if (hasExistingKey) "已保存，输入新 Key 覆盖" else "sk-...") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(endpoint.trim(), model.trim(), apiKey.trim()) },
+                enabled = endpoint.trim().startsWith("http"),
+            ) {
+                Text("保存并启用")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (hasExistingKey) {
+                    TextButton(onClick = onClearKey) { Text("清 Key") }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun AddTermDialog(
+    onSave: (canonical: String, alias: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var canonical by remember { mutableStateOf("") }
+    var alias by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("添加词条") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = canonical,
+                    onValueChange = { canonical = it },
+                    singleLine = true,
+                    label = { Text("正确写法（如 山谷Valley）") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = alias,
+                    onValueChange = { alias = it },
+                    singleLine = true,
+                    label = { Text("常听错写法（可选）") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(canonical, alias) },
+                enabled = canonical.trim().isNotEmpty(),
+            ) {
+                Text("添加")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
 private fun DictationScreen(
     mode: DictationMode,
     onModeChange: (DictationMode) -> Unit,
     history: List<AllowlistedHistoryPayload>,
+    micReady: Boolean,
+    accessibilityReady: Boolean,
+    asrMode: AsrEngineMode,
+    isRecording: Boolean,
+    isProcessing: Boolean,
+    statusMessage: String?,
+    scratchpad: String,
+    onScratchpadChange: (String) -> Unit,
+    onToggleRecord: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onManualCopy: (String) -> Unit,
     onDeleteRecord: (String) -> Unit,
 ) {
     val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val engineLabel = when (asrMode) {
+        AsrEngineMode.OPENAI_COMPATIBLE_API -> "语音识别 API"
+        AsrEngineMode.COHERE_NANO_ARM64_CPU -> "Cohere Nano"
+        AsrEngineMode.PHASE1_FAKE_TEXT -> "阶段 1 假文本"
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         Spacer(Modifier.height(12.dp))
-        Text("听写", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("听写", style = MaterialTheme.typography.titleLarge)
+            Text(
+                text = engineLabel,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "麦克风：${if (micReady) "已授权" else "未授权"} · 悬浮球：${if (accessibilityReady) "已开启" else "未开启"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (!accessibilityReady) {
+                        TextButton(onClick = onOpenAccessibilitySettings) {
+                            Text("开启悬浮球")
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = scratchpad,
+                    onValueChange = onScratchpadChange,
+                    placeholder = { Text("应用内试说区：点下方按钮录音，或开启悬浮球在微信/备忘录里直接上屏") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Button(
+                        onClick = onToggleRecord,
+                        enabled = !isProcessing,
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                    ) {
+                        Icon(
+                            if (isRecording) Icons.Outlined.Stop else Icons.Outlined.Mic,
+                            contentDescription = null,
+                        )
+                        Spacer(Modifier.padding(horizontal = 4.dp))
+                        Text(
+                            when {
+                                isProcessing -> "识别中…"
+                                isRecording -> "完成听写"
+                                else -> "开始试说"
+                            },
+                        )
+                    }
+                    if (scratchpad.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onManualCopy(scratchpad) },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                        ) { Text("复制") }
+                    }
+                }
+                if (!statusMessage.isNullOrBlank()) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         LazyColumn(
             modifier = Modifier.weight(1f),
@@ -439,7 +800,11 @@ private fun DictationScreen(
 }
 
 @Composable
-private fun DictionaryScreen(version: Long, entries: List<EffectiveAliasEntry>) {
+private fun DictionaryScreen(
+    version: Long,
+    entries: List<EffectiveAliasEntry>,
+    onAddTermClick: () -> Unit,
+) {
     Column(modifier = Modifier.fillMaxSize()) {
         Spacer(Modifier.height(12.dp))
         Row(
@@ -448,11 +813,20 @@ private fun DictionaryScreen(version: Long, entries: List<EffectiveAliasEntry>) 
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("词典", style = MaterialTheme.typography.titleLarge)
-            Text(
-                text = "v$version · ${entries.size} 条",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "v$version · ${entries.size} 条",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = onAddTermClick,
+                    modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+                ) {
+                    Icon(Icons.Outlined.Add, contentDescription = "添加词条")
+                    Text("添加")
+                }
+            }
         }
         Spacer(Modifier.height(12.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -494,30 +868,26 @@ private fun OfflineModelDialog(
         title = { Text("离线识别与压测") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (currentMode == AsrEngineMode.PHASE1_FAKE_TEXT) {
-                        Button(
-                            onClick = { onSelectMode(AsrEngineMode.PHASE1_FAKE_TEXT) },
-                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
-                        ) { Text("阶段 1 假文本") }
-                        OutlinedButton(
-                            onClick = { onSelectMode(AsrEngineMode.COHERE_NANO_ARM64_CPU) },
-                            enabled = nanoInstalled,
-                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
-                        ) { Text("Cohere Nano") }
-                    } else {
-                        OutlinedButton(
-                            onClick = { onSelectMode(AsrEngineMode.PHASE1_FAKE_TEXT) },
-                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
-                        ) { Text("阶段 1 假文本") }
-                        Button(
-                            onClick = { onSelectMode(AsrEngineMode.COHERE_NANO_ARM64_CPU) },
-                            enabled = nanoInstalled,
-                            modifier = Modifier.weight(1f).defaultMinSize(minHeight = 44.dp),
-                        ) { Text("Cohere Nano") }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val modes = listOf(
+                        Triple(AsrEngineMode.OPENAI_COMPATIBLE_API, "语音识别 API（真机可用）", true),
+                        Triple(AsrEngineMode.PHASE1_FAKE_TEXT, "阶段 1 假文本（无障碍自检）", true),
+                        Triple(AsrEngineMode.COHERE_NANO_ARM64_CPU, "Cohere Nano（本地离线）", nanoInstalled),
+                    )
+                    modes.forEach { (m, label, enabled) ->
+                        if (currentMode == m) {
+                            Button(
+                                onClick = { onSelectMode(m) },
+                                enabled = enabled,
+                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
+                            ) { Text(label) }
+                        } else {
+                            OutlinedButton(
+                                onClick = { onSelectMode(m) },
+                                enabled = enabled,
+                                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 44.dp),
+                            ) { Text(label) }
+                        }
                     }
                 }
 
@@ -546,7 +916,9 @@ private fun OfflineModelDialog(
 @Composable
 private fun SettingsScreen(
     micPermissionGranted: Boolean,
+    accessibilityReady: Boolean,
     hasDeepSeekKey: Boolean,
+    hasAsrKey: Boolean,
     isPaired: Boolean,
     syncActivity: SyncActivityState,
     offlineMode: Boolean,
@@ -554,6 +926,7 @@ private fun SettingsScreen(
     onToggleOffline: (Boolean) -> Unit,
     onRequestMicPermission: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenAsrDialog: () -> Unit,
     onOpenDeepSeekKeyDialog: () -> Unit,
     onOpenPairingDialog: () -> Unit,
     onOpenModelDialog: () -> Unit,
@@ -563,37 +936,64 @@ private fun SettingsScreen(
         is SyncActivityState.Syncing -> "同步中"
         else -> if (isPaired) "已配对" else "配对"
     }
+    val engineShort = when (asrEngineMode) {
+        AsrEngineMode.OPENAI_COMPATIBLE_API -> "语音识别 API"
+        AsrEngineMode.COHERE_NANO_ARM64_CPU -> "Cohere Nano"
+        AsrEngineMode.PHASE1_FAKE_TEXT -> "阶段 1 假文本"
+    }
 
-    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Spacer(Modifier.height(12.dp))
-        Text("设置", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(4.dp))
-        SettingActionRow(
-            title = "无障碍输入通道",
-            actionLabel = "前往开启",
-            onClick = onOpenAccessibilitySettings,
-        )
-        SettingActionRow(
-            title = "麦克风权限",
-            actionLabel = if (micPermissionGranted) "已授权" else "授权",
-            onClick = onRequestMicPermission,
-        )
-        SettingSwitchRow("离线模式", offlineMode, onToggleOffline)
-        SettingActionRow(
-            title = "DeepSeek 凭据",
-            actionLabel = if (hasDeepSeekKey) "已配置" else "配置",
-            onClick = onOpenDeepSeekKeyDialog,
-        )
-        SettingActionRow(
-            title = "设备同步配对",
-            actionLabel = pairLabel,
-            onClick = onOpenPairingDialog,
-        )
-        SettingActionRow(
-            title = "离线模型",
-            actionLabel = if (asrEngineMode == AsrEngineMode.COHERE_NANO_ARM64_CPU) "Cohere Nano" else "阶段 1 假文本",
-            onClick = onOpenModelDialog,
-        )
+    LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Spacer(Modifier.height(12.dp))
+            Text("设置", style = MaterialTheme.typography.titleLarge)
+            Spacer(Modifier.height(4.dp))
+        }
+        item {
+            SettingActionRow(
+                title = "无障碍输入通道",
+                actionLabel = if (accessibilityReady) "已开启" else "前往开启",
+                onClick = onOpenAccessibilitySettings,
+            )
+        }
+        item {
+            SettingActionRow(
+                title = "麦克风权限",
+                actionLabel = if (micPermissionGranted) "已授权" else "授权",
+                onClick = onRequestMicPermission,
+            )
+        }
+        item {
+            SettingSwitchRow("离线模式", offlineMode, onToggleOffline)
+        }
+        item {
+            SettingActionRow(
+                title = "语音识别接口",
+                actionLabel = if (hasAsrKey) "已配置" else "配置",
+                onClick = onOpenAsrDialog,
+            )
+        }
+        item {
+            SettingActionRow(
+                title = "DeepSeek 凭据",
+                actionLabel = if (hasDeepSeekKey) "已配置" else "配置",
+                onClick = onOpenDeepSeekKeyDialog,
+            )
+        }
+        item {
+            SettingActionRow(
+                title = "设备同步配对",
+                actionLabel = pairLabel,
+                onClick = onOpenPairingDialog,
+            )
+        }
+        item {
+            SettingActionRow(
+                title = "识别引擎与压测",
+                actionLabel = engineShort,
+                onClick = onOpenModelDialog,
+            )
+            Spacer(Modifier.height(12.dp))
+        }
     }
 }
 

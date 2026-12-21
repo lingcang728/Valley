@@ -40,7 +40,7 @@ object ValleyMobileRepository {
     private val _mode = MutableStateFlow(DictationMode.FAITHFUL)
     val mode: StateFlow<DictationMode> = _mode.asStateFlow()
 
-    private val _offlineMode = MutableStateFlow(true)
+    private val _offlineMode = MutableStateFlow(false)
     val offlineMode: StateFlow<Boolean> = _offlineMode.asStateFlow()
 
     private val _history = MutableStateFlow<List<AllowlistedHistoryPayload>>(emptyList())
@@ -112,6 +112,35 @@ object ValleyMobileRepository {
     }
 
     fun effectiveDictionary(): EffectiveDictionarySnapshot = _dictionary.value
+
+    @Synchronized
+    fun addLocalDictionaryEntry(canonical: String, alias: String) {
+        val cleanCan = canonical.trim()
+        if (cleanCan.isEmpty()) return
+        val cleanAlias = alias.trim()
+        val cur = _dictionary.value
+        val mutable = cur.entries.toMutableList()
+        val idx = mutable.indexOfFirst { it.canonical.equals(cleanCan, ignoreCase = true) }
+        if (idx >= 0) {
+            val prev = mutable[idx]
+            val merged = if (cleanAlias.isNotEmpty() && !prev.aliases.contains(cleanAlias) && !cleanAlias.equals(prev.canonical, ignoreCase = true)) {
+                prev.aliases + cleanAlias
+            } else {
+                prev.aliases
+            }
+            mutable[idx] = prev.copy(aliases = merged)
+        } else {
+            mutable.add(0, EffectiveAliasEntry(cleanCan, if (cleanAlias.isNotEmpty()) listOf(cleanAlias) else emptyList()))
+        }
+        val next = EffectiveDictionarySnapshot(
+            version = cur.version + 1L,
+            updatedAtEpochMs = System.currentTimeMillis(),
+            entries = mutable,
+        )
+        syncReducer.applyEffectiveDictionary(next)
+        db?.replaceEffectiveDictionary(next)
+        _dictionary.value = syncReducer.dictionarySnapshot
+    }
 
     @Synchronized
     fun appendLocalHistory(record: AllowlistedHistoryPayload) {

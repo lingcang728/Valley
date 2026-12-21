@@ -56,7 +56,7 @@ object CommitGuard {
         if (inputClass == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) {
             return true
         }
-        val hint = "${node.hintText.orEmpty()} ${node.viewIdResourceName.orEmpty()}".lowercase()
+        val hint = "${node.hintText?.toString().orEmpty()} ${node.viewIdResourceName.orEmpty()}".lowercase()
         return hint.contains("password") || hint.contains("passwd") || hint.contains("otp") ||
             hint.contains("验证码") || hint.contains("密码") || hint.contains("支付")
     }
@@ -75,12 +75,13 @@ object CommitGuard {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return CommitDecision.Abort(sessionId, AbortReason.EMPTY_TEXT)
 
-        val reason = checkHealth(start)
+        val healthErr = checkHealth(start)
             ?: checkHealth(stop)
             ?: checkHealth(preCommit)
+        val reason = healthErr
             ?: compare(start!!, stop!!)
-            ?: compare(start, preCommit!!)
-            ?: compare(stop, preCommit)
+            ?: compare(start!!, preCommit!!)
+            ?: compare(stop!!, preCommit!!)
 
         return if (reason != null) {
             CommitDecision.FallbackManualCopy(sessionId, trimmed, reason)

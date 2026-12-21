@@ -2,11 +2,13 @@ package local.valley.voice.polish
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import local.valley.voice.sync.DictationMode
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -24,11 +26,17 @@ private data class DeepSeekMessage(
 )
 
 @Serializable
+private data class DeepSeekThinking(
+    val type: String = "disabled",
+)
+
+@Serializable
 private data class DeepSeekChatRequest(
     val model: String,
     val messages: List<DeepSeekMessage>,
-    val temperature: Double = 0.1,
+    val temperature: Double = 0.0,
     val stream: Boolean = false,
+    val thinking: DeepSeekThinking? = null,
 )
 
 @Serializable
@@ -51,10 +59,10 @@ private data class DeepSeekChatResponse(
 class DeepSeekPolishClient(
     private val endpointUrl: String = "https://api.deepseek.com/v1/chat/completions",
     private val model: String = "deepseek-flash",
-    private val timeoutMs: Int = 8_000,
+    private val timeoutMs: Int = 15_000,
     private val httpInvoker: (suspend (apiKey: String, requestJson: String) -> String)? = null,
 ) {
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
     suspend fun polishOrFallback(
         faithfulText: String,
@@ -78,15 +86,16 @@ class DeepSeekPolishClient(
             messages = listOf(
                 DeepSeekMessage(
                     role = "system",
-                    content = "你是忠实语音整理助手。仅修正明显口误、改口与标点，保留否定词、数字、文件名与中英专名，不扩写、不总结，只输出最终文本。",
+                    content = "你是忠实语音整理助手。仅修正明显口误、改口与标点，保留否定词、数字、文件名、情绪语气词与中英专名，绝不脑补未说出的词、不扩写、不总结，只输出最终文本。",
                 ),
                 DeepSeekMessage(role = "user", content = faithfulText),
             ),
+            thinking = if (endpointUrl.contains("api.deepseek.com")) DeepSeekThinking("disabled") else null,
         )
 
         return try {
             val payload = json.encodeToString(req)
-            val body = httpInvoker?.invoke(apiKey, payload) ?: postJson(apiKey, payload)
+            val body = invokeWithRetry(apiKey, payload)
             val parsed = json.decodeFromString<DeepSeekChatResponse>(body)
             val cleaned = parsed.choices.firstOrNull()?.message?.content?.trim().orEmpty()
             if (cleaned.isEmpty()) {
@@ -99,6 +108,21 @@ class DeepSeekPolishClient(
         } catch (_: Throwable) {
             PolishOutcome(text = faithfulText, usedPolish = false, briefNote = "整理超时，已用忠实稿")
         }
+    }
+
+    private suspend fun invokeWithRetry(apiKey: String, payload: String): String {
+        var lastErr: IOException? = null
+        for (attempt in 0..1) {
+            try {
+                return httpInvoker?.invoke(apiKey, payload) ?: postJson(apiKey, payload)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (io: IOException) {
+                lastErr = io
+                if (attempt == 0) delay(180L)
+            }
+        }
+        throw lastErr ?: IOException("DeepSeek IO error")
     }
 
     private suspend fun postJson(apiKey: String, payload: String): String = withContext(Dispatchers.IO) {

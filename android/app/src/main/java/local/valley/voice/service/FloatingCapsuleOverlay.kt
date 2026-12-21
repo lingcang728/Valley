@@ -8,11 +8,13 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 
 /**
  * 无障碍悬浮层控制器（API 33+）。
@@ -28,8 +30,18 @@ class FloatingCapsuleOverlay(
 ) {
     private val windowManager = context.getSystemService(WindowManager::class.java)
     private var rootView: View? = null
+    private var rootParams: WindowManager.LayoutParams? = null
+    private var ballX: Int = dp(14)
+    private var ballY: Int = dp(116)
 
     fun showIdleBall() {
+        val touchSlop = dp(10)
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var dragged = false
+
         val btn = Button(context).apply {
             text = "说"
             setTextColor(Color.WHITE)
@@ -41,10 +53,59 @@ class FloatingCapsuleOverlay(
                 setColor(Color.parseColor("#EA2F7A5D"))
                 setStroke(dp(1), Color.parseColor("#77FFFFFF"))
             }
-            contentDescription = "开始听写"
-            setOnClickListener { onStart() }
+            contentDescription = "开始听写（可拖动）"
+            setOnTouchListener { v, event ->
+                val lp = rootParams ?: return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        startX = lp.x
+                        startY = lp.y
+                        dragged = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (downRawX - event.rawX).toInt()
+                        val dy = (downRawY - event.rawY).toInt()
+                        if (abs(dx) > touchSlop || abs(dy) > touchSlop) dragged = true
+                        if (dragged) {
+                            lp.x = (startX + dx).coerceAtLeast(dp(6))
+                            lp.y = (startY + dy).coerceAtLeast(dp(48))
+                            ballX = lp.x
+                            ballY = lp.y
+                            runCatching { windowManager.updateViewLayout(v, lp) }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!dragged) {
+                            v.performClick()
+                            onStart()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
-        mount(btn, Gravity.END or Gravity.BOTTOM, dp(14), dp(116))
+        mount(btn, Gravity.END or Gravity.BOTTOM, ballX, ballY)
+    }
+
+    fun showProcessingCapsule(statusLabel: String = "识别中…") {
+        val pill = TextView(context).apply {
+            text = statusLabel
+            setTextColor(Color.parseColor("#16201B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#E6FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#332F7A5D"))
+            }
+        }
+        mount(pill, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM, 0, dp(116))
     }
 
     fun showRecordingCapsule(statusLabel: String = "离线听写") {
@@ -198,6 +259,7 @@ class FloatingCapsuleOverlay(
         rootView?.let { view ->
             runCatching { windowManager.removeView(view) }
             rootView = null
+            rootParams = null
         }
     }
 
@@ -218,6 +280,7 @@ class FloatingCapsuleOverlay(
         runCatching {
             windowManager.addView(view, params)
             rootView = view
+            rootParams = params
         }
     }
 

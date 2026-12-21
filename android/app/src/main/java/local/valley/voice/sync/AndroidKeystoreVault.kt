@@ -23,6 +23,38 @@ class AndroidKeystoreVault(context: Context) : DeviceCredentialVault {
 
     override fun hasDeepSeekApiKey(): Boolean = prefs.contains(KEY_DEEPSEEK_CIPHER)
 
+    fun hasAsrApiKey(): Boolean = prefs.contains(KEY_ASR_API_CIPHER)
+
+    fun storeAsrApiKey(apiKey: String) {
+        val trimmed = apiKey.trim()
+        if (trimmed.isEmpty()) {
+            clearAsrApiKey()
+            return
+        }
+        putEncrypted(KEY_ASR_API_CIPHER, trimmed.toByteArray(Charsets.UTF_8))
+    }
+
+    fun clearAsrApiKey() {
+        prefs.edit().remove(KEY_ASR_API_CIPHER).apply()
+    }
+
+    internal fun readAsrApiKeyInternal(): String? =
+        getDecrypted(KEY_ASR_API_CIPHER)?.toString(Charsets.UTF_8)
+
+    fun getAsrEndpoint(defaultUrl: String): String =
+        prefs.getString(KEY_ASR_ENDPOINT, null)?.takeIf { it.isNotBlank() } ?: defaultUrl
+
+    fun setAsrEndpoint(url: String) {
+        prefs.edit().putString(KEY_ASR_ENDPOINT, url.trim()).apply()
+    }
+
+    fun getAsrModel(defaultModel: String): String =
+        prefs.getString(KEY_ASR_MODEL, null)?.takeIf { it.isNotBlank() } ?: defaultModel
+
+    fun setAsrModel(model: String) {
+        prefs.edit().putString(KEY_ASR_MODEL, model.trim()).apply()
+    }
+
     override fun hasDeviceSyncToken(): Boolean = prefs.contains(KEY_SYNC_TOKEN_CIPHER)
 
     override fun hasContentEncryptionKey(): Boolean = prefs.contains(KEY_CONTENT_KEY_CIPHER)
@@ -115,6 +147,9 @@ class AndroidKeystoreVault(context: Context) : DeviceCredentialVault {
         private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
 
         private const val KEY_DEEPSEEK_CIPHER = "enc_deepseek_api_key"
+        private const val KEY_ASR_API_CIPHER = "enc_asr_api_key"
+        private const val KEY_ASR_ENDPOINT = "asr_endpoint_url"
+        private const val KEY_ASR_MODEL = "asr_model_name"
         private const val KEY_SYNC_TOKEN_CIPHER = "enc_device_sync_token"
         private const val KEY_CONTENT_KEY_CIPHER = "enc_content_cek"
     }

@@ -2,6 +2,7 @@ package local.valley.voice.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +12,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.valley.voice.asr.AsrEngine
@@ -18,6 +23,7 @@ import local.valley.voice.asr.AsrEngineMode
 import local.valley.voice.asr.FakeTextAsrEngine
 import local.valley.voice.asr.ModelArtifactDownloader
 import local.valley.voice.asr.NativeNanoAsrEngine
+import local.valley.voice.asr.OpenAiCompatibleAsrEngine
 import local.valley.voice.polish.DeepSeekPolishClient
 import local.valley.voice.safety.CommitDecision
 import local.valley.voice.safety.CommitGuard
@@ -48,6 +54,7 @@ class ValleyAccessibilityService : AccessibilityService() {
     private lateinit var vault: AndroidKeystoreVault
     private val fakeAsrEngine: AsrEngine = FakeTextAsrEngine()
     private var nativeNanoEngine: NativeNanoAsrEngine? = null
+    private var cloudAsrEngine: OpenAiCompatibleAsrEngine? = null
     private val polishClient = DeepSeekPolishClient()
 
     private var activeSessionId: String? = null
@@ -57,9 +64,15 @@ class ValleyAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        _serviceConnected.value = true
         vault = AndroidKeystoreVault(this)
         nativeNanoEngine = NativeNanoAsrEngine(
             ModelArtifactDownloader(File(filesDir, "valley_models")),
+        )
+        cloudAsrEngine = OpenAiCompatibleAsrEngine(
+            endpointProvider = { vault.getAsrEndpoint(OpenAiCompatibleAsrEngine.DEFAULT_ENDPOINT) },
+            modelProvider = { vault.getAsrModel(OpenAiCompatibleAsrEngine.DEFAULT_MODEL) },
+            apiKeyProvider = { vault.readAsrApiKeyInternal() },
         )
         overlay = FloatingCapsuleOverlay(
             context = this,
@@ -97,9 +110,11 @@ class ValleyAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        _serviceConnected.value = false
         runCatching { ValleyMicForegroundService.stop(this) }
         runCatching { nativeNanoEngine?.close() }
         nativeNanoEngine = null
+        cloudAsrEngine = null
         if (::overlay.isInitialized) overlay.dismiss()
         serviceScope.cancel()
         super.onDestroy()
@@ -130,25 +145,38 @@ class ValleyAccessibilityService : AccessibilityService() {
         startAnchor = null
 
         ValleyMicForegroundService.stop(this)
-        val health = MicCaptureBus.health()
-        val hasValidPcm = health.hasValidAudio
+        overlay.showProcessingCapsule("识别中…")
 
         serviceScope.launch {
-            val rawChunk = withContext(Dispatchers.Default) {
+            delay(80L)
+            val health = MicCaptureBus.health()
+            val hasValidPcm = health.hasValidAudio
+
+            val decodeResult = withContext(Dispatchers.Default) {
                 val pcm = MicCaptureBus.pipeline.nextPendingChunk(flush = true)
-                val samples = pcm?.samples ?: ShortArray(160)
-                val activeEngine: AsrEngine =
-                    if (ValleyMobileRepository.currentAsrEngineMode() == AsrEngineMode.COHERE_NANO_ARM64_CPU) {
-                        nativeNanoEngine ?: fakeAsrEngine
-                    } else {
-                        fakeAsrEngine
-                    }
-                val decoded = activeEngine.decodeChunk(samples, sessionId)
-                if (decoded.isSuccess && pcm != null) {
-                    MicCaptureBus.pipeline.markChunkDecoded(pcm.endFrame)
+                val samples = pcm?.samples ?: ShortArray(0)
+                val activeEngine: AsrEngine = when (ValleyMobileRepository.currentAsrEngineMode()) {
+                    AsrEngineMode.OPENAI_COMPATIBLE_API -> cloudAsrEngine ?: fakeAsrEngine
+                    AsrEngineMode.COHERE_NANO_ARM64_CPU -> nativeNanoEngine ?: fakeAsrEngine
+                    AsrEngineMode.PHASE1_FAKE_TEXT -> fakeAsrEngine
                 }
-                decoded.getOrDefault("")
+                if (!hasValidPcm) {
+                    Result.success("")
+                } else {
+                    val decoded = activeEngine.decodeChunk(samples, sessionId)
+                    if (decoded.isSuccess && pcm != null) {
+                        MicCaptureBus.pipeline.markChunkDecoded(pcm.endFrame)
+                    }
+                    decoded
+                }
             }
+            if (decodeResult.isFailure) {
+                val msg = decodeResult.exceptionOrNull()?.message?.take(36) ?: "识别失败"
+                overlay.showBriefToast("识别失败：$msg")
+                mainHandler.postDelayed({ overlay.showIdleBall() }, 2400L)
+                return@launch
+            }
+            val rawChunk = decodeResult.getOrDefault("")
 
             val normalized = ValleyTextBridge.normalize(rawChunk)
             val dict = ValleyMobileRepository.effectiveDictionary()
@@ -210,7 +238,8 @@ class ValleyAccessibilityService : AccessibilityService() {
             ?: return null
         val windowId = focused.windowId
         val pkg = focused.packageName?.toString().orEmpty()
-        val nodeKey = "${focused.viewIdResourceName.orEmpty()}#${focused.className}#${focused.hashCode()}"
+        val bounds = Rect().also { focused.getBoundsInScreen(it) }
+        val nodeKey = "${focused.viewIdResourceName.orEmpty()}#${focused.className}#${focused.inputType}#${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}"
         val sensitive = CommitGuard.isSensitiveNode(focused)
         val hasIme = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             inputMethod?.currentInputConnection != null
@@ -265,6 +294,11 @@ class ValleyAccessibilityService : AccessibilityService() {
             FallbackReason.UNCERTAIN_STATE -> "状态变化，请手动复制"
         }
         return if (polishNote != null) "$base · $polishNote" else base
+    }
+
+    companion object {
+        private val _serviceConnected = MutableStateFlow(false)
+        val serviceConnected: StateFlow<Boolean> = _serviceConnected.asStateFlow()
     }
 }
 
