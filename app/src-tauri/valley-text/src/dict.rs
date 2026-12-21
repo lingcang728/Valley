@@ -29,7 +29,7 @@ pub struct Suggestion {
 
 /// 学到的词。`id`、`updated`（毫秒）、`deleted`、`owner`、`device` 是同步用的；
 /// 删掉的词留空白标记（别名清空、`deleted`），匹配和界面都不看它，同一个词再学到就复活。
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LearnedEntry {
     #[serde(default)]
     pub id: String,
@@ -511,6 +511,8 @@ pub struct ContextGroup {
 pub struct Vocab {
     #[serde(rename = "_说明", skip_serializing_if = "String::is_empty")]
     pub note: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hotwords: Vec<String>,
     pub entries: Vec<AliasEntry>,
     pub context: Vec<ContextGroup>,
 }
@@ -594,12 +596,41 @@ fn mistake_hints_for(text: &str, suggestions: &[Suggestion], max_hints: usize) -
     out
 }
 
-/// 一份可直接用的词典：分拣后的词条、学到的词和内置别名合在一起，外加学词待确认建议（给 `<terms>`）。
+/// 一份可直接用的词典：分拣后的词条、学到的词和内置别名合在一起，外加学词待确认建议（给 `<terms>`）和识别热词（给 `RunParams.prompt`）。
 #[derive(Default)]
 pub struct Dict {
     matcher: Matcher,
     suggestions: Vec<Suggestion>,
     context: Vec<ContextGroup>,
+    hotwords: Vec<String>,
+}
+
+fn looks_like_url_or_domain(term: &str) -> bool {
+    let low = term.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return true;
+    }
+    [".com", ".cn", ".org", ".net", ".io", ".page", ".dev", ".app"]
+        .iter()
+        .any(|suf| low.ends_with(suf))
+}
+
+fn build_hotwords(vocab: &Vocab) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in &vocab.hotwords {
+        let term = raw.trim();
+        let chars = term.chars().count();
+        if chars < 2 || chars > 32 || term.chars().any(|c| c.is_control()) || looks_like_url_or_domain(term) {
+            continue;
+        }
+        let key = norm_key(term);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push(term.to_string());
+    }
+    out
 }
 
 impl Dict {
@@ -615,7 +646,8 @@ impl Dict {
                 all.push(entry);
             }
         }
-        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
+        let hotwords = build_hotwords(vocab);
+        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone(), hotwords }
     }
 
     /// 从数据目录读 `dictionary-v2.json`、`learned.json` 和 `vocab.json`；前两个不存在当空，`vocab.json` 不存在用程序自带的默认值。
@@ -708,6 +740,30 @@ impl Dict {
         }
         out
 }
+
+    /// 传给本地 ASR 引擎（如 Qwen3-ASR）`RunParams.prompt` 的紧凑热词表，严格限制词数和字节数避免拖慢预填充或引入幻觉。
+    pub fn asr_prompt(&self, max_terms: usize, max_bytes: usize) -> String {
+        if max_terms == 0 || max_bytes == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut count = 0usize;
+        for term in &self.hotwords {
+            if count >= max_terms {
+                break;
+            }
+            let sep_len = if out.is_empty() { 0 } else { 2 };
+            if out.len() + sep_len + term.len() > max_bytes {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(term);
+            count += 1;
+        }
+        out
+    }
 
     pub fn is_canonical(&self, word: &str) -> bool {
         self.matcher.is_canonical(word)
@@ -914,6 +970,41 @@ mod tests {
         let fallback = Dict::load(&empty);
         std::fs::remove_dir_all(&empty).ok();
         assert!(fallback.unwrap().candidates_for("山谷录音", 8).contains(&"Typeless".to_owned()));
+    }
+
+    #[test]
+    fn asr_prompt_uses_only_explicit_vocab_hotwords_within_budget() {
+        let base = vec![
+            AliasEntry { canonical: "豆包输入法".into(), aliases: vec![] },
+        ];
+        let learned = LearnedStore {
+            suggestions: vec![],
+            learned: vec![
+                LearnedEntry { canonical: "ZeppBridge".into(), deleted: false, ..Default::default() },
+            ],
+        };
+        // 默认不显式配置 hotwords 时返回空串，避免全局静态热词把无关词强拉偏移（如 Gadget Bridge→ZeppBridge）
+        let empty_vocab = Vocab {
+            entries: vec![AliasEntry { canonical: "DeepSeek".into(), aliases: vec![] }],
+            ..Default::default()
+        };
+        assert_eq!(Dict::build(&base, &learned, &empty_vocab).asr_prompt(20, 200), "");
+
+        let vocab = Vocab {
+            hotwords: vec![
+                "Typeless".into(),
+                "MSIX".into(),
+                ".env".into(),
+                "typeless".into(),
+                "zeppbridge.com".into(),
+            ],
+            ..Default::default()
+        };
+        let dict = Dict::build(&base, &learned, &vocab);
+        assert_eq!(dict.asr_prompt(20, 200), "Typeless, MSIX, .env");
+        let capped = dict.asr_prompt(3, 15);
+        assert_eq!(capped, "Typeless, MSIX");
+        assert!(capped.len() <= 15);
     }
 
 }

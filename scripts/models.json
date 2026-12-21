@@ -1,12 +1,12 @@
 {
   "asr": {
-    "name": "Cohere Transcribe 2.0",
-    "quantizer": "devopsfortunato",
-    "quant": "Q8_0 / FFN Q4_K",
+    "name": "Qwen3-ASR 1.7B",
+    "quantizer": "handy-computer",
+    "quant": "Q6_K",
     "dir": "transcribe.cpp/models",
-    "bytes": 1644573056,
-    "sha": "9b35f7df94743346619d7af2b80ef3475e0b446ba600a197f3c3ec48564a59b3",
-    "url": "https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/resolve/6116912e38eeb11eca8382fa44f57417b4bddfa2/cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf",
+    "bytes": 1692554208,
+    "sha": "c75a961b7134a6c952d89797865cb0d0376876185aee04ef6d12c31c2952e4e1",
+    "url": "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f/Qwen3-ASR-1.7B-Q6_K.gguf",
     "modelscope": null
   }
 }

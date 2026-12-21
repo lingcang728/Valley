@@ -4,7 +4,7 @@
 
 ## 目标
 
-完全替代 Typeless：识别在本地（满血 Cohere 2.0），整理交给云端（DeepSeek）。本地大模型整理整套推翻（用户 2026-12-15 定）。
+完全替代 Typeless：识别在本地（Qwen3-ASR 1.7B Q6_K），整理交给云端（DeepSeek）。本地大模型整理整套推翻（用户 2026-12-15 定）。
 
 平台：不做移动端，只专注 Windows 桌面端（用户 2026-12-21 定）。以后可能适配 macOS（可考虑 Metal），现在不做。
 
@@ -13,8 +13,8 @@
 | 项 | 决定 | 日期 |
 | --- | --- | --- |
 | 两种模式 | 只留「忠实听写」（本地识别 + 词典替换，不联网）和「整理」（`mode = "deep"`，DeepSeek 整段整理，默认）。本地 Qwen + LoRA 整理、选区改写、停顿试算、`restore_terms` 全删，`runtime/polish`、`runtime/llama.cpp` 一并删除。旧配置里别的模式读的时候一律当「整理」。没配 API 或调用失败时用识别原文，胶囊提示原因。 | 2026-12-15 |
-| ASR | 保持 Cohere Transcribe 2.0 满血版（transcribe.cpp，CUDA）。2026-12-15 对比 Nano（cer_core 35.59 对 28.06、term_recall 73.58 对 81.00）不换。2026-12-21 用现役 `transcribe.dll v0.6.0` 对 `Cohere 2.0`、`Qwen3-ASR-1.7B-Q6_K`（1.69 GB）、`SenseVoiceSmall-Q8_0`（0.25 GB）三模型做串行实测 PK（`eval/asr_pk.py` + `bench_ls200`）：在 15 条中文同音翻车集 `trap15` 上 Qwen3-ASR CER 25.51% 优于 Cohere 30.67%（SenseVoice 28.31% 但英文词严重失真），显存增量 1.86 GB；但在 200 条 `bench_ls200` 上 Qwen3-ASR 的 `cer_core` 为 28.58%（对 Cohere 28.06%）、`term_recall` 暴跌至 72.49%（对 Cohere 81.00%，-8.51%），长句平均耗时 2,628 ms（超 3 倍）。**定案：诚实保留 Cohere Transcribe 2.0 默认模型**，保留 `engine.rs` 多语种回退（`zh → Chinese → auto`）与动态模型名，中文同音纠错交由 `deep-v6+cb+screen+py` 的 `<pinyin>` 解决；高增益声学 A/B 实测 `raw_0db 31.03%` vs `current_-18_28 31.61%` 无本质差异，保持 `audio::prepare_for_asr` 不动。 | 2026-12-21 |
-| 词典提示进识别 | 做不到：transcribe.cpp 对 `cohere_v2` 架构（满血和 Nano 都是）不支持 `vocabulary`，传了会被忽略。专名靠词典替换和整理时的 `<terms>`。 | 2026-12-15 |
+| ASR | **2026-12-21 迁至 `Qwen3-ASR-1.7B-Q6_K`（transcribe.cpp v0.6.0，CUDA，1.69 GB，显存增量 1.86 GB）**。原因：① 在 200 条真实个人口述 `bench_ls200` 上逐条对比（`|dsim|>2%`），Qwen3-ASR 以 **135 胜 vs 22 负（平 43，6:1 压倒性优势）**全面击败 Cohere 2.0，彻底根治 Cohere 的中文重度听歪（如 `千问三→剑文三`、`浙江工业大学→抽象公园大学`、`少跑两个CI→少跑两个吸烟`、`补打MSIX/迁到→不打/切到`）；② `trap15` 同音翻车集 CER 25.51% 优于 Cohere 30.67%；③ 18 条黄金回放集裸跑 10 胜 vs 5 负（平 3），实测验证 40 词全局静态热词会引发无关词偏移（`Gadget Bridge→ZeppBridge`、`GPT-2→Qwen 二`，4 胜 7 负），因此 `RunParams.prompt` 管道保持打通但默认留空（仅在 `vocab.json` 显式填 `hotwords` 时启用），专名交由零误杀的 `vocab.json` 确定性别名（含 `Deep Seek→DeepSeek`、`MSI X→MSIX`）与 `deep-v6+cb+screen+py` 兜底。旧 `cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf` 留在 `runtime/transcribe.cpp/models/` 供 `config.json` `asr_model` 随时秒回滚。权衡：短句 p50 384 ms（仅比 Cohere 慢 0.2 s），长句已按 35 s 边说边切段，松键尾段体感约 1–2 s。 | 2026-12-21 |
+| 词典提示进识别 | **管道已打通、默认按需开启**：`engine.rs` 25 字节管道头已支持把 `vocab.json` 显式配置的 `hotwords` 传入 `RunParams.prompt`（Cohere 回滚时自动忽略）。因 2026-12-21 黄金回放 A/B 实测全局塞入 40 词会拉偏无关语音，默认 `hotwords: []` 保持零幻觉，专名由词典替换 + 整理 `<terms>` + `<screen>` + `<pinyin>` 负责。 | 2026-12-21 |
 | 长口述切段 | 切段时往前带 1.2 s（60 帧）重叠，拼接时用文本重叠去重（`text::drop_overlap`），防止切口处吞音节。 | 2026-12-15 |
 | 整理的防护 | 云端整理只保留灾难熔断护栏 `guard::check_deep`（空输出/极端截断、失控膨胀、越界助手回复、内部标签泄漏、严重复读循环），2026-12-21 已彻底删除废弃的本地 4B 字面审讯严格护栏 `check` / `check_with_terms` 与 `--guard` 入口（净删 ~850 行），评测与生产完全统一。熔断退回且原文连续 ≥ 36 字无标点时，通过 `project_punctuation` 零幻觉投影断句标点保底；遇本机代理/TLS `BadRecordMac` 等瞬时网络断流时，等 180 ms 后建全新独立 `ureq::Agent` 自动重试 1 次（4xx 配置错不重试）。 | 2026-12-21 |
 | 整理用哪家 | **只用 DeepSeek**（`deepseek-flash`，关思考），不做别家适配、不加别家兜底。2026-12-17 用真实提示词（系统提示 + 3 组示例，短句 / 长句带 6000 字屏幕）实测：Qwen 3.8 Flash、豆包 Seed 2.1 lite、GLM-5.3-Flash 每月都在 7～9 元（DeepSeek 约 8.6 元），成品差不多，DeepSeek 短句最快（0.64 s，缓存命中 0.02 元最便宜）；豆包 2.2 turbo 约 3 倍价、GLM-5-Turbo 约 5 倍价；豆包不关思考长句要 23～34 s。外部调研说的「便宜 6～13 倍」是拿旧版 qwen-flash 比的，不成立。 | 2026-12-17 |

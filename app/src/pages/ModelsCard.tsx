@@ -109,7 +109,7 @@ function useAsrModel() {
   return { ...state, check, cancel, setup }
 }
 
-/** 识别模型行：已就绪显示 Cohere Transcribe 2.0 + 绿色勾勾；未下载时直接点「下载」安装引擎与模型。 */
+/** 识别模型行：已就绪显示当前默认模型名 + 绿色勾勾；未下载时直接点「下载」安装引擎与模型。 */
 export function ModelRow({ label, help }: { label: string; help?: string }) {
   const { status, error, busy, installing, message, check, cancel, setup } = useAsrModel()
   const job = status?.job
