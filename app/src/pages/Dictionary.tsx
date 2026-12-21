@@ -7,11 +7,11 @@ import { GlassButtonGroup, GlassButtonGroupItem } from '@/components/liquid-glas
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { GlassSearch, type GlassSearchLayer } from '@/components/liquid-glass/glass-search'
 import { toast } from '@/components/liquid-glass/glass-toast'
-import { isTauri, useConfig } from '@/lib/config'
+import { isTauri } from '@/lib/config'
 import { autoPublishEffectiveDictionary } from '@/lib/desktopSync'
 import { buildActiveEntries, dictionaryItems, updateDecisions, useDecisions, type DictionaryDecisions } from '@/lib/dictSync'
 import { PILE_LABEL, type Pile, type TriageItem } from '@/lib/triage'
-import { Card, CardButton, CardSwitch, CardTabs, Empty, Tag } from './ui'
+import { Card, CardButton, CardTabs, Empty, Tag } from './ui'
 import { Deck } from './deck'
 
 /** 词条卡的分堆：导入分拣的三堆 + 学到的 + 忽略的。导入待确认的放在「待确认」卡。 */
@@ -172,12 +172,10 @@ type DecideFn = (items: TriageItem[], value: boolean | undefined) => void
 
 // ------------------------------------------------------------------ 待确认（学词建议 + 导入待分拣）
 
-const LEARN_HELP = `写入后 60 秒内，在同一个输入框里把听错的词改对，停顿约一秒，山谷会记下 **错 → 对**，胶囊会提示「已学会」，可以撤销。
+const LEARN_HELP = `在历史记录的双录对照中一键收词，或在此处点「添加」手动维护专名与常见误听写法。
 
-- 两个字以上的词，第一次改就生效
-- 单字、整句重写、和已有词冲突的改动不自动生效，放在这里等你确认
-- 输入框读不到时，点「添加」手动加
-- 读到的文字只在内存里比对，不存盘；密码框不读`
+- 历史页双录对照发现听错的专名时，点「收词」即可收入词典
+- 这里也存放历史导入与待确认的词条，确认后立即生效、可撤销`
 
 function PendingCard({ store, items, d, decide, act }: {
   store: LearnedStore
@@ -186,7 +184,6 @@ function PendingCard({ store, items, d, decide, act }: {
   decide: DecideFn
   act: Act
 }) {
-  const [config, patch] = useConfig()
   const [adding, setAdding] = useState(false)
   const [right, setRight] = useState('')
   const [wrong, setWrong] = useState('')
@@ -202,11 +199,9 @@ function PendingCard({ store, items, d, decide, act }: {
     act('accept_suggestion', { wrong: w, right: r }, `已收入 ${r}`, w ? () => void act('undo_learned', { wrong: w, right: r }) : undefined)
 
   return (
-    <Card title="待确认" help={LEARN_HELP} aside={<>
-      <span>学词</span>
-      <CardSwitch checked={config.learn} onChange={v => void patch({ learn: v })} />
+    <Card title="待确认" help={LEARN_HELP} aside={
       <CardButton size="sm" onClick={() => setAdding(!adding)}>{adding ? '取消' : '添加'}</CardButton>
-    </>}>
+    }>
       {adding && <form className="mb-3 flex flex-wrap items-center gap-2" onSubmit={async e => {
         e.preventDefault()
         if (!right.trim()) return

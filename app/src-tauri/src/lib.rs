@@ -3,7 +3,6 @@
 //! - 轻声语音 DSP 预处理（75Hz 高通 + 语音感知自适应响度归一化 + 软限幅 + 首尾静音缓冲 + 70ms 尾音保护）。
 //! - 长口述按停顿切段（带 1.2 秒重叠）边录边识别；整理模式松键后整段发云端（DeepSeek）。
 //! - 零阻塞极速上屏：剪贴板粘贴后立即隐藏胶囊并后台按序列号安全还原剪贴板（交付延迟 ~18ms）。
-//! - 纠错学习：粘贴后后台观察 60 秒，两个字以上的更正第一次就入词典（规则见 docs/decisions.md「学词」）。
 
 pub mod audio;
 pub mod config;
@@ -13,7 +12,6 @@ mod decode;
 pub mod dict;
 pub mod engine;
 pub mod history;
-pub mod learn;
 #[cfg(test)]
 mod perf;
 pub mod polish;
@@ -75,7 +73,6 @@ struct Offer {
 
 enum Ev {
     Hide(u64),
-    Learned(isize, learn::Note),
     BallStart(Instant, u64),
     BallDismiss(u64),
     Key(Key, Instant),
@@ -116,8 +113,6 @@ impl Overlay {
     fn drag(&self) -> u64 { self.drag.load(Ordering::Acquire) }
     pub(crate) fn orb(&self) -> u64 { self.orb.load(Ordering::Acquire) }
     fn next(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
-    /// 有球或结果卡片时，学词提示和摇鼠标出球都不打扰。
-    fn occupied(&self) -> bool { self.orb() != 0 || self.panel() != 0 }
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -157,10 +152,6 @@ fn apply_bindings(cfg: &config::Config) {
 }
 
 fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
-    show_at(app, near, c, None)
-}
-
-fn show_at(app: &AppHandle, near: isize, c: Capsule, left_x: Option<i32>) -> u64 {
     let g = OVERLAY.next();
     #[derive(Clone, Serialize)]
     struct View {
@@ -177,7 +168,6 @@ fn show_at(app: &AppHandle, near: isize, c: Capsule, left_x: Option<i32>) -> u64
     let keyboard = orb == 0 && matches!(c.state, CapsuleState::Listening | CapsuleState::Working);
     // 极快的第二次点击也要先把原生窗口摆好。处理中保留原拖动 ID。
     let initial = keyboard && c.state == CapsuleState::Listening;
-    if let Some(x) = left_x { place = win::Placement::Split(x); }
     if matches!(c.state, CapsuleState::Error | CapsuleState::Toast | CapsuleState::Card) && OVERLAY.drag() != 0 {
         place = win::Placement::NearOverlay;
     }
@@ -195,7 +185,7 @@ fn show_at(app: &AppHandle, near: isize, c: Capsule, left_x: Option<i32>) -> u64
         CapsuleState::Error | CapsuleState::Toast if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
         CapsuleState::Error => (448.0, 96.0),
         CapsuleState::Toast => (432.0, 88.0),
-        _ if typeless::hiding() && left_x.is_none() => CAPSULE_SIZE_TYPELESS,
+        _ if typeless::hiding() => CAPSULE_SIZE_TYPELESS,
         _ => CAPSULE_SIZE,
     };
     let app_ui = app.clone();
@@ -243,16 +233,6 @@ fn show_toast(app: &AppHandle, near: isize, text: impl Into<String>, after: Dura
             note: String::new(),
         },
     );
-    hide_later(app, g, after);
-}
-
-/// 学词提示。学会的词带「撤销」，多留几秒让人来得及点。
-fn show_learned_toast(app: &AppHandle, near: isize, note: learn::Note) {
-    let (note_field, after) = match &note.undo {
-        Some((wrong, right)) => (format!("undo\u{1f}{wrong}\u{1f}{right}"), Duration::from_millis(5000)),
-        None => (String::new(), Duration::from_millis(2600)),
-    };
-    let g = show(app, near, Capsule { state: CapsuleState::Toast, text: note.text, note: note_field });
     hide_later(app, g, after);
 }
 
@@ -408,7 +388,6 @@ struct Recording {
     busy: Option<win::Busy>,
     started: i64,
     raw_parts: Vec<String>,
-    demo: Option<typeless::Pair>,
     target: isize,
     field: Option<Vec<i32>>,
     from_ball: bool,
@@ -459,7 +438,6 @@ impl Recording {
             busy: Some(win::Busy::hold()),
             started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
             raw_parts: Vec::new(),
-            demo: None,
             target,
             field: None,
             from_ball: false,
@@ -657,7 +635,6 @@ fn deliver_final(
     target: isize,
     text: &str,
     extra_toast: &str,
-    allow_learn: bool,
     pinned: Option<&[i32]>,
     from_ball: bool,
 ) -> (&'static str, String) {
@@ -707,26 +684,12 @@ fn deliver_final(
             }
 
             let restore = focus == Focus::Editable;
-            let field = if allow_learn && eff_target != 0 && config::learning_enabled() {
-                let id = uia.and_then(win::Uia::field_id);
-                if id.is_none() {
-                    learn::log_line(app, &format!("拿不到输入框标识，这次不学词 app={}", win::exe_name(eff_target)));
-                }
-                id
-            } else { None };
             match paste_text_fast(text, restore, same_target) {
                 Ok(()) => {
                     if !extra_toast.is_empty() {
                         show_toast(app, eff_target, extra_toast, Duration::from_millis(2500));
                     } else {
                         hide(app);
-                    }
-                    if let Some(field) = field {
-                        let app_cb = app.clone();
-                        let t_cb = eff_target;
-                        learn::start_watch(app.clone(), eff_target, field, text.to_string(), move |note| {
-                            send_ev(&app_cb, Ev::Learned(t_cb, note));
-                        });
                     }
                     if restore {
                         ("paste:editable", focus_desc)
@@ -853,13 +816,6 @@ impl Controller {
             Ev::Hide(g) => {
                 if g == OVERLAY.generation() { hide(&self.app); }
             }
-            Ev::Learned(window, note) => {
-                // 用户可能改完就切走了，提示跟着当前前台窗口出现；正在录音或有面板时不打扰。
-                if self.recording.is_none() && !OVERLAY.occupied() {
-                    let near = if window == win::foreground() { window } else { win::foreground() };
-                    show_learned_toast(&self.app, near, note);
-                }
-            }
             Ev::BallStart(at, id) => {
                 if self.recording.is_some() || win::BUSY.load(Ordering::SeqCst) { return; }
                 if self.ball.as_ref().is_none_or(|b| b.id != id) { return; }
@@ -956,7 +912,7 @@ impl Controller {
         }
         win::swallow_alt_menu_if_held();
         let target = win::foreground();
-        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", false, None, false);
+        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", None, false);
     }
 
     fn start(&mut self, pressed: Instant, offer: Option<Offer>, from_ball: bool) {
@@ -967,7 +923,6 @@ impl Controller {
     fn open(&self, pressed: Instant, offer: Option<Offer>, from_ball: bool) -> Option<Recording> {
         let app = &self.app;
         win::swallow_alt_menu_if_held();
-        learn::finish_watch();
         if let Some(o) = &offer { win::return_overlay_focus(o.window); }
         let near = win::foreground();
         let cfg = config::get();
@@ -995,9 +950,8 @@ impl Controller {
             return None;
         }
         if st.cfg.mode == Mode::Deep && st.cfg.api_ready() { st.screen = context::capture(near); }
-        if !from_ball && typeless::shared() { st.demo = typeless::Pair::detect(near); }
-        typeless::recording_started(st.demo);
-        show_at(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() }, st.demo.map(|p| p.left_x));
+        typeless::recording_started();
+        show(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
         st.field = field;
         st.from_ball = from_ball;
         st.diag = st.cfg.keep_history && diag_dir(app).is_some();
@@ -1011,7 +965,7 @@ impl Controller {
     fn cancel(&mut self, by_user: bool) {
         let Some(st) = self.recording.take() else { return };
         st.screen.stop();
-        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10, None);
+        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
         if by_user && !st.from_ball && st.cfg.trigger == Trigger::Toggle {
             typeless::stop_recording(st.cfg.talk_keys.clone());
         }
@@ -1038,23 +992,10 @@ impl Controller {
             polished.guard_reasons.clear();
         }
         let t_deliver = Instant::now();
-        let (how, focus) = if let Some(pair) = st.demo {
-            if pair.insert(&polished.text) {
-                if polished.toast.is_empty() { hide(&self.app); }
-                else { show_toast(&self.app, st.target, &polished.toast, Duration::from_millis(2500)); }
-                ("demo:left", "Notepad".into())
-            } else {
-                show(&self.app, st.target, Capsule {
-                    state: CapsuleState::Card, text: polished.text.clone(), note: "左侧记事本写入未确认，请检查".into(),
-                });
-                ("card:demo", "Notepad".into())
-            }
-        } else {
-            deliver_final(
-                &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
-                st.cfg.learn, st.field.as_deref(), st.from_ball,
-            )
-        };
+        let (how, focus) = deliver_final(
+            &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
+            st.field.as_deref(), st.from_ball,
+        );
         // 交付完就算处理完，后面写历史和日志时热键、悬浮球、Typeless 同步已经可以用。
         st.busy = None;
         if how == "blocked:password" { return; }
@@ -1069,7 +1010,7 @@ impl Controller {
         win::swallow_alt_menu_if_held();
         st.screen.stop();
         // Typeless 在后台跟录：它的结果晚几秒才到，拦下它那次粘贴（长录音它更慢，多给些时间）。
-        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10, st.demo);
+        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
         log_keys(app, "结束");
         let held = released.saturating_duration_since(st.t0);
         win::return_overlay_focus(st.target);
@@ -1394,7 +1335,6 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
             send_ev(&app, Ev::BallDismiss(0));
         }
         if cfg.autostart != previous.autostart { win::set_autostart(cfg.autostart); }
-        if previous.learn && !cfg.learn { learn::cancel_watch(); }
         if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys
             || cfg.keep_history != previous.keep_history || cfg.typeless != previous.typeless
             || cfg.typeless_mode() != previous.typeless_mode() {

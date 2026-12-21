@@ -14,7 +14,6 @@ export interface Config {
   esc_raw: boolean
   shake_ball: boolean
   mic: string
-  learn: boolean
   keep_history: boolean
   autostart: boolean
   typeless: boolean
@@ -33,7 +32,6 @@ export const DEFAULT_CONFIG: Config = {
   esc_raw: true,
   shake_ball: true,
   mic: '',
-  learn: true,
   keep_history: true,
   autostart: true,
   typeless: true,

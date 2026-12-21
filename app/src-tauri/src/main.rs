@@ -18,11 +18,6 @@ fn main() {
         valley_lib::screen_probe(args.get(2).and_then(|a| a.to_str()).unwrap_or(""));
         return;
     }
-    // 评测脚本复用生产护栏（见 polish::guard_stdin）。
-    if args.get(1).is_some_and(|a| a == "--guard") {
-        valley_lib::polish::guard_stdin();
-        return;
-    }
     // 评测走和正式版同一份文字管线（见 polish::pipeline_stdin）。可选第二个参数是数据目录。
     if args.get(1).is_some_and(|a| a == "--pipeline") {
         let dir = match args.get(2) {

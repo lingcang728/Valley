@@ -81,8 +81,6 @@ pub struct Config {
     pub shake_ball: bool,
     /// 麦克风名字，空 = 系统默认。
     pub mic: String,
-    /// 纠错学习：上屏后观察输入框里的改动。
-    pub learn: bool,
     pub keep_history: bool,
     /// 开机登录后自动在托盘启动（写当前用户的 Run 注册表项）。
     pub autostart: bool,
@@ -115,7 +113,6 @@ impl Default for Config {
             esc_raw: true,
             shake_ball: true,
             mic: String::new(),
-            learn: true,
             keep_history: true,
             autostart: true,
             typeless: true,
@@ -177,11 +174,6 @@ pub fn dir() -> PathBuf {
 
 pub fn get() -> Config {
     cell().read().unwrap().clone()
-}
-
-/// 学词每次检查只需这个开关，避免重复复制快捷键、设备名和 API 凭据。
-pub fn learning_enabled() -> bool {
-    cell().read().unwrap().learn
 }
 
 /// 把前端发来的部分字段合进当前设置并存盘，返回合并后的设置。身份字段前端改不了。

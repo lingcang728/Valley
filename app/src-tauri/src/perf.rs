@@ -85,20 +85,14 @@ fn hot_paths() {
     measure("candidates-mixed", || {
         matcher.candidates_for(black_box(&aliased), 12)
     });
-    let a: Vec<_> = mixed.repeat(2).chars().collect();
-    let b: Vec<_> = aliased.repeat(2).chars().collect();
-    measure("guard-diff", || {
-        guard::edit_ops(black_box(&a), black_box(&b))
-    });
     // 同文检查快于系统时钟分辨率，分开持有两份文本，按每批 100 次计时。
     let copy = mixed.to_owned();
-    measure("guard-unchanged-100", || {
+    measure("guard-deep-100", || {
         for _ in 0..100 {
-            black_box(guard::check_with_terms(
+            black_box(guard::check_deep(
                 black_box(mixed),
                 black_box(&copy),
-                &[],
-                &[],
+                black_box(&copy),
             ));
         }
     });

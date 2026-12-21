@@ -1144,7 +1144,6 @@ pub fn make_capsule(hwnd: isize) {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Placement {
     Bottom,
-    Split(i32),
     Center,
     Resize,
     Stay,
@@ -1178,7 +1177,7 @@ pub(crate) fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: 
             // 鼠标松开后收到的延迟帧不能再把浮层带到新指针位置。
             if GetAsyncKeyState(1) >= 0 || GetCursorPos(&mut pt).is_err() { return; }
         }
-        let mon = if matches!(place, Placement::Bottom | Placement::Split(_) | Placement::Center) && near != 0 {
+        let mon = if matches!(place, Placement::Bottom | Placement::Center) && near != 0 {
             MonitorFromWindow(HWND(near as _), MONITOR_DEFAULTTONEAREST)
         } else {
             MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
@@ -1207,9 +1206,8 @@ pub(crate) fn show_capsule(hwnd: isize, near: isize, logical_w: f64, logical_h: 
             pt.x -= (dx * scale).round() as i32;
             pt.y -= (dy * scale).round() as i32;
         }
-        let (x, y) = if matches!(place, Placement::Bottom | Placement::Split(_)) {
-            let center = if let Placement::Split(x) = place { x } else { midpoint(wa.left, wa.right) };
-            (axis_position(center, w, wa.left, wa.right), wa.bottom - ht - (2.0 * scale).round() as i32)
+        let (x, y) = if place == Placement::Bottom {
+            (axis_position(midpoint(wa.left, wa.right), w, wa.left, wa.right), wa.bottom - ht - (2.0 * scale).round() as i32)
         } else {
             (axis_position(pt.x, w, wa.left, wa.right), axis_position(pt.y, ht, wa.top, wa.bottom))
         };

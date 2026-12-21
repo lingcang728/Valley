@@ -249,7 +249,7 @@ def cmd_polish_bench(bench_dir: Path, asr_name: str = "asr_prod.jsonl", out_name
             results.append({
                 "id": row["id"], "stratum": row["stratum"], "ms": row["ms"], "polish_ms": polish_ms,
                 "raw": row["raw_asr"], "draft": draft, "final": final_text, "reference": row["reference"],
-                "used_fallback": bool(r.get("used_fallback")), "guard_reasons": reasons, "strict_reasons": r.get("strict", []),
+                "used_fallback": bool(r.get("used_fallback")), "guard_reasons": reasons,
                 "terms": r.get("terms", []), "prompt_ver": r.get("prompt_ver"), "usage": r.get("usage"), "verdict": verdict,
                 "paragraphs": final_text.count("\n\n") + 1, "ref_paragraphs": row["reference"].count("\n\n") + 1,
                 "has_list": bool(re.search(r"(?m)^\s*(?:[1-9]\.|[-•*])\s+", final_text)),
