@@ -243,18 +243,42 @@ fn undo_learned(app: AppHandle, wrong: String, right: String) -> Result<(), Stri
     Ok(())
 }
 
+fn open_clipboard_retry() -> Result<arboard::Clipboard, &'static str> {
+    for attempt in 0..3 {
+        if let Ok(cb) = arboard::Clipboard::new() {
+            return Ok(cb);
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Err("剪贴板打不开")
+}
+
+fn set_clipboard_retry(cb: &mut arboard::Clipboard, text: &str) -> Result<(), &'static str> {
+    for attempt in 0..3 {
+        if cb.set_text(text.to_string()).is_ok() {
+            return Ok(());
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    Err("剪贴板写不进去")
+}
+
 fn copy_to_clipboard(text: &str) -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text.to_string()))
+    open_clipboard_retry()
+        .and_then(|mut cb| set_clipboard_retry(&mut cb, text))
         .is_ok()
 }
 
-/// 极速无阻塞粘贴：写入剪贴板 → 12ms 后发 Ctrl+V → 立刻返回让胶囊秒隐；
+/// 极速无阻塞粘贴：写入剪贴板（3×25ms 退避重试防瞬时锁占用）→ 12ms 后发 Ctrl+V → 立刻返回让胶囊秒隐；
 /// 若 `restore` 为 true，后台线程 260ms 后按系统剪贴板序号校验无新复制再还原原剪贴板文字。
 fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> Result<(), &'static str> {
-    let mut cb = arboard::Clipboard::new().map_err(|_| "剪贴板打不开")?;
+    let mut cb = open_clipboard_retry()?;
     let prev = if restore { cb.get_text().ok() } else { None };
-    cb.set_text(text.to_string()).map_err(|_| "剪贴板写不进去")?;
+    set_clipboard_retry(&mut cb, text)?;
     let seq_after = win::clipboard_seq();
     drop(cb);
     std::thread::sleep(Duration::from_millis(12));
@@ -628,82 +652,87 @@ fn decode_piece(
 /// 两种模式都用 Clean：41 条个人长短集实测，Cohere 2.0 Clean 相对 Verbatim 在长段 8 胜 22 平 0 负、覆盖率与相似度双升且略快。
 const ASR_STYLE: Style = Style::Clean;
 
-/// 把文字按 UI 自动化焦点状态交付到 `target`，返回交付方式标签和焦点描述。
+/// 无输入框交付策略：先自动复制到剪贴板，短句出 Toast，长句出带预览的结果卡。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonEditableAction {
+    Toast,
+    Card,
+}
+
+fn non_editable_action(text: &str) -> NonEditableAction {
+    if text.chars().count() <= 40 { NonEditableAction::Toast } else { NonEditableAction::Card }
+}
+
+/// 把文字按松键时的**当前实时前台窗口** UI 自动化焦点状态交付，返回（交付标签、焦点描述、实际交付窗口句柄）。
+/// 录音中途切过窗口不再拒写：只要松键时当前前台焦点是可编辑框（且非密码框），直接写入当前光标处。
 fn deliver_final(
     app: &AppHandle,
     uia: Option<&win::Uia>,
-    target: isize,
+    fallback_target: isize,
     text: &str,
     extra_toast: &str,
-    pinned: Option<&[i32]>,
     from_ball: bool,
-) -> (&'static str, String) {
-    let now_fg = win::foreground();
-    let same_target = || (target == 0 || win::foreground() == target)
-        && pinned.is_none_or(|field| uia.and_then(win::Uia::field_id).as_deref() == Some(field));
-    if !same_target() {
-        show(app, now_fg, Capsule {
-            state: CapsuleState::Card, text: text.to_owned(), note: "焦点已变，未写入".into(),
-        });
-        return ("card:switched", "switched".into());
-    }
+) -> (&'static str, String, isize) {
+    let fg = win::foreground();
+    let eff_target = if fg != 0 { fg } else { fallback_target };
+    let same_now = || eff_target == 0 || win::foreground() == eff_target;
 
-    let eff_target = if target != 0 { target } else { now_fg };
     let (focus, focus_desc) = uia
         .map(|u| u.probe(eff_target))
         .unwrap_or((Focus::Unknown, "no-uia".into()));
     trace!("焦点探测：{focus:?} ({focus_desc})");
 
-    if from_ball && focus != Focus::Editable && focus != Focus::Password {
-        show(app, eff_target, Capsule {
-            state: CapsuleState::Card, text: text.to_owned(), note: "未确认输入框".into(),
-        });
-        return ("card:no-field", focus_desc);
+    if focus == Focus::Password {
+        show_toast(app, eff_target, "密码框不自动写入", Duration::from_millis(2500));
+        return ("blocked:password", focus_desc, eff_target);
     }
-    match focus {
-        Focus::Password => {
-            show_toast(app, eff_target, "密码框不自动写入", Duration::from_millis(2500));
-            ("blocked:password", focus_desc)
-        }
-        Focus::NotEditable => {
-            let _ = copy_to_clipboard(text);
-            show_toast(
-                app,
-                eff_target,
-                "没有输入框，已复制 · Ctrl+V 粘贴",
-                Duration::from_millis(2600),
-            );
-            ("clipboard:not-editable", focus_desc)
-        }
-        Focus::Editable | Focus::Unknown => {
-            if !win::wait_modifiers_released() || !same_target() {
+    if focus == Focus::NotEditable || (from_ball && focus != Focus::Editable) {
+        let _ = copy_to_clipboard(text);
+        return match non_editable_action(text) {
+            NonEditableAction::Toast => {
+                show_toast(
+                    app,
+                    eff_target,
+                    "没有输入框，已复制 · Ctrl+V 粘贴",
+                    Duration::from_millis(2600),
+                );
+                ("clipboard:not-editable", focus_desc, eff_target)
+            }
+            NonEditableAction::Card => {
                 show(app, eff_target, Capsule {
-                    state: CapsuleState::Card, text: text.to_string(), note: "未写入，可复制".into(),
+                    state: CapsuleState::Card,
+                    text: text.to_owned(),
+                    note: "无输入框，已复制 · 可直接 Ctrl+V".into(),
                 });
-                return ("card:not-ready", focus_desc);
+                ("card:copied", focus_desc, eff_target)
             }
+        };
+    }
 
-            let restore = focus == Focus::Editable;
-            match paste_text_fast(text, restore, same_target) {
-                Ok(()) => {
-                    if !extra_toast.is_empty() {
-                        show_toast(app, eff_target, extra_toast, Duration::from_millis(2500));
-                    } else {
-                        hide(app);
-                    }
-                    if restore {
-                        ("paste:editable", focus_desc)
-                    } else {
-                        ("paste:unknown", focus_desc)
-                    }
-                }
-                Err(why) => {
-                    show(app, eff_target, Capsule {
-                        state: CapsuleState::Card, text: text.to_string(), note: why.into(),
-                    });
-                    ("card:clipboard-err", focus_desc)
-                }
+    if !win::wait_modifiers_released() || !same_now() {
+        let _ = copy_to_clipboard(text);
+        show(app, eff_target, Capsule {
+            state: CapsuleState::Card, text: text.to_string(), note: "未写入，已复制 · 可直接 Ctrl+V".into(),
+        });
+        return ("card:not-ready", focus_desc, eff_target);
+    }
+
+    let restore = focus == Focus::Editable;
+    match paste_text_fast(text, restore, same_now) {
+        Ok(()) => {
+            if !extra_toast.is_empty() {
+                show_toast(app, eff_target, extra_toast, Duration::from_millis(2500));
+            } else {
+                hide(app);
             }
+            let tag = if restore { "paste:editable" } else { "paste:unknown" };
+            (tag, focus_desc, eff_target)
+        }
+        Err(why) => {
+            show(app, eff_target, Capsule {
+                state: CapsuleState::Card, text: text.to_string(), note: why.into(),
+            });
+            ("card:clipboard-err", focus_desc, eff_target)
         }
     }
 }
@@ -738,6 +767,7 @@ struct Polished {
 struct Delivered {
     how: &'static str,
     focus: String,
+    delivered_hwnd: isize,
     asr_ms: u64,
     esc_raw: bool,
     released: Instant,
@@ -912,7 +942,7 @@ impl Controller {
         }
         win::swallow_alt_menu_if_held();
         let target = win::foreground();
-        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", None, false);
+        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", false);
     }
 
     fn start(&mut self, pressed: Instant, offer: Option<Offer>, from_ball: bool) {
@@ -992,15 +1022,15 @@ impl Controller {
             polished.guard_reasons.clear();
         }
         let t_deliver = Instant::now();
-        let (how, focus) = deliver_final(
+        let (how, focus, delivered_hwnd) = deliver_final(
             &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
-            st.field.as_deref(), st.from_ball,
+            st.from_ball,
         );
         // 交付完就算处理完，后面写历史和日志时热键、悬浮球、Typeless 同步已经可以用。
         st.busy = None;
         if how == "blocked:password" { return; }
         *self.app.state::<Arc<Shared>>().last.lock().unwrap() = polished.text.clone();
-        let done = Delivered { how, focus, asr_ms, esc_raw: control.raw, released, t_deliver };
+        let done = Delivered { how, focus, delivered_hwnd, asr_ms, esc_raw: control.raw, released, t_deliver };
         self.record(st, stopped, faithful, polished, done);
     }
 
@@ -1013,7 +1043,9 @@ impl Controller {
         typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
         log_keys(app, "结束");
         let held = released.saturating_duration_since(st.t0);
-        win::return_overlay_focus(st.target);
+        if st.from_ball {
+            win::return_overlay_focus(st.target);
+        }
 
         // 按住模式误触秒松：不等尾音，立即关闭。
         if st.committed_aliased.is_empty() && st.cfg.trigger == Trigger::Hold && held < MIN_HOLD {
@@ -1193,15 +1225,23 @@ impl Controller {
             (dir, audio, std::mem::take(&mut stopped.prefix), report)
         });
 
+        let delivered_app = if d.delivered_hwnd != 0 {
+            let name = win::exe_name(d.delivered_hwnd);
+            if name.is_empty() { st.focus_app.clone() } else { name }
+        } else {
+            st.focus_app.clone()
+        };
+        let switched_from = (d.delivered_hwnd != 0 && d.delivered_hwnd != st.target).then(|| st.focus_app.clone());
+
         if cfg.keep_history && config::get().keep_history {
             let prompt_ver = if cfg.mode == Mode::Deep { polish::DEEP_PROMPT_VER } else { "faithful-v1" };
-            let meta = serde_json::json!({
+            let mut meta = serde_json::json!({
                 "app_rev": env!("VALLEY_GIT_REV"),
                 "app_built": env!("VALLEY_BUILD_UNIX"),
                 "prompt_ver": prompt_ver,
                 "mode": cfg.mode,
                 "mic": st.mic_name,
-                "focus_app": st.focus_app,
+                "focus_app": delivered_app,
                 "audio_s": audio_s,
                 "asr_ms": d.asr_ms,
                 "polish_ms": p.ms,
@@ -1220,6 +1260,9 @@ impl Controller {
                 "guard_reasons": p.guard_reasons,
                 "deep_usage": p.usage,
             });
+            if let Some(from) = switched_from {
+                meta["switched_from"] = serde_json::json!(from);
+            }
             history::save(app.clone(), history::Dictation {
                 started: st.started,
                 ms: (stopped.total_audio_s * 1000.0).round() as i64,

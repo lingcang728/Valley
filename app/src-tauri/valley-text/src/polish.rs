@@ -317,6 +317,67 @@ pub fn run_deep(
     (out, usage)
 }
 
+enum SendError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl SendError {
+    fn message(self) -> String {
+        match self {
+            SendError::Retryable(m) | SendError::Fatal(m) => m,
+        }
+    }
+}
+
+fn classify_ureq_error(e: ureq::Error) -> SendError {
+    let msg = e.to_string();
+    match e {
+        ureq::Error::StatusCode(code) if code == 429 || code >= 500 => SendError::Retryable(msg),
+        ureq::Error::StatusCode(_) => SendError::Fatal(msg),
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound
+        | ureq::Error::Tls(_)
+        | ureq::Error::Protocol(_) => SendError::Retryable(msg),
+        _ => SendError::Fatal(msg),
+    }
+}
+
+fn send_once(url: &str, key: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, SendError> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_idle_connections(0)
+        .build()
+        .into();
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    if !key.trim().is_empty() {
+        req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+    }
+    let mut resp = req.send_json(body).map_err(classify_ureq_error)?;
+    resp.body_mut().read_json().map_err(classify_ureq_error)
+}
+
+fn send_with_retry(url: &str, key: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+    match send_once(url, key, body, timeout) {
+        Ok(v) => Ok(v),
+        Err(SendError::Fatal(msg)) => Err(msg),
+        Err(SendError::Retryable(_)) => {
+            std::thread::sleep(Duration::from_millis(180));
+            send_once(url, key, body, timeout).map_err(SendError::message)
+        }
+    }
+}
+
+fn fallback_text_with_punct(src: &str, polished: &str) -> String {
+    if needs_punctuation(src) {
+        project_punctuation(src, polished).unwrap_or_else(|| src.to_string())
+    } else {
+        src.to_string()
+    }
+}
+
 fn run_deep_inner(
     api: &DeepApi,
     text: &str,
@@ -347,10 +408,6 @@ fn run_deep_inner(
     let prompt_terms: Vec<String> = allowed.iter().take(15).cloned().collect();
 
     let timeout = calc_timeout(text.chars().count()).max(Duration::from_secs(12));
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .build()
-        .into();
     let url = chat_completions_url(&api.base);
     let (system, user) = deep_messages(text, &prompt_terms, screen);
     let mut body = json!({
@@ -368,11 +425,6 @@ fn run_deep_inner(
         ],
     });
     disable_thinking(&api.base, &mut body);
-
-    let mut req = agent.post(&url).header("Content-Type", "application/json");
-    if !api.key.trim().is_empty() {
-        req = req.header("Authorization", &format!("Bearer {}", api.key.trim()));
-    }
 
     let fail = |note: String| PolishOutcome {
         text: text.to_string(),
@@ -393,13 +445,9 @@ fn run_deep_inner(
         }],
     };
 
-    let mut resp = match req.send_json(&body) {
-        Ok(r) => r,
-        Err(e) => return fail(format!("深度润色请求失败，已用原文：{e}")),
-    };
-    let v: serde_json::Value = match resp.body_mut().read_json() {
+    let v: serde_json::Value = match send_with_retry(&url, &api.key, &body, timeout) {
         Ok(v) => v,
-        Err(e) => return fail(format!("深度润色返回异常，已用原文：{e}")),
+        Err(e) => return fail(format!("深度润色请求失败，已用原文：{e}")),
     };
     *usage = parse_usage(&api.base, &v, started_ms);
     if v["choices"][0]["finish_reason"] == "length" {
@@ -431,9 +479,10 @@ fn run_deep_inner(
             }],
         }
     } else {
+        let final_text = fallback_text_with_punct(text, &polished);
         let note = format!("深度润色结果被防护拦截（{}），已用原文", reasons.join("、"));
         PolishOutcome {
-            text: text.to_string(),
+            text: final_text.clone(),
             used_fallback: true,
             note: note.clone(),
             guard_reasons: reasons.clone(),
@@ -442,7 +491,7 @@ fn run_deep_inner(
             chunks: vec![ChunkTrace {
                 input: text.to_string(),
                 model_out: polished,
-                final_text: text.to_string(),
+                final_text,
                 used_fallback: true,
                 note,
                 guard_reasons: reasons,
@@ -622,5 +671,17 @@ mod tests {
         assert!(!modal_out.contains("有点问题。啊"), "got: {modal_out}");
         // 完全无关的废话拒绝投影
         assert!(project_punctuation(runon, "抱歉，我无法为您处理这条请求。").is_none());
+        // 退回保底 helper：长无标点句投影成功，无关内容回退原文
+        assert!(super::fallback_text_with_punct(runon, hallucinated).contains("79.16%"));
+        assert_eq!(super::fallback_text_with_punct(runon, "抱歉，我无法处理。"), runon);
+    }
+
+    #[test]
+    fn retry_classification_skips_4xx_and_retries_io_or_5xx() {
+        assert!(matches!(super::classify_ureq_error(ureq::Error::StatusCode(401)), super::SendError::Fatal(_)));
+        assert!(matches!(super::classify_ureq_error(ureq::Error::StatusCode(400)), super::SendError::Fatal(_)));
+        assert!(matches!(super::classify_ureq_error(ureq::Error::StatusCode(502)), super::SendError::Retryable(_)));
+        assert!(matches!(super::classify_ureq_error(ureq::Error::StatusCode(429)), super::SendError::Retryable(_)));
+        assert!(matches!(super::classify_ureq_error(ureq::Error::ConnectionFailed), super::SendError::Retryable(_)));
     }
 }

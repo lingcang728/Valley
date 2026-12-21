@@ -15,7 +15,7 @@ static SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 /// schema.sql 里的视图用 IF NOT EXISTS，旧库不会自动换新定义：版本号落后就先删掉视图再建。
-const PAIRS_VERSION: i64 = 3;
+const PAIRS_VERSION: i64 = 4;
 
 fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;

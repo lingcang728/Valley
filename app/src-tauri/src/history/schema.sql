@@ -27,6 +27,8 @@ SELECT v,t FROM (
   FROM (
     SELECT a.id v,b.id t,abs(b.started-a.started) gap
     FROM entries a JOIN entries b ON b.source='typeless'
+      AND b.started>=a.started-(5000+a.ms/50)
+      AND b.started<=a.started+(5000+a.ms/50)
       AND abs(b.started-a.started)<=5000+min(a.ms,b.ms)/50
     WHERE a.source='valley' AND b.kind='voice_transcript' AND b.body<>''
       AND a.ms>0 AND b.ms>0 AND abs(a.ms-b.ms)<=min(3500,1000+min(a.ms,b.ms)/5)
