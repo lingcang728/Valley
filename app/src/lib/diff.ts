@@ -94,3 +94,37 @@ export function diffPair(left: string, right: string): [DiffPart[], DiffPart[]] 
 
   return [build(aAll, aKeep), build(bAll, bKeep)]
 }
+
+export interface WordCandidate {
+  wrong: string
+  right: string
+}
+
+const EDGE_PUNCT = /^[\s，。！？、；：,.!?;:"'“”‘’（）()【】\[\]—…·-]+|[\s，。！？、；：,.!?;:"'“”‘’（）()【】\[\]—…·-]+$/g
+const ONLY_PUNCT = /^[\s\p{P}]+$/u
+
+/**
+ * 从山谷原文与 Typeless 参考稿的差异里提取可一键收入的短替换片段（≤16 字，最多 6 组）。
+ * 只配对两侧的 changed 片段，忽略标点/空白差异，供历史页「收词」胶囊直接填入。
+ */
+export function learnCandidates(left: string, right: string): WordCandidate[] {
+  if (!left || !right || left === right) return []
+  const [lp, rp] = diffPair(left, right)
+  const clean = (parts: DiffPart[]) =>
+    parts.filter(p => p.changed).map(p => p.text.replace(EDGE_PUNCT, '').trim()).filter(s => s && s.length <= 16 && !ONLY_PUNCT.test(s))
+  const lc = clean(lp)
+  const rc = clean(rp)
+  const out: WordCandidate[] = []
+  const seen = new Set<string>()
+  for (let i = 0; i < Math.min(lc.length, rc.length); i++) {
+    const wrong = lc[i]
+    const rightWord = rc[i]
+    if (wrong === rightWord) continue
+    const key = wrong + '\u0000' + rightWord
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ wrong, right: rightWord })
+    if (out.length >= 6) break
+  }
+  return out
+}

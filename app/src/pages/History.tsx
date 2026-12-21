@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { HugeiconsIcon } from '@hugeicons/react'
 import {
+  Add01Icon,
   ArrowDown01Icon,
   ArrowLeft02Icon,
   ArrowUp01Icon,
@@ -17,7 +18,7 @@ import {
 import { GlassInput } from '@/components/liquid-glass/glass-input'
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { isTauri, useConfig, vkName } from '@/lib/config'
-import { diffPair, type DiffPart } from '@/lib/diff'
+import { diffPair, learnCandidates, type DiffPart } from '@/lib/diff'
 import { count, usageDetail, yuan, type ApiUsage } from '@/lib/usage'
 import { CardButton, CardSwitch, CardTabs, Help, Row, Tag, type Tone } from './ui'
 
@@ -267,6 +268,39 @@ function EntryCard({
   const audioId = e.other_audio ? (imported ? e.id : e.other ?? '') : ''
   const playing = Boolean(audioId && player.playing === audioId)
 
+  // 双录差异一键收词：只对「山谷 + 已配对的 Typeless 参考稿且两边不同」展示。
+  const [collecting, setCollecting] = useState(false)
+  const [wrong, setWrong] = useState('')
+  const [right, setRight] = useState('')
+  const [saving, setSaving] = useState(false)
+  const canCollect = !imported && Boolean(e.reference) && e.body !== e.reference
+  const candidates = useMemo(
+    () => (canCollect ? learnCandidates(e.raw || e.body, e.reference || '') : []),
+    [canCollect, e.raw, e.body, e.reference],
+  )
+
+  const submitCollect = async (ev: FormEvent) => {
+    ev.preventDefault()
+    const r = right.trim()
+    const w = wrong.trim()
+    if (!r || saving) return
+    setSaving(true)
+    try {
+      await invoke('accept_suggestion', { wrong: w, right: r })
+      toast(`已收入 ${r}`, {
+        id: 'learn-decision',
+        ...(w ? { action: { label: '撤销', onAction: () => { void invoke('undo_learned', { wrong: w, right: r }).catch(warn) } } } : {}),
+      })
+      setWrong('')
+      setRight('')
+      setCollecting(false)
+    } catch (err) {
+      warn(err)
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
     <div className="flex items-start gap-4 border-b border-line py-3.5">
       <div className="mt-1 w-14 shrink-0 text-hint text-ink-2 tabular-nums">
@@ -286,7 +320,20 @@ function EntryCard({
               </Tag>
             </span>
           )}
-          <div className="ml-auto flex gap-1.5">
+          <div className="ml-auto flex items-center gap-1.5">
+            {canCollect && (
+              <CardButton
+                className="!h-8 !px-2.5 !text-hint"
+                material="tinted"
+                aria-label="从双录差异收入词典"
+                title="从双录差异收入词典"
+                aria-expanded={collecting}
+                onClick={() => setCollecting(!collecting)}
+              >
+                <HugeiconsIcon icon={Add01Icon} />
+                收词
+              </CardButton>
+            )}
             {e.body && (
               <CardButton className={iconStyle} material="tinted" aria-label="复制这条文字" title="复制这条文字" onClick={() => copy(e.body)}>
                 <HugeiconsIcon icon={Copy01Icon} />
@@ -332,6 +379,54 @@ function EntryCard({
               {refParts ? <DiffText parts={refParts} markClass="bg-brand-soft" /> : e.reference}
             </p>
           </div>
+        )}
+
+        {collecting && (
+          <form className="well mt-2.5 flex flex-wrap items-center gap-2 px-4 py-3" onSubmit={(ev) => void submitCollect(ev)}>
+            {candidates.length > 0 && (
+              <div className="flex w-full flex-wrap items-center gap-1.5">
+                <span className="text-meta text-muted">差异片段</span>
+                {candidates.map((c, i) => (
+                  <CardButton
+                    key={i}
+                    type="button"
+                    size="sm"
+                    className="!h-7 !px-2.5 !text-hint !font-normal"
+                    title={`填入：${c.wrong} → ${c.right}`}
+                    onClick={() => { setWrong(c.wrong); setRight(c.right) }}
+                  >
+                    <span className="text-muted line-through">{c.wrong}</span>
+                    <span className="text-faint">→</span>
+                    <span className="font-semibold">{c.right}</span>
+                  </CardButton>
+                ))}
+              </div>
+            )}
+            <GlassInput
+              className="glass-fallback min-w-36 flex-1 w-auto !shrink"
+              inputClassName="text-label"
+              size="md"
+              clearLabel="清空"
+              aria-label="标准写法"
+              placeholder="标准写法"
+              value={right}
+              maxLength={80}
+              onValueChange={setRight}
+            />
+            <GlassInput
+              className="glass-fallback min-w-36 flex-1 w-auto !shrink"
+              inputClassName="text-label"
+              size="md"
+              clearLabel="清空"
+              aria-label="听成了什么"
+              placeholder="听成了什么（可选）"
+              value={wrong}
+              maxLength={80}
+              onValueChange={setWrong}
+            />
+            <CardButton type="submit" size="sm" disabled={!right.trim() || saving}>收入</CardButton>
+            <CardButton type="button" size="sm" onClick={() => { setCollecting(false); setWrong(''); setRight('') }}>取消</CardButton>
+          </form>
         )}
 
         {expanded && (
