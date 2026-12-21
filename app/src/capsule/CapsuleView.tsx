@@ -98,9 +98,6 @@ export function CapsuleView({
         {text}
       </span>
     )
-    // 学词提示带撤销：note 形如 "undo\x1f错词\x1f正词"（lib.rs::show_learned_toast）。
-    const [tag, wrong, right] = note.split('\x1f')
-    const undo = tag === 'undo' && wrong && right
     return (
       <div
         ref={root}
@@ -108,17 +105,6 @@ export function CapsuleView({
       >
         <GlassButtonGroup aria-label="山谷提示" size="lg">
           <GlassButtonGroupText>{body}</GlassButtonGroupText>
-          {undo && (
-            <GlassButtonGroupItem
-              aria-label="撤销学词"
-              className="text-[14.5px] font-semibold"
-              onClick={() => {
-                void invoke('undo_learned', { wrong, right }).finally(() => invoke('capsule_close', { id: generation }))
-              }}
-            >
-              撤销
-            </GlassButtonGroupItem>
-          )}
         </GlassButtonGroup>
       </div>
     )

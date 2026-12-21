@@ -1628,18 +1628,6 @@ pub fn field_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
     }
 }
 
-/// 输入法组字范围里的文字（读不到算空）。注意 Chromium / Electron（Claude、ChatGPT）上屏后不清空这个范围，
-/// 会一直停在刚上屏的字上，单看它分不清是否在组字；判定见 `learn::ImeWatch`。
-pub fn composition_text(el: &IUIAutomationElement) -> String {
-    unsafe {
-        el.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
-            .and_then(|pattern| pattern.GetActiveComposition())
-            .and_then(|range| range.GetText(64))
-            .map(|text| text.to_string())
-            .unwrap_or_default()
-    }
-}
-
 pub enum EditWindow {
     Local(IUIAutomationTextRange),
     Editor,
