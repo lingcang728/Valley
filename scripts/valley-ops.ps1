@@ -228,7 +228,9 @@ print(f"DICT AUDIT: learned_active={active_learned}, suggestions={sug_count}, vo
 for it in issues:
     print("  WARN:", it)
 '@
-    & $PythonExe -I -c $pyCode
+    $tmp = [System.IO.Path]::GetTempFileName() + ".py"
+    [System.IO.File]::WriteAllText($tmp, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
+    try { & $PythonExe -I $tmp } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
 }
 
 function Invoke-Brief {
@@ -270,7 +272,9 @@ if lat_path.exists():
 else:
     print("LATENCY: latency.jsonl not found")
 "@
-    & $PythonExe -I -c $pyCode
+    $tmp = [System.IO.Path]::GetTempFileName() + ".py"
+    [System.IO.File]::WriteAllText($tmp, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
+    try { & $PythonExe -I $tmp } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
 }
 
 function Invoke-Golden {
