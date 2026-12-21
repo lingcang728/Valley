@@ -62,6 +62,7 @@
   - `history.sqlite3` 的 `entries` 加 `updated`、`owner`、`device` 三列（旧行 `updated` = 开始 + 时长）；编号照旧 `v-开始毫秒`。
 - **删除留空白标记**（用户 2026-12-16 定）：删学到的词，条目留着但别名清空、标 `deleted`，匹配和词典页都不看它，再学到同一个词就复活、编号不变；删山谷历史记录，原行照旧删掉，`tombstones` 表只记编号、删除时间和来源，正文不留。Typeless 导入的记录不同步，删除照旧。
 - 改结构前的备份在数据目录 `backup-stage4-20261216`。
+- **数据目录是仓库 `data/` 的 Junction（2026-12-21 实盘核查）**：`%APPDATA%\local.valley.voice` → `<repo>\data\settings`，`%LOCALAPPDATA%\local.valley.voice` → `<repo>\data\local`。仓库根下的 `data/` 是现役数据（配置、词典、历史库、日志），不是过期缓存，**绝不能当残留删除**。
 ## Typeless 跟录（阶段 5，2026-12-16）
 
 - **代码都在 `app/src-tauri/src/typeless/`**：共用说话键、拦它的粘贴、藏它的录音条（`bar.rs`）、只读导入它的历史和录音（`history.rs`）。别处只调这个模块。
