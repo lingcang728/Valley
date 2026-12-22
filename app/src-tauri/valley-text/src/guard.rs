@@ -126,9 +126,32 @@ fn has_runaway_loop(polished: &str, source: &str) -> bool {
     false
 }
 
+fn has_multi_item_list(text: &str) -> bool {
+    let mut items = 0usize;
+    for line in text.lines() {
+        let t = line.trim_start();
+        let is_num = t.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            && t.get(1..).is_some_and(|rest| rest.starts_with('.') || rest.starts_with('、') || rest.starts_with(')'));
+        let is_bul = t.starts_with("- ") || t.starts_with("• ") || t.starts_with("* ");
+        if is_num || is_bul {
+            items += 1;
+            if items >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn source_implies_list(source: &str) -> bool {
+    ["第一", "第二", "首先", "其次", "另外", "步骤", "1.", "2.", "一是", "二是", "分点", "清单", "列表"]
+        .iter()
+        .any(|k| source.contains(k))
+}
+
 /// 深度润色协议与灾难熔断器（为强推理 API 让路）：
 /// 完全信任强模型的语义纠错、数字规范化、英文拼写修复、口语压缩和分段排版；
-/// 仅拦截 4 类真正的协议/灾难故障：空输出或极端截断、失控膨胀、越界助手回复、内部标签泄漏/复读循环。
+/// 仅拦截真正故障：空输出/严重截断、短句扩写清单或失控膨胀、越界助手回复、内部标签泄漏/复读循环。
 pub fn check_deep(source: &str, raw_content: &str, polished: &str) -> Vec<String> {
     let mut reasons = Vec::new();
     let trimmed = polished.trim();
@@ -162,12 +185,18 @@ pub fn check_deep(source: &str, raw_content: &str, polished: &str) -> Vec<String
         }
     }
 
-    // 3. 极端截断 / 失控膨胀（按有效字数，只挡断流丢整段或把口述当提问长篇作答）
+    // 3. 严重截断 / 短句扩写列表 / 失控膨胀（按有效字数分段保护短中长句）
     let src_n = source.chars().filter(|c| c.is_alphanumeric()).count();
     let out_n = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
-    if src_n >= 60 && out_n < 12 && (out_n as f64) < (src_n as f64) * 0.15 {
+    if src_n >= 60 && (out_n as f64) < (src_n as f64) * 0.18 {
         reasons.push(format!("极端截断 {src_n}→{out_n}"));
-    } else if src_n >= 6 && (out_n as f64) > (src_n as f64) * 1.65 + 24.0 {
+    } else if (16..60).contains(&src_n) && (out_n < 4 || (out_n as f64) < (src_n as f64) * 0.25) {
+        reasons.push(format!("短中句严重截断 {src_n}→{out_n}"));
+    } else if src_n < 28 && !source.contains('\n') && !source_implies_list(source) && has_multi_item_list(trimmed) {
+        reasons.push("短句扩写列表".into());
+    } else if (4..25).contains(&src_n) && (out_n as f64) > (src_n as f64) * 1.45 + 6.0 {
+        reasons.push(format!("短句失控膨胀 {src_n}→{out_n}"));
+    } else if src_n >= 25 && (out_n as f64) > (src_n as f64) * 1.55 + 18.0 {
         reasons.push(format!("失控膨胀 {src_n}→{out_n}"));
     }
 
