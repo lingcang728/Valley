@@ -9,8 +9,8 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("text regex"))
 }
 
-/// 清理明确无信息量的口语垫词（如句首「嗯，…」「呃，…」、句末「，嗯。」、句中「呃」），
-/// 绝不误删句中实义「嗯」（如「你只回一个嗯字」）或把孤立应答「嗯？」删成只剩标点。
+/// 清理明确无信息量的口语垫词（如句首「嗯，…」「呃，…」、句末「，嗯。」、句中卡壳「嗯/呃」），
+/// 同时保护孤立应答（「嗯？」「嗯。」）和实义/引用语境（「一个嗯字」「嗯了一声」「“嗯”」「打呃」「呃逆」）。
 fn drop_fillers(s: &str) -> String {
     static LEAD: OnceLock<Regex> = OnceLock::new();
     static TRAIL: OnceLock<Regex> = OnceLock::new();
@@ -20,20 +20,26 @@ fn drop_fillers(s: &str) -> String {
     let t = re(&LEAD, r"(^|[，。！？、；：,.!?;:\s])[嗯呃唔]+[，、,\s]+").replace_all(s, "$1");
     // 2. 句尾逗号后的独立语气垫词：「好的，嗯。」→「好的。」
     let t = re(&TRAIL, r"[，、,\s]+[嗯呃唔]+([。！？.!?]|$)").replace_all(&t, "$1");
-    // 3. 句中卡壳「呃」（排除「打呃」「呃逆」）；保留句中「嗯」（如「你只回一个嗯字」「我嗯了一声」）。
+    // 3. 句中卡壳「呃/嗯」（Cohere 常把句中停顿转成无逗号的「都是嗯浅色的」「所以嗯可能」）：
+    //    跳过实义或引用语境（「一个嗯字」「嗯了一声」「说嗯」「“嗯”」「打呃」「呃逆」）。
     let chars: Vec<char> = t.chars().collect();
-    let mut no_eh = String::with_capacity(t.len());
+    let mut cleaned = String::with_capacity(t.len());
     for (idx, &ch) in chars.iter().enumerate() {
-        if ch == '呃' {
-            let prev = idx.checked_sub(1).and_then(|j| chars.get(j).copied());
-            let next = chars.get(idx + 1).copied();
-            if prev != Some('打') && next != Some('逆') {
+        let prev = idx.checked_sub(1).and_then(|j| chars.get(j).copied());
+        let next = chars.get(idx + 1).copied();
+        if ch == '呃' && prev != Some('打') && next != Some('逆') {
+            continue;
+        }
+        if ch == '嗯' {
+            let keep_en = prev.is_some_and(|p| matches!(p, '「' | '“' | '"' | '\'' | '说' | '回' | '个' | '一'))
+                || next.is_some_and(|n| matches!(n, '字' | '声' | '了' | '着' | '」' | '”' | '"' | '\''));
+            if !keep_en {
                 continue;
             }
         }
-        no_eh.push(ch);
+        cleaned.push(ch);
     }
-    let t = re(&DANGLE, r"[，、,]+([。！？.!?])").replace_all(&no_eh, "$1");
+    let t = re(&DANGLE, r"[，、,]+([。！？.!?])").replace_all(&cleaned, "$1");
     let t = re(&HEAD, r"^[，、,。\s]+").replace(&t, "");
     // 若清理后不剩任何有效字/字母数字（例如「嗯？」「嗯。」），原样保留。
     if !t.chars().any(|c| c.is_alphanumeric()) {
@@ -207,6 +213,7 @@ mod tests {
         assert_eq!(normalize("嗯!"), "嗯！");
         assert_eq!(normalize("你只回一个嗯字。"), "你只回一个嗯字。");
         assert_eq!(normalize("我嗯了一声。"), "我嗯了一声。");
+        assert_eq!(normalize("里面都是嗯浅色的，所以嗯可能不行。"), "里面都是浅色的，所以可能不行。");
         assert_eq!(normalize("我现在在家。"), "我现在在家。");
         assert_eq!(normalize("我现在在上海。"), "我现在在上海。");
         assert_eq!(normalize("放在在线文档里。"), "放在在线文档里。");
