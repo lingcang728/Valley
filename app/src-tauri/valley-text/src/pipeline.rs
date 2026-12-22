@@ -64,11 +64,11 @@ pub fn terms(dict: &Dict, faithful: &str) -> Vec<String> {
     dict.candidates_for(faithful, TERMS_MAX)
 }
 
-/// 整理：忠实成品带命中词、候选词和屏幕文字发云端；回来的文字再规范化一次（`outcome.text` 就是上屏的）。
+/// 整理：忠实成品带命中词、候选词和屏幕文字发云端；回来的文字只做标点规范化（不再重跑删口癖/去口吃）。
 /// 没配接口或调用失败时 `outcome.text` 是忠实成品，`used_fallback` 为真。
 pub fn deep(api: &DeepApi, faithful: &str, hits: &[String], candidates: &[String], screen: &str) -> (PolishOutcome, Option<ApiUsage>) {
     let (mut out, usage) = polish::run_deep(api, faithful, hits, candidates, screen);
-    out.text = text::normalize(&out.text);
+    out.text = text::normalize_punct(&out.text);
     (out, usage)
 }
 

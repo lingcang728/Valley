@@ -9,17 +9,34 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).expect("text regex"))
 }
 
-/// 「嗯」「呃」任何位置都去掉，连带它后面的逗号；去完留下的「，。」「开头的逗号」顺手收拾。
+/// 清理明确无信息量的口语垫词（如句首「嗯，…」「呃，…」、句末「，嗯。」、句中「呃」），
+/// 绝不误删句中实义「嗯」（如「你只回一个嗯字」）或把孤立应答「嗯？」删成只剩标点。
 fn drop_fillers(s: &str) -> String {
     static LEAD: OnceLock<Regex> = OnceLock::new();
-    static INLINE: OnceLock<Regex> = OnceLock::new();
+    static TRAIL: OnceLock<Regex> = OnceLock::new();
     static DANGLE: OnceLock<Regex> = OnceLock::new();
     static HEAD: OnceLock<Regex> = OnceLock::new();
-    let t = re(&LEAD, r"(^|[，。！？、；：,.!?;:\s])[嗯呃唔]+[，、,\s]*").replace_all(s, "$1");
-    let t = re(&INLINE, r"[嗯呃]+").replace_all(&t, "");
-    let t = re(&DANGLE, r"[，、,]+([。！？.!?])").replace_all(&t, "$1");
+    // 1. 句首/分句开头带分隔符的独立语气垫词：「嗯，还有一些」「好的，呃，我们开始」
+    let t = re(&LEAD, r"(^|[，。！？、；：,.!?;:\s])[嗯呃唔]+[，、,\s]+").replace_all(s, "$1");
+    // 2. 句尾逗号后的独立语气垫词：「好的，嗯。」→「好的。」
+    let t = re(&TRAIL, r"[，、,\s]+[嗯呃唔]+([。！？.!?]|$)").replace_all(&t, "$1");
+    // 3. 句中卡壳「呃」（排除「打呃」「呃逆」）；保留句中「嗯」（如「你只回一个嗯字」「我嗯了一声」）。
+    let chars: Vec<char> = t.chars().collect();
+    let mut no_eh = String::with_capacity(t.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '呃' {
+            let prev = idx.checked_sub(1).and_then(|j| chars.get(j).copied());
+            let next = chars.get(idx + 1).copied();
+            if prev != Some('打') && next != Some('逆') {
+                continue;
+            }
+        }
+        no_eh.push(ch);
+    }
+    let t = re(&DANGLE, r"[，、,]+([。！？.!?])").replace_all(&no_eh, "$1");
     let t = re(&HEAD, r"^[，、,。\s]+").replace(&t, "");
-    if t.trim().is_empty() {
+    // 若清理后不剩任何有效字/字母数字（例如「嗯？」「嗯。」），原样保留。
+    if !t.chars().any(|c| c.is_alphanumeric()) {
         s.to_string()
     } else {
         t.into_owned()
@@ -75,9 +92,19 @@ fn drop_stutter(s: &str) -> String {
             i += len + 1;
             continue 'outer;
         }
-        if STUTTER_ONE.contains(c[i]) && c.get(i + 1) == Some(&c[i]) {
-            i += 1;
-            continue;
+        // 3. 单字虚字口吃：仅折叠 3 连字（「在在在你…」）或句首/分句首 2 连字（「我我觉得…」），
+        // 绝不误杀句中正常同字相连（「我现在在家」「我现在在上海」「放在在线文档里」「早就就位」「成就就是」）。
+        if STUTTER_ONE.contains(c[i]) {
+            let mut run = 1usize;
+            while i + run < c.len() && c[i + run] == c[i] {
+                run += 1;
+            }
+            let at_clause_start = i == 0 || !is_han(c[i - 1]);
+            if run >= 3 || (run == 2 && at_clause_start) {
+                out.push(c[i]);
+                i += run;
+                continue;
+            }
         }
         out.push(c[i]);
         i += 1;
@@ -104,10 +131,9 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
-/// 识别模型在中文里常输出半角标点（「教育,教育」）。紧挨着中文的 , ? ! : ; 改成全角，并去掉它后面多余的空格。
-/// 英文和数字之间的不动：「3,000」「v2.1」「Hello, world」原样保留。
-pub fn normalize(s: &str) -> String {
-    let s = spoken_dots(&drop_stutter(&drop_fillers(s)));
+/// 仅做中英标点规范化（供云端整理返回后调用，不再二次执行删语气词/去口吃，避免误删模型保住的正文）。
+/// 紧挨着中文的 , ? ! : ; 改成全角，并去掉它后面多余的空格；英文和数字之间的不动（「3,000」「v2.1」「Hello, world」）。
+pub fn normalize_punct(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -137,6 +163,12 @@ pub fn normalize(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+/// 识别原文的确定性规范化：口头语 → 口吃式重复 → 口述文件名 → 中文旁半角标点转全角。
+pub fn normalize(s: &str) -> String {
+    let s = spoken_dots(&drop_stutter(&drop_fillers(s)));
+    normalize_punct(&s)
 }
 
 #[cfg(test)]
@@ -170,6 +202,17 @@ mod tests {
         assert_eq!(normalize("补一个 agents 点 md，打开github点com"), "补一个 agents.md，打开github.com");
         assert_eq!(normalize("一点五倍，三点开会"), "一点五倍，三点开会");
         assert_eq!(normalize("我希望你能，我希望你能帮我优化"), "我希望你能帮我优化");
+        // 回归锁死：绝不误删合法短句、实义「嗯」与正常同字相连。
+        assert_eq!(normalize("嗯？"), "嗯？");
+        assert_eq!(normalize("嗯!"), "嗯！");
+        assert_eq!(normalize("你只回一个嗯字。"), "你只回一个嗯字。");
+        assert_eq!(normalize("我嗯了一声。"), "我嗯了一声。");
+        assert_eq!(normalize("我现在在家。"), "我现在在家。");
+        assert_eq!(normalize("我现在在上海。"), "我现在在上海。");
+        assert_eq!(normalize("放在在线文档里。"), "放在在线文档里。");
+        assert_eq!(normalize("早就就位，成就就是这样，其他他人不管。"), "早就就位，成就就是这样，其他他人不管。");
+        assert_eq!(normalize("我我觉得没问题"), "我觉得没问题");
+        assert_eq!(super::normalize_punct("嗯, 我现在在家?"), "嗯，我现在在家？");
     }
 }
 

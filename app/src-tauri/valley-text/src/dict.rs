@@ -209,72 +209,76 @@ impl<'a> AsciiProbe<'a> {
     }
 }
 
-/// 常见高频普通英文词（严格字典序，供 binary_search）：
-/// 1) 音近召回 `candidates_for` 跳过这些单探针（双词组合如 `cloudcode`/`liquidclass` 仍保留），
-///    避免 `Cloud Drive` 召回 `Claude`、`Eagle Light` 召回 `Alight`、英文口语拖出大量无关词典项；
-/// 2) 学词 `learn.rs` 复用它，避免把常见英文词（如 `head`、`ultra`）一次就自动学成全局硬替换。
-/// 注意：刻意不收录常见专名误听词（如 `tablet`/`template`/`typescript`/`class`/`grass`/`aligned`/`file`/`fire`/`hour`/`market`/`cookie`/`zebra`）。
+/// 常见高频普通英文词与基础技术词（严格字典序，供 binary_search）：
+/// 音近召回 `candidates_for` 跳过这些单探针（双词组合如 `cloudcode`/`liquidclass`/`linuxdo` 仍保留），
+/// 避免 `Cloud Drive` 召回 `Claude`、`Eagle Light` 召回 `Alight`、`Linux` 召回 `Linuxdo`、英文口语拖出大量无关词典项。
+/// 注意：刻意不收录常见专名误听词（如 `tablet`/`template`/`class`/`grass`/`aligned`/`file`/`fire`/`hour`/`market`/`cookie`/`zebra`）。
 const COMMON_EN_WORDS: &[&str] = &[
-    "about", "above", "across", "actually", "after", "again", "against", "agree",
-    "allow", "almost", "along", "already", "also", "always", "among", "another",
-    "anything", "around", "audio", "available", "back", "base", "basically", "because",
-    "become", "been", "before", "behind", "being", "below", "best", "better",
-    "between", "beyond", "both", "branch", "bring", "build", "button", "cache",
-    "call", "campus", "cannot", "cant", "change", "chat", "check", "clean",
-    "clear", "click", "client", "close", "cloud", "colleague", "colleagues", "color",
-    "come", "commit", "common", "communicate", "communication", "complete", "config", "consider",
-    "considered", "constraint", "constraints", "content", "continue", "copy", "core", "could",
-    "count", "create", "currently", "custom", "data", "debug", "default", "delete",
-    "describe", "design", "designing", "detail", "developer", "development", "different", "direct",
-    "directly", "discover", "discuss", "does", "done", "dont", "down", "download",
+    "about", "above", "across", "actually", "after", "again", "against", "agent",
+    "agents", "agree", "allow", "almost", "along", "already", "also", "always",
+    "among", "android", "another", "anything", "apple", "around", "audio", "available",
+    "back", "base", "bash", "basically", "because", "become", "been", "before",
+    "behind", "being", "below", "best", "better", "between", "beyond", "both",
+    "branch", "bring", "build", "button", "cache", "call", "campus", "cannot",
+    "cant", "change", "chat", "check", "chrome", "clean", "clear", "click",
+    "client", "close", "cloud", "colleague", "colleagues", "color", "come", "commit",
+    "common", "communicate", "communication", "complete", "config", "consider", "considered", "constraint",
+    "constraints", "content", "continue", "copy", "core", "could", "count", "create",
+    "currently", "custom", "data", "debug", "default", "delete", "describe", "design",
+    "designing", "desktop", "detail", "developer", "development", "different", "direct", "directly",
+    "discover", "discuss", "docker", "does", "done", "dont", "down", "download",
     "drive", "during", "each", "early", "easily", "easy", "edit", "either",
-    "empty", "enough", "ensure", "error", "especially", "even", "every", "everyone",
-    "exactly", "example", "expect", "expectation", "expectations", "export", "fake", "fast",
-    "feature", "feel", "filter", "final", "finally", "find", "fine", "first",
-    "folder", "follow", "format", "forward", "four", "fourth", "free", "from",
-    "full", "function", "generally", "give", "going", "good", "great", "group",
-    "grow", "hard", "hasn", "have", "having", "head", "help", "here",
-    "high", "highlight", "history", "hook", "however", "image", "implication", "implications",
-    "import", "important", "improve", "include", "increase", "index", "info", "input",
-    "inside", "install", "instead", "into", "invite", "issue", "issues", "junior",
-    "just", "keep", "kill", "kind", "know", "large", "last", "late",
-    "later", "lead", "learn", "leave", "level", "light", "like", "limit",
-    "line", "link", "live", "local", "long", "look", "lose", "love",
-    "main", "make", "manage", "manual", "many", "match", "maybe", "mean",
-    "means", "meet", "meeting", "meetings", "memory", "merge", "message", "method",
-    "might", "minute", "misunderstanding", "mode", "model", "month", "more", "moreover",
-    "most", "move", "much", "music", "must", "name", "native", "need",
-    "neither", "network", "never", "next", "nice", "none", "normal", "normally",
+    "electron", "empty", "enough", "ensure", "error", "especially", "even", "every",
+    "everyone", "exactly", "example", "expect", "expectation", "expectations", "export", "fake",
+    "fast", "feature", "feel", "filter", "final", "finally", "find", "fine",
+    "firefox", "first", "folder", "follow", "format", "forward", "four", "fourth",
+    "free", "from", "full", "function", "generally", "git", "give", "going",
+    "good", "google", "great", "group", "grow", "hard", "hasn", "have",
+    "having", "head", "help", "here", "high", "highlight", "history", "hook",
+    "however", "html", "http", "https", "image", "implication", "implications", "import",
+    "important", "improve", "include", "increase", "index", "info", "input", "inside",
+    "install", "instead", "into", "invite", "iphone", "issue", "issues", "java",
+    "javascript", "json", "junior", "just", "keep", "kill", "kind", "know",
+    "kotlin", "large", "last", "late", "later", "lead", "learn", "leave",
+    "level", "light", "like", "limit", "line", "link", "linux", "live",
+    "local", "long", "look", "lose", "love", "main", "make", "manage",
+    "manual", "many", "match", "maybe", "mean", "means", "meet", "meeting",
+    "meetings", "memory", "merge", "message", "method", "might", "minute", "misunderstanding",
+    "mobile", "mode", "model", "month", "more", "moreover", "most", "move",
+    "much", "music", "must", "name", "native", "need", "neither", "network",
+    "never", "next", "nice", "node", "nodejs", "none", "normal", "normally",
     "note", "nothing", "notice", "noticed", "number", "object", "offer", "often",
     "okay", "only", "open", "opinion", "opinions", "option", "options", "order",
     "organize", "other", "otherwise", "output", "outside", "over", "package", "page",
     "paper", "parse", "part", "path", "people", "photo", "ping", "place",
     "plan", "please", "plus", "point", "possible", "pretty", "print", "private",
     "probably", "problem", "process", "progress", "project", "prompt", "provide", "public",
-    "pull", "push", "quality", "query", "question", "questions", "quickly", "quite",
-    "range", "rather", "reach", "read", "real", "really", "reasonable", "recently",
-    "record", "refresh", "release", "reload", "remain", "remember", "remote", "remove",
-    "report", "request", "reset", "response", "result", "review", "right", "risk",
-    "risks", "route", "rule", "rules", "said", "same", "save", "score",
-    "screen", "script", "search", "second", "section", "send", "serve", "server",
-    "session", "setting", "shall", "short", "should", "show", "side", "sides",
-    "simple", "simply", "since", "single", "site", "size", "slow", "slowly",
-    "small", "solve", "some", "someone", "something", "sometimes", "sorry", "source",
-    "speak", "specific", "spend", "stand", "star", "start", "state", "status",
-    "stay", "step", "still", "stop", "store", "string", "study", "style",
-    "such", "summary", "support", "sure", "sync", "system", "table", "take",
+    "pull", "push", "python", "quality", "query", "question", "questions", "quickly",
+    "quite", "range", "rather", "reach", "react", "read", "real", "really",
+    "reasonable", "recently", "record", "refresh", "release", "reload", "remain", "remember",
+    "remote", "remove", "report", "request", "reset", "response", "result", "review",
+    "right", "risk", "risks", "route", "rule", "rules", "rust", "said",
+    "same", "save", "score", "screen", "script", "search", "second", "section",
+    "send", "serve", "server", "session", "setting", "shall", "shell", "short",
+    "should", "show", "side", "sides", "simple", "simply", "since", "single",
+    "site", "size", "slow", "slowly", "small", "solve", "some", "someone",
+    "something", "sometimes", "sorry", "source", "speak", "specific", "spend", "sql",
+    "sqlite", "stand", "star", "start", "state", "status", "stay", "step",
+    "still", "stop", "store", "string", "study", "style", "such", "summary",
+    "support", "sure", "swift", "swiftui", "sync", "system", "table", "take",
     "talk", "target", "task", "tasks", "team", "teammate", "teammates", "tell",
-    "test", "text", "than", "thank", "thanks", "that", "thats", "their",
-    "them", "then", "there", "therefore", "these", "they", "thing", "things",
-    "think", "third", "this", "those", "though", "thread", "three", "through",
-    "time", "title", "today", "together", "token", "tool", "tools", "total",
-    "totally", "toward", "towards", "trace", "true", "turn", "ultra", "under",
-    "understand", "unreasonable", "until", "update", "upload", "used", "user", "using",
-    "usually", "value", "version", "very", "video", "view", "voice", "wait",
-    "walk", "want", "watch", "weather", "week", "well", "were", "what",
-    "when", "where", "whether", "which", "while", "will", "window", "with",
-    "within", "without", "wont", "word", "words", "work", "workload", "world",
-    "would", "write", "wrong", "yeah", "year", "years", "your", "youre",
+    "terminal", "test", "text", "than", "thank", "thanks", "that", "thats",
+    "their", "them", "then", "there", "therefore", "these", "they", "thing",
+    "things", "think", "third", "this", "those", "though", "thread", "three",
+    "through", "time", "title", "today", "together", "token", "tool", "tools",
+    "total", "totally", "toward", "towards", "trace", "true", "turn", "typescript",
+    "ubuntu", "ultra", "under", "understand", "unreasonable", "until", "update", "upload",
+    "used", "user", "using", "usually", "value", "version", "very", "video",
+    "view", "voice", "vscode", "wait", "walk", "want", "watch", "weather",
+    "web", "week", "well", "were", "what", "when", "where", "whether",
+    "which", "while", "will", "window", "windows", "with", "within", "without",
+    "wont", "word", "words", "work", "workload", "world", "would", "write",
+    "wrong", "yaml", "yeah", "year", "years", "your", "youre",
 ];
 
 /// 判断纯英文词是否为常见普通词（不分大小写；用于跳过音近误召回与防学词误杀）。
@@ -848,6 +852,7 @@ mod tests {
             AliasEntry { canonical: "Canto".into(), aliases: vec![] },
             AliasEntry { canonical: "WorkBuddy".into(), aliases: vec![] },
             AliasEntry { canonical: "Liquid Glass".into(), aliases: vec![] },
+            AliasEntry { canonical: "Linuxdo".into(), aliases: vec![] },
         ];
         let m = Matcher::build(&entries);
         // 真实线上翻车 #1：Cloud Drive 不应召回 Claude
@@ -862,10 +867,24 @@ mod tests {
         // 真实线上翻车 #4：普通英文口语不应召回 Lite / Manus / Canto / Hark / WorkBuddy
         let en = m.candidates_for("Because people arrive late which means we cant work on this workload", 10);
         assert!(en.is_empty(), "expected no noise for plain English, got {en:?}");
+        // 真实线上翻车 #5：Linux 不应召回 Linuxdo
+        assert!(!m.candidates_for("用 Linux。这个 Linux 环境。", 10).contains(&"Linuxdo".to_string()));
         // 正例不能丢：双词组合 Cloud Code 仍召回 Claude Code；Aligned 仍召回 Alight；Liquid Class 仍召回 Liquid Glass
         assert!(m.candidates_for("用 cloud code 写代码", 10).contains(&"Claude Code".to_string()));
         assert!(m.candidates_for("这个 Aligned 应用不错", 10).contains(&"Alight".to_string()));
         assert!(m.candidates_for("看看 liquid class 效果", 10).contains(&"Liquid Glass".to_string()));
+    }
+
+    #[test]
+    fn ambiguous_common_words_are_not_hard_replaced_or_over_recalled() {
+        let dict = Dict::build(&[], &LearnedStore::default(), &Vocab::builtin());
+        // 真实复现：合法中文「深度认证」不再被硬替换成「深度润色」；合法英文「TypeScript」不再拖出 Typeless 候选。
+        assert_eq!(dict.apply("这是一个深度认证服务。").0, "这是一个深度认证服务。");
+        assert_eq!(dict.apply("我有深度认识。").0, "我有深度认识。");
+        assert!(dict.candidates_for("这是 TypeScript 项目。", 10).is_empty());
+        // 语境词组仍能在需要时把「深度润色」「山谷Valley」带给云端模型参考。
+        assert!(dict.candidates_for("打开深度认证模式", 10).contains(&"深度润色".to_string()));
+        assert!(dict.candidates_for("山谷管理有 bug", 10).contains(&"山谷Valley".to_string()));
     }
 
     #[test]

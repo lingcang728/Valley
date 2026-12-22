@@ -6,7 +6,6 @@
       "aliases": [
         "Tabless",
         "Tablas",
-        "Tablets",
         "TabSquare",
         "Typless",
         "Typress",
@@ -46,9 +45,7 @@
       "canonical": "深度润色",
       "aliases": [
         "深度认色",
-        "深度认测",
-        "深度认证",
-        "深度认识"
+        "深度认测"
       ]
     },
     {
@@ -427,8 +424,7 @@
     {
       "canonical": "自然整理",
       "aliases": [
-        "自然界定",
-        "自然这里"
+        "自然界定"
       ]
     },
     {
@@ -437,9 +433,7 @@
     },
     {
       "canonical": "护栏退回",
-      "aliases": [
-        "忽然退回"
-      ]
+      "aliases": []
     },
     {
       "canonical": "Ctrl+Alt",
@@ -471,12 +465,24 @@
   ],
   "context": [
     {
-      "triggers": ["录音", "听写", "转写", "转录", "转落", "专入", "转入", "双录", "认测", "润色", "山谷", "山格", "闪谷", "三口", "typescript", "tablet", "tabular", "tablist", "type list", "typelist", "template"],
+      "triggers": ["录音", "听写", "转写", "转录", "转落", "专入", "转入", "双录", "认测", "润色", "山谷", "山格", "闪谷", "三口", "山谷管理", "山谷湾里"],
       "terms": ["Typeless", "山谷Valley", "深度润色", "自然整理", "转录"]
     },
     {
-      "triggers": ["回退", "退回", "护栏", "互联回退", "相似", "像素度", "覆盖", "延迟", "分段"],
-      "terms": ["护栏", "相似度", "覆盖率"]
+      "triggers": ["深度认证", "深度认识"],
+      "terms": ["深度润色"]
+    },
+    {
+      "triggers": ["tablet", "tablets", "tabular", "tablist", "typelist"],
+      "terms": ["Typeless"]
+    },
+    {
+      "triggers": ["wire relay"],
+      "terms": ["VioRelay"]
+    },
+    {
+      "triggers": ["回退", "退回", "护栏", "互联回退", "忽然退回", "相似", "像素度", "覆盖", "延迟", "分段"],
+      "terms": ["护栏退回", "护栏", "相似度", "覆盖率"]
     },
     { "triggers": ["千万三点五", "千问", "qwen"], "terms": ["Qwen3.5-4B"] },
     { "triggers": ["慢读", "曼读", "readmaster"], "terms": ["慢读", "ReadMaster"] },
