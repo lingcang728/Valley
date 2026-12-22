@@ -652,7 +652,7 @@ fn decode_piece(
 /// 两种模式都用 Clean：41 条个人长短集实测，Cohere 2.0 Clean 相对 Verbatim 在长段 8 胜 22 平 0 负、覆盖率与相似度双升且略快。
 const ASR_STYLE: Style = Style::Clean;
 
-/// 无输入框交付策略：先自动复制到剪贴板，短句出 Toast，长句出带预览的结果卡。
+/// 无输入框或切窗时的剪贴板交付形态：短句出 Toast，长句出带预览的结果卡。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonEditableAction {
     Toast,
@@ -663,19 +663,105 @@ fn non_editable_action(text: &str) -> NonEditableAction {
     if text.chars().count() <= 40 { NonEditableAction::Toast } else { NonEditableAction::Card }
 }
 
-/// 把文字按松键时的**当前实时前台窗口** UI 自动化焦点状态交付，返回（交付标签、焦点描述、实际交付窗口句柄）。
-/// 录音中途切过窗口不再拒写：只要松键时当前前台焦点是可编辑框（且非密码框），直接写入当前光标处。
+/// 交付目标判定（纯逻辑，供单测锁死）：
+/// - 录音中途切窗不拦：以松键时刻快照的 `release_target` 为准；
+/// - 松键后到整理完成前若用户已切到别的窗口，绝不自动粘贴进新窗口，转入剪贴板安全交付。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetCheck {
+    /// 目标未变，可按当前前台焦点继续探测并写入。
+    Ready(isize),
+    /// 松键后前台已切到别的窗口，禁止自动粘贴。
+    Switched { current_fg: isize },
+}
+
+fn resolve_release_target(start_target: isize, current_fg: isize, overlay_hwnd: isize, from_ball: bool) -> isize {
+    if from_ball {
+        return start_target;
+    }
+    if current_fg != 0 && current_fg != overlay_hwnd {
+        current_fg
+    } else {
+        start_target
+    }
+}
+
+fn check_delivery_target(release_target: isize, current_fg: isize, overlay_hwnd: isize) -> TargetCheck {
+    let fg = if current_fg != 0 && current_fg != overlay_hwnd { current_fg } else { 0 };
+    if release_target != 0 && fg != 0 && fg != release_target {
+        TargetCheck::Switched { current_fg: fg }
+    } else {
+        TargetCheck::Ready(if fg != 0 { fg } else { release_target })
+    }
+}
+
+/// 复制到剪贴板并如实反馈：仅在 `copied == true` 时展示「已复制」提示，复制失败必弹结果卡报错。
+fn finish_clipboard_delivery(
+    app: &AppHandle,
+    near: isize,
+    text: &str,
+    copied: bool,
+    ok_toast: &str,
+    ok_card_note: &str,
+    ok_toast_tag: &'static str,
+    ok_card_tag: &'static str,
+    fail_note: &str,
+    force_card: bool,
+) -> &'static str {
+    if !copied {
+        show(app, near, Capsule {
+            state: CapsuleState::Card,
+            text: text.to_owned(),
+            note: fail_note.to_owned(),
+        });
+        return "card:clipboard-err";
+    }
+    if !force_card && non_editable_action(text) == NonEditableAction::Toast {
+        show_toast(app, near, ok_toast, Duration::from_millis(2600));
+        ok_toast_tag
+    } else {
+        show(app, near, Capsule {
+            state: CapsuleState::Card,
+            text: text.to_owned(),
+            note: ok_card_note.to_owned(),
+        });
+        ok_card_tag
+    }
+}
+
+/// 把文字按松键时锁定的 `release_target` 交付，返回（交付标签、焦点描述、实际交付窗口句柄）。
+/// 录音中途切窗照常跟随松键时刻的前台；松键后到整理完成前若又切到别的窗口，拒绝错窗粘贴并安全复制。
 fn deliver_final(
     app: &AppHandle,
     uia: Option<&win::Uia>,
-    fallback_target: isize,
+    release_target: isize,
     text: &str,
     extra_toast: &str,
     from_ball: bool,
 ) -> (&'static str, String, isize) {
-    let fg = win::foreground();
-    let eff_target = if fg != 0 { fg } else { fallback_target };
-    let same_now = || eff_target == 0 || win::foreground() == eff_target;
+    let overlay = win::overlay_hwnd();
+    let eff_target = match check_delivery_target(release_target, win::foreground(), overlay) {
+        TargetCheck::Switched { current_fg } => {
+            let copied = copy_to_clipboard(text);
+            let tag = finish_clipboard_delivery(
+                app,
+                current_fg,
+                text,
+                copied,
+                "窗口已切换，已复制 · Ctrl+V 粘贴",
+                "窗口已切换，已复制 · 可直接 Ctrl+V",
+                "clipboard:switched",
+                "card:switched",
+                "窗口已切换且自动复制失败，请点复制",
+                false,
+            );
+            return (tag, "switched".into(), current_fg);
+        }
+        TargetCheck::Ready(t) => t,
+    };
+    let same_now = || eff_target == 0 || {
+        let fg = win::foreground();
+        fg == eff_target || fg == overlay
+    };
 
     let (focus, focus_desc) = uia
         .map(|u| u.probe(eff_target))
@@ -687,34 +773,37 @@ fn deliver_final(
         return ("blocked:password", focus_desc, eff_target);
     }
     if focus == Focus::NotEditable || (from_ball && focus != Focus::Editable) {
-        let _ = copy_to_clipboard(text);
-        return match non_editable_action(text) {
-            NonEditableAction::Toast => {
-                show_toast(
-                    app,
-                    eff_target,
-                    "没有输入框，已复制 · Ctrl+V 粘贴",
-                    Duration::from_millis(2600),
-                );
-                ("clipboard:not-editable", focus_desc, eff_target)
-            }
-            NonEditableAction::Card => {
-                show(app, eff_target, Capsule {
-                    state: CapsuleState::Card,
-                    text: text.to_owned(),
-                    note: "无输入框，已复制 · 可直接 Ctrl+V".into(),
-                });
-                ("card:copied", focus_desc, eff_target)
-            }
-        };
+        let copied = copy_to_clipboard(text);
+        let tag = finish_clipboard_delivery(
+            app,
+            eff_target,
+            text,
+            copied,
+            "没有输入框，已复制 · Ctrl+V 粘贴",
+            "无输入框，已复制 · 可直接 Ctrl+V",
+            "clipboard:not-editable",
+            "card:copied",
+            "没有输入框且自动复制失败，请点复制",
+            false,
+        );
+        return (tag, focus_desc, eff_target);
     }
 
     if !win::wait_modifiers_released() || !same_now() {
-        let _ = copy_to_clipboard(text);
-        show(app, eff_target, Capsule {
-            state: CapsuleState::Card, text: text.to_string(), note: "未写入，已复制 · 可直接 Ctrl+V".into(),
-        });
-        return ("card:not-ready", focus_desc, eff_target);
+        let copied = copy_to_clipboard(text);
+        let tag = finish_clipboard_delivery(
+            app,
+            eff_target,
+            text,
+            copied,
+            "",
+            "未写入，已复制 · 可直接 Ctrl+V",
+            "card:not-ready",
+            "card:not-ready",
+            "未写入且自动复制失败，请点复制",
+            true,
+        );
+        return (tag, focus_desc, eff_target);
     }
 
     let restore = focus == Focus::Editable;
@@ -739,6 +828,8 @@ fn deliver_final(
 
 /// 停麦克风这一步拿到的东西。
 struct Stopped {
+    /// 松键那一刻锁定的目标窗口（允许录音中途切窗，但不允许松键后切窗错贴）。
+    release_target: isize,
     /// 还没识别的尾段（16 kHz）和它开头带了多少上一段的样本（原采样率）。
     tail_16k: Vec<f32>,
     tail_lead: usize,
@@ -1029,7 +1120,7 @@ impl Controller {
         }
         let t_deliver = Instant::now();
         let (how, focus, delivered_hwnd) = deliver_final(
-            &self.app, self.uia.as_ref(), st.target, &polished.text, &polished.toast,
+            &self.app, self.uia.as_ref(), stopped.release_target, &polished.text, &polished.toast,
             st.from_ball,
         );
         // 交付完就算处理完，后面写历史和日志时热键、悬浮球、Typeless 同步已经可以用。
@@ -1061,6 +1152,7 @@ impl Controller {
         if st.from_ball {
             win::return_overlay_focus(st.target);
         }
+        let release_target = resolve_release_target(st.target, win::foreground(), win::overlay_hwnd(), st.from_ball);
 
         // 按住模式误触秒松：不等尾音，立即关闭。
         if st.committed_aliased.is_empty() && st.cfg.trigger == Trigger::Hold && held < MIN_HOLD {
@@ -1103,7 +1195,7 @@ impl Controller {
             return None;
         }
         Some(Stopped {
-            tail_16k, tail_lead, rate, total_audio_s, saved_audio, prefix,
+            release_target, tail_16k, tail_lead, rate, total_audio_s, saved_audio, prefix,
             capture_ms, segment_wait_ms, stop_ms: released.elapsed().as_millis(),
         })
     }
@@ -1674,6 +1766,23 @@ mod pipeline_tests {
     fn working_capsule_stays_where_it_is() {
         let working = Capsule { state: CapsuleState::Working, ..Default::default() };
         assert_eq!(placement(&working, 0, 8), (win::Placement::Stay, 0));
+    }
+
+    #[test]
+    fn release_target_follows_mid_recording_switch_but_blocks_post_release_switch() {
+        let overlay = 999isize;
+        // 录音中途从窗口 A(100) 切到窗口 B(200)，松键时锁定 B(200)。
+        let locked = resolve_release_target(100, 200, overlay, false);
+        assert_eq!(locked, 200);
+        // 整理完仍在 B(200) → 放行直写。
+        assert_eq!(check_delivery_target(locked, 200, overlay), TargetCheck::Ready(200));
+        // 整理期间用户切到微信 C(300) → 禁止错窗粘贴。
+        assert_eq!(check_delivery_target(locked, 300, overlay), TargetCheck::Switched { current_fg: 300 });
+        // 胶囊浮层本身不触发切窗误判。
+        assert_eq!(resolve_release_target(100, overlay, overlay, false), 100);
+        assert_eq!(check_delivery_target(locked, overlay, overlay), TargetCheck::Ready(200));
+        // 悬浮球录音始终锁定唤出时的原窗口。
+        assert_eq!(resolve_release_target(100, 200, overlay, true), 100);
     }
 
     #[test]

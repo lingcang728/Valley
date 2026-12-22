@@ -1450,6 +1450,11 @@ pub fn foreground() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
 
+/// 胶囊浮层窗口句柄（用于避免把自身浮层误当成交付目标窗口）。
+pub(crate) fn overlay_hwnd() -> isize {
+    ORB_HWND.load(Ordering::Acquire)
+}
+
 /// 只在本应用的浮层意外成为前台时归还焦点。绝不抢回用户主动切换的窗口。
 pub(crate) fn return_overlay_focus(target: isize) {
     let overlay = ORB_HWND.load(Ordering::Acquire);
