@@ -141,8 +141,8 @@ function Invoke-Ship {
             throw "三处 SHA-256 不一致，中止发版！"
         }
 
-        Start-Process -FilePath $ReleaseExe -WorkingDirectory $ReleaseDir
-        Start-Sleep -Seconds 2
+        Start-Process explorer.exe -ArgumentList "`"$DesktopLnk`""
+        Start-Sleep -Seconds 3
         $live = Get-Process -Name "valley" -ErrorAction SilentlyContinue
         if (-not $live) {
             throw "启动 $ReleaseExe 后未检测到存活进程！"
