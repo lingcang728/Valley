@@ -4,7 +4,8 @@
   asr-bench    : 用正式版代码重跑 200 条识别（Rust 测试 golden_replay：切段、重叠、识别、文字处理都是生产函数）；
                  --model 换识别模型（写进临时数据目录的 config.json 的 asr_model）
   polish-bench : 把 asr-bench 记下的各段原文交给 `valley.exe --pipeline` 走整理（DeepSeek，生产 deep 档，
-                 词典和接口读本机数据目录）；宽松护栏决定退回，严格护栏只记录
+                 词典和接口读本机数据目录）；统一使用生产灾难熔断护栏 `guard::check_deep`
+                 （注：bench_ls200 离线重放不含实时屏幕上下文；带屏幕短句回归另见 `eval/short_regression.py`）
   score        : 算 sim / cer_core / term_recall / 退回数（只读已有结果，不跑模型）
 文字处理不再在 Python 里仿写（阶段 2，2026-12-16）。
 """

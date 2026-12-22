@@ -52,7 +52,6 @@
 <div class="top">
   <h1>山谷盲评</h1>
   <button class="tab" data-tab="A">A 忠实 vs 整理 <span id="pA"></span></button>
-  <button class="tab" data-tab="B">B 严格护栏 <span id="pB"></span></button>
   <button class="tab" data-tab="C">C 山谷 vs Typeless <span id="pC"></span></button>
   <span class="spacer"></span>
   <button class="act" id="reveal">揭晓这张表</button>
@@ -64,12 +63,12 @@ const DATA = __DATA__;
 const SECRET = __KEY__;
 const STORE = __STORE__;
 const NAMES = { A: ['忠实', '整理'], C: ['山谷', 'Typeless'] };
-const state = Object.assign({ A: {}, B: {}, C: {} }, JSON.parse(localStorage.getItem(STORE) || '{}'));
+const state = Object.assign({ A: {}, C: {} }, JSON.parse(localStorage.getItem(STORE) || '{}'));
 const revealed = JSON.parse(localStorage.getItem(STORE + ':revealed') || '{}');
-let tab = ['A', 'B', 'C'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'A';
+let tab = ['A', 'C'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'A';
 const key = () => JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(SECRET.split('').reverse().join('')), c => c.charCodeAt(0))));
 const save = () => localStorage.setItem(STORE, JSON.stringify(state));
-const isDone = (t, a) => !!a && (t === 'B' ? !!a.verdict : a['err甲'] !== undefined && a['err乙'] !== undefined && !!a.pick);
+const isDone = (t, a) => !!a && a['err甲'] !== undefined && a['err乙'] !== undefined && !!a.pick;
 const doneCount = (t) => DATA[t].filter(it => isDone(t, state[t][it.id])).length;
 
 function opt(t, id, field, value, label) {
@@ -91,35 +90,7 @@ function cardAC(t, it, k) {
   </article>`;
 }
 
-function cardB(it) {
-  return `<article class="card${isDone('B', state.B[it.id]) ? ' done' : ''}" id="${it.id}">
-    <header><b>${it.id}</b><span class="info">${it.stratum} · ${it.secs} 秒</span>${audio(it)}</header>
-    <ul class="reasons">${it.reasons.map(r => `<li><code>${r.text.replace(/</g, '&lt;')}</code> ${r.gloss}</li>`).join('')}</ul>
-    <div class="pair"><section><h3>识别原文（忠实）</h3><p class="txt">${it.src}</p></section>
-      <section><h3>整理（上屏的）</h3><p class="txt">${it.out}</p></section></div>
-    <div class="opts"><span>整理把意思改错了吗：</span>${opt('B', it.id, 'verdict', '真改错', '改错了（真改错）')}${opt('B', it.id, 'verdict', '误杀', '没改错（误杀）')}${opt('B', it.id, 'verdict', '说不准', '说不准')}</div>
-    ${note('B', it)}
-  </article>`;
-}
-
 function summary(t, k) {
-  if (t === 'B') {
-    const c = { 真改错: 0, 误杀: 0, 说不准: 0 }, by = {};
-    for (const it of DATA.B) {
-      const v = (state.B[it.id] || {}).verdict;
-      if (!v) continue;
-      c[v]++;
-      for (const r of new Set(k.B[it.id].reasons.map(x => x.split(' ')[0]))) {
-        by[r] = by[r] || { 真改错: 0, 误杀: 0, 说不准: 0 };
-        by[r][v]++;
-      }
-    }
-    const judged = c.真改错 + c.误杀;
-    const rows = Object.entries(by).map(([r, x]) => `<tr><td>${r}</td><td>${x.真改错}</td><td>${x.误杀}</td><td>${x.说不准}</td></tr>`).join('');
-    return `<div class="summary"><b>表 B 结果</b>：真改错 ${c.真改错}、误杀 ${c.误杀}、说不准 ${c.说不准}；误杀率 ${judged ? Math.round(c.误杀 / judged * 100) + '%' : '—'}
-      <table><tr><th>护栏原因</th><th>真改错</th><th>误杀</th><th>说不准</th></tr>${rows}</table>
-      <div class="meta">一条可能同时有几个原因，按原因拆开时会重复计数。</div></div>`;
-  }
   const [p, q] = NAMES[t];
   const err = { [p]: 0, [q]: 0 }, pick = { [p]: 0, [q]: 0, 都行: 0, 都不行: 0 };
   let done = 0;
@@ -145,19 +116,17 @@ function summary(t, k) {
 const INTRO = {
   A: `<p>同一句真实口述的两个版本：一份是识别原文（忠实），一份是云端整理后上屏的。哪份是哪份打乱了，点播放听你当时说的原话。</p>
       <p>每份标「意思没错 / 错了」（实词、数字、否定、专名错了算错；口癖、重复、改口删掉不算错），再选愿意发哪份。</p>`,
-  B: `<p>这些是整理后过不了严格护栏、但照样上屏了的。左边是识别原文，红色划掉的是整理删掉的；右边是上屏的，绿色是整理加的。</p>
-      <p>听原话判断：整理是真把意思改错了，还是护栏误杀（意思没变）。结果决定以后哪些护栏规则要硬拦。</p>`,
   C: `<p>同一句话，山谷和 Typeless 各出一份成品，打乱成甲乙。标法和 A 一样。每月评一次，山谷意思错不多于 Typeless、且愿意发山谷的不少于一半，连续两次达标就关 Typeless。</p>`,
 };
 
 function render() {
-  for (const t of ['A', 'B', 'C']) document.getElementById('p' + t).textContent = `${doneCount(t)}/${DATA[t].length}`;
+  for (const t of ['A', 'C']) document.getElementById('p' + t).textContent = `${doneCount(t)}/${DATA[t].length}`;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   const k = revealed[tab] ? key() : null;
   const m = DATA.meta;
-  const meta = `<div class="meta">${m.built} 生成；正式版提示词 ${m.prompt}；候选 ${m.pool} 条真实口述，整理改过字的 ${m.changed} 条里有 ${m.strict_failed} 条过不了严格护栏。答案自动存在这个浏览器里，评完点「导出结果」。</div>`;
+  const meta = `<div class="meta">${m.built} 生成；提示词筛选 ${m.prompt}；候选 ${m.pool} 条真实口述（整理改过字 ${m.changed} 条）。答案自动存在这个浏览器里，评完点「导出结果」。</div>`;
   document.getElementById('main').innerHTML = (k ? summary(tab, k) : '') + `<div class="intro">${INTRO[tab]}${meta}</div>` +
-    DATA[tab].map(it => tab === 'B' ? cardB(it) : cardAC(tab, it, k)).join('');
+    DATA[tab].map(it => cardAC(tab, it, k)).join('');
   document.getElementById('reveal').textContent = revealed[tab] ? '已揭晓' : '揭晓这张表';
 }
 

@@ -180,7 +180,12 @@ common_en = {
     "since","single","site","size","slow","small","solve","some","sorry","source","speak","specific",
     "spend","stand","star","start","state","status","stay","step","still","stop","store","string",
     "study","style","ultra","video","voice","watch","water","where","which","while","white","window",
-    "without","word","work","world","write","wrong","year","your","benchmark","intelligent","fid","pth","vox"
+    "without","word","work","world","write","wrong","year","your","benchmark","intelligent","fid","pth","vox",
+    "linux","typescript","python","rust","docker","windows","android","whisper","zephyr","tablets"
+}
+
+common_zh = {
+    "精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的"
 }
 
 issues = []
@@ -198,6 +203,8 @@ def check_entry(src_name, canonical, aliases):
             issues.append(f"[{src_name}] 纯数字/时间别名: {al!r} -> {canonical!r}")
         if low in common_en:
             issues.append(f"[{src_name}] 常见英文普通词误杀风险: {al!r} -> {canonical!r}")
+        if al in common_zh:
+            issues.append(f"[{src_name}] 常见中文合法词硬替换风险: {al!r} -> {canonical!r}")
         if re.fullmatch(r"[\u4e00-\u9fff]+", al) and len(al) >= 5:
             issues.append(f"[{src_name}] 过长纯中文句段别名: {al!r} -> {canonical!r}")
         prev = alias_map.get(low)
@@ -256,8 +263,20 @@ if db_path.exists():
     ''', (limit,)).fetchall()
     con.close()
     exact = sum(1 for _, vb, tb, _ in rows if vb.strip() == tb.strip())
-    fb = sum(1 for _, _, _, m in rows if m and '"guard_reasons":[' in m and '"guard_reasons":[]' not in m)
-    print(f"SQLITE PAIRS: total={total_pairs} ({dt_ms:.1f}ms) | recent {len(rows)}: exact={exact}, diff={len(rows)-exact}, guard_fb={fb}")
+    guard_fb = 0
+    api_fb = 0
+    for _, _, _, m in rows:
+        if not m:
+            continue
+        meta = json.loads(m)
+        gr = meta.get("guard_reasons") or []
+        chunks = meta.get("polish_chunks") or []
+        any_chunk_fb = any(c.get("used_fallback") for c in chunks)
+        if gr:
+            guard_fb += 1
+        elif any_chunk_fb:
+            api_fb += 1
+    print(f"SQLITE PAIRS: total={total_pairs} ({dt_ms:.1f}ms) | recent {len(rows)}: exact={exact}, diff={len(rows)-exact}, guard_fb={guard_fb}, api_fb={api_fb}")
 else:
     print("SQLITE PAIRS: history.sqlite3 not found")
 
@@ -265,10 +284,10 @@ if lat_path.exists():
     lines = [json.loads(l) for l in lat_path.read_text(encoding="utf-8", errors="ignore").splitlines() if l.strip()]
     tail = lines[-100:]
     cards = sum(1 for r in tail if str(r.get("how", "")).startswith("card:"))
-    sw = sum(1 for r in tail if r.get("how") == "card:switched")
+    sw = sum(1 for r in tail if r.get("how") in ("card:switched", "clipboard:switched"))
     cb_err = sum(1 for r in tail if r.get("how") == "card:clipboard-err")
     pct = (cards / len(tail) * 100) if tail else 0.0
-    print(f"LATENCY (last {len(tail)}): card_total={cards} ({pct:.1f}%), card:switched={sw}, card:clipboard-err={cb_err}")
+    print(f"LATENCY (last {len(tail)}): card_total={cards} ({pct:.1f}%), switched={sw}, card:clipboard-err={cb_err}")
 else:
     print("LATENCY: latency.jsonl not found")
 "@
