@@ -1,6 +1,5 @@
 {
-  "_说明": "常被识别写歪的写法（entries）、可选的识别热词（hotwords，默认留空防全局偏移）和中文语境词组（context：原文出现任一 triggers，就把 terms 放进整理的 <terms>）。这里是程序自带的默认值：山谷第一次启动时写进数据目录 vocab.json，之后以数据目录那份为准，改完重启山谷生效。不要改 typeless-dictionary.json。",
-  "hotwords": [],
+  "_说明": "常被识别写歪的写法（entries）和中文语境词组（context：原文出现任一 triggers，就把 terms 放进整理的 <terms>）。这里是程序自带的默认值：山谷第一次启动时写进数据目录 vocab.json，之后以数据目录那份为准，改完重启山谷生效。不要改 typeless-dictionary.json。",
   "entries": [
     {
       "canonical": "Typeless",
@@ -404,15 +403,7 @@
     },
     {
       "canonical": "DeepSeek",
-      "aliases": [
-        "Deep Seek"
-      ]
-    },
-    {
-      "canonical": "MSIX",
-      "aliases": [
-        "MSI X"
-      ]
+      "aliases": []
     },
     {
       "canonical": "LoRA",
@@ -487,7 +478,7 @@
       "triggers": ["回退", "退回", "护栏", "互联回退", "相似", "像素度", "覆盖", "延迟", "分段"],
       "terms": ["护栏", "相似度", "覆盖率"]
     },
-    { "triggers": ["千万三点五", "千问", "qwen", "剑文三"], "terms": ["Qwen3-ASR", "千问三", "Qwen3.5-4B"] },
+    { "triggers": ["千万三点五", "千问", "qwen"], "terms": ["Qwen3.5-4B"] },
     { "triggers": ["慢读", "曼读", "readmaster"], "terms": ["慢读", "ReadMaster"] },
     {
       "triggers": ["页脚", "夜角", "页眉", "居中", "聚中", "字号", "排版", "标题", "表格"],

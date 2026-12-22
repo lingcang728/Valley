@@ -14,7 +14,6 @@ import {
 import { toast } from '@/components/liquid-glass/glass-toast'
 import { isTauri, useConfig, type TypelessMode } from '@/lib/config'
 import { usePopup } from '@/lib/popup'
-import catalog from '../../../scripts/models.json'
 import { ModelRow } from './ModelsCard'
 import { Card, CardSwitch, CardTabs, Row } from './ui'
 
@@ -63,7 +62,7 @@ const AUDIO_HELP = `山谷历史库只存文字与诊断统计，不存音频。
 - **不保存**：识别完成后立即丢弃原音，最省空间也最隐私。
 - **仅留最近一条**：在本地日志目录覆盖保留最近一次录音（\`diag-last.wav\`，超过 3 分钟不留）和按键诊断，方便排查识别问题。`
 
-const MODEL_HELP = `${catalog.asr.name}（${catalog.asr.quant}，约 ${(catalog.asr.bytes / 1_000_000_000).toFixed(2)} GB），需支持 CUDA 12 的 NVIDIA 显卡。首次使用点「下载」自动安装运行库与模型，就绪后显示绿色勾勾。`
+const MODEL_HELP = `Cohere Transcribe 2.0 混合量化模型（约 1.64 GB），需支持 CUDA 12 的 NVIDIA 显卡。首次使用点「下载」自动安装运行库与模型，就绪后显示绿色勾勾。`
 
 const DATA_HELP = `配置、词典与历史均存在 \`%APPDATA%\\local.valley.voice\`（API Key 明文保存在本机 \`config.json\`）。
 

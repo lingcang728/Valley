@@ -2,9 +2,9 @@
 //! 主进程整体结束它就能释放显存。
 //!
 //! 管道协议：
-//! - 请求（stdin）：1 字节风格（1 逐字，2 去口水词）+ 4 字节小端样本数 N + 8 字节会话号 + 8 字节分段号 + 4 字节小端热词字节数 P + P 字节 UTF-8 热词提示（供 Qwen3-ASR 等支持的模型使用，Cohere 自动忽略）+ N 个 f32 小端样本（16 kHz 单声道）。
+//! - 请求（stdin）：1 字节风格（1 逐字，2 去口水词）+ 4 字节小端样本数 N + 8 字节会话号 + 8 字节分段号 + N 个 f32 小端样本（16 kHz 单声道）。
 //! - 回复（stdout）：一行 `@@VALLEY {json}`。原生库也可能往 stdout 打日志，所以只认带这个前缀的部分。
-//! - 内置重复循环保护（collapse_asr_loops），防自回归识别模型在长静音或边界处循环复读。
+//! - 内置 Cohere 重复循环保护（collapse_asr_loops），根治长段无重复惩罚导致的循环幻觉（如 queenqueenqueen / typresstypress）。
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,9 +16,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 pub const MARK: &str = "@@VALLEY ";
-const MAX_PROMPT_BYTES: usize = 1024;
-const ASR_PROMPT_MAX_TERMS: usize = 45;
-const ASR_PROMPT_MAX_BYTES: usize = 480;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Style {
@@ -237,29 +234,15 @@ impl Asr {
         })
     }
 
-    fn transcribe(&self, pcm: &[f32], style: c_int, prompt: &str) -> Result<String, String> {
+    fn transcribe(&self, pcm: &[f32], style: c_int) -> Result<String, String> {
         static ZH: &CStr = c"zh";
-        static CHINESE: &CStr = c"Chinese";
-        const ERR_UNSUPPORTED_LANGUAGE: c_int = 10;
-        let prompt_c = sanitize_prompt_cstr(prompt);
         unsafe {
             let mut rp: RunParams = std::mem::zeroed();
             (self.run_init)(&mut rp);
             rp.language = ZH.as_ptr();
             rp.timestamps = 0;
             rp.transcript_style = style;
-            if let Some(ref p) = prompt_c {
-                rp.prompt = p.as_ptr();
-            }
-            let mut s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
-            if s == ERR_UNSUPPORTED_LANGUAGE {
-                rp.language = CHINESE.as_ptr();
-                s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
-            }
-            if s == ERR_UNSUPPORTED_LANGUAGE {
-                rp.language = std::ptr::null();
-                s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
-            }
+            let s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
             if s != 0 {
                 return Err(CStr::from_ptr((self.status_string)(s)).to_string_lossy().into_owned());
             }
@@ -271,19 +254,6 @@ impl Asr {
             };
             Ok(collapse_asr_loops(&raw))
         }
-    }
-}
-
-fn sanitize_prompt_cstr(prompt: &str) -> Option<CString> {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clean: String = trimmed.chars().filter(|&c| c != '\0' && c != '\r' && c != '\n').collect();
-    if clean.is_empty() {
-        None
-    } else {
-        CString::new(clean).ok()
     }
 }
 
@@ -305,14 +275,13 @@ pub fn serve(runtime: &Path, model: &Path) {
     };
     // 预热：第一次推理要建 CUDA 图和缓存，放在就绪之前做掉。
     let warm: Vec<f32> = (0..16000).map(|i| ((i as f32) * 0.07).sin() * 0.001).collect();
-    let _ = asr.transcribe(&warm, Style::Clean as c_int, "");
+    let _ = asr.transcribe(&warm, Style::Clean as c_int);
     say(&Reply { ready: true, ok: true, ms: t0.elapsed().as_millis() as u64, ..Default::default() });
 
     let mut input = std::io::stdin().lock();
     let mut pcm: Vec<f32> = Vec::new();
-    let mut prompt_buf: Vec<u8> = Vec::new();
     loop {
-        let mut head = [0u8; 25];
+        let mut head = [0u8; 21];
         if input.read_exact(&mut head).is_err() {
             return;
         }
@@ -321,15 +290,6 @@ pub fn serve(runtime: &Path, model: &Path) {
             u64::from_le_bytes(head[5..13].try_into().unwrap()),
             u64::from_le_bytes(head[13..21].try_into().unwrap()),
         ];
-        let prompt_len = u32::from_le_bytes(head[21..25].try_into().unwrap()) as usize;
-        if prompt_len > MAX_PROMPT_BYTES {
-            return;
-        }
-        prompt_buf.resize(prompt_len, 0);
-        if prompt_len > 0 && input.read_exact(&mut prompt_buf).is_err() {
-            return;
-        }
-        let prompt = String::from_utf8_lossy(&prompt_buf);
         pcm.resize(n, 0.0);
         // x86_64 Windows 小端架构直接按字节读入 f32 缓冲区，零二次拷贝和分配。
         #[cfg(target_endian = "little")]
@@ -350,7 +310,7 @@ pub fn serve(runtime: &Path, model: &Path) {
             }
         }
         let t = Instant::now();
-        let mut reply = match asr.transcribe(&pcm, head[0] as c_int, &prompt) {
+        let mut reply = match asr.transcribe(&pcm, head[0] as c_int) {
             Ok(text) => Reply { ok: true, text, ms: t.elapsed().as_millis() as u64, ..Default::default() },
             Err(e) => Reply { error: e, ms: t.elapsed().as_millis() as u64, ..Default::default() },
         };
@@ -446,21 +406,12 @@ impl Engine {
             *self = Self::spawn()?;
         }
         self.wait_ready(Duration::from_secs(60))?;
-        let prompt = crate::dict::asr_prompt(ASR_PROMPT_MAX_TERMS, ASR_PROMPT_MAX_BYTES);
-        let prompt_bytes = prompt.as_bytes();
-        let prompt_len = prompt_bytes.len().min(MAX_PROMPT_BYTES);
-        let mut head = [0u8; 25];
+        let mut head = [0u8; 21];
         head[0] = style as u8;
         head[1..5].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
         head[5..13].copy_from_slice(&request[0].to_le_bytes());
         head[13..21].copy_from_slice(&request[1].to_le_bytes());
-        head[21..25].copy_from_slice(&(prompt_len as u32).to_le_bytes());
         self.stdin.write_all(&head).map_err(|e| format!("推理进程写入失败：{e}"))?;
-        if prompt_len > 0 {
-            self.stdin
-                .write_all(&prompt_bytes[..prompt_len])
-                .map_err(|e| format!("推理进程写入失败：{e}"))?;
-        }
         #[cfg(target_endian = "little")]
         {
             let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr() as *const u8, pcm.len() * 4) };
@@ -513,7 +464,7 @@ impl Drop for Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{collapse_asr_loops, sanitize_prompt_cstr};
+    use super::collapse_asr_loops;
 
     #[test]
     fn collapses_cohere_repetition_loops() {
@@ -522,12 +473,5 @@ mod tests {
         assert_eq!(collapse_asr_loops("好吧好吧好吧好吧就这样"), "好吧就这样");
         assert_eq!(collapse_asr_loops("研究研究，谢谢谢谢"), "研究研究，谢谢谢谢");
         assert_eq!(collapse_asr_loops("hello world"), "hello world");
-    }
-
-    #[test]
-    fn sanitizes_hotword_prompt_for_ffi() {
-        assert!(sanitize_prompt_cstr("   ").is_none());
-        let c = sanitize_prompt_cstr(" Typeless, \0MSIX\n.env ").unwrap();
-        assert_eq!(c.to_str().unwrap(), "Typeless, MSIX.env");
     }
 }

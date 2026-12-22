@@ -256,10 +256,6 @@ pub fn candidates_for(text: &str, max_terms: usize) -> Vec<String> {
     cell().read().unwrap().dict.candidates_for(text, max_terms)
 }
 
-pub fn asr_prompt(max_terms: usize, max_bytes: usize) -> String {
-    cell().read().unwrap().dict.asr_prompt(max_terms, max_bytes)
-}
-
 pub fn is_canonical(word: &str) -> bool {
     cell().read().unwrap().dict.is_canonical(word)
 }

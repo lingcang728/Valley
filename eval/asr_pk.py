@@ -1,4 +1,4 @@
-"""Phase 3 实测 PK：Cohere Transcribe 2.0 vs Qwen3-ASR-1.7B vs SenseVoiceSmall + 声学增益对照。
+"""Phase 3 实测 PK：Cohere Transcribe 2.0 vs SenseVoiceSmall + 声学增益对照。
 
 串行运行（每次只加载一个模型到 GPU，测完立刻释放），输出：
 - 显存增量（nvidia-smi 实测，须 <= 3.0 GB）
@@ -200,13 +200,11 @@ def main() -> int:
     rows = [json.loads(l) for l in TRAP_MANIFEST.open(encoding="utf-8") if l.strip()]
     print(f"Loaded {len(rows)} trap15 recordings | transcribe_cpp={transcribe_cpp.__version__}")
     cohere = RUNTIME / "models" / "cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf"
-    qwen = Path(r"G:\build_cache\valley-models\Qwen3-ASR-1.7B-Q6_K.gguf")
     sense = Path(r"G:\build_cache\valley-models\SenseVoiceSmall-Q8_0.gguf")
 
     report = {"models": [], "gain_ab": {}}
     candidates = [
         ("Cohere-2.0", cohere, "zh"),
-        ("Qwen3-ASR-1.7B-Q6_K", qwen, "Chinese"),
         ("SenseVoiceSmall-Q8_0", sense, "zh"),
     ]
     for name, path, lang in candidates:

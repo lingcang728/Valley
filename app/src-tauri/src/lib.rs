@@ -1788,11 +1788,19 @@ mod pipeline_tests {
         dict::init();
         let mut engine = engine::Engine::spawn().unwrap();
         engine.wait_ready(Duration::from_secs(120)).unwrap();
+        // 仅回放测试可开双风格对照。逐条交换先后顺序，同一个预热后的引擎串行处理。
+        let compare = std::env::var("VALLEY_REPLAY_COMPARE_STYLES").as_deref() == Ok("1");
         let mut lines = Vec::new();
-        for wav in std::fs::read_to_string(list).unwrap().lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let list = std::fs::read_to_string(list).unwrap();
+        let jobs = list.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate().flat_map(|(i, wav)| {
+            let mut styles = [Style::Clean, Style::Verbatim];
+            if i % 2 == 1 { styles.reverse(); }
+            if !compare { styles[0] = ASR_STYLE; }
+            styles.into_iter().take(if compare { 2 } else { 1 }).map(move |style| (wav, style))
+        });
+        for (wav, style) in jobs {
             let pcm = wav_pcm16k(wav);
             let mut st = empty_recording();
-            let style = ASR_STYLE;
             let mut cap = audio::ReplayCapture::new();
             let mut error = None;
             // 每段识别原文和「开头是否带着上一段末尾」，评测把它交给 `valley.exe --pipeline` 重放文字处理。
@@ -1814,9 +1822,11 @@ mod pipeline_tests {
             let (all_raw, base) = cap.stop();
             let (from, tail_lead) = st.tail_start(base, all_raw.len(), 16000);
             let request = [st.id, st.seg_start as u64];
+            let mut tail_ms = 0;
             match decode_piece(&all_raw[from..], |p| engine.transcribe(p, style, request)) {
                 Ok(Some(piece)) => {
                     pieces.push(serde_json::json!([piece.text, tail_lead > 0]));
+                    tail_ms = piece.ms;
                     asr_ms += piece.ms;
                     st.commit_tail(piece, tail_lead > 0, 0.0);
                 }
@@ -1826,8 +1836,7 @@ mod pipeline_tests {
             let parts = &st.committed_aliased;
             let faithful = text::join_parts(parts);
             let terms = dict::with(|d| pipeline::terms(d, &faithful));
-            println!("{wav}: {} 段 {faithful}", parts.len());
-            lines.push(serde_json::json!({
+            let mut row = serde_json::json!({
                 "wav": wav,
                 "segments": parts.len(),
                 "defer_tail": st.defer_tail,
@@ -1837,7 +1846,18 @@ mod pipeline_tests {
                 "terms": terms,
                 "pieces": pieces,
                 "asr_ms": asr_ms,
-            }).to_string());
+            });
+            if compare {
+                row["style"] = serde_json::json!(match style {
+                    Style::Clean => "clean",
+                    Style::Verbatim => "verbatim",
+                });
+                row["tail_ms"] = serde_json::json!(tail_ms);
+                println!("{} {style:?} {asr_ms}ms", lines.len() + 1);
+            } else {
+                println!("{wav}: {} 段 {faithful}", parts.len());
+            }
+            lines.push(row.to_string());
         }
         drop(engine);
         std::fs::write(out_path, lines.join("\n") + "\n").unwrap();
