@@ -41,7 +41,7 @@ fn set_active(on: bool) {
     }
 }
 
-fn find() -> Option<isize> {
+pub(super) fn find() -> Option<isize> {
     let mut after = None;
     loop {
         let h = unsafe { FindWindowExW(None, after, w!("Chrome_WidgetWin_1"), w!("Status")) }.ok()?;

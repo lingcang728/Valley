@@ -108,6 +108,17 @@ pub fn allow_paste() {
     PASTE_UNTIL.store(0, Ordering::Relaxed);
 }
 
+/// 当前是否处在拦 Typeless 晚到粘贴的窗口期内。
+#[inline]
+pub(crate) fn paste_blocked() -> bool {
+    win::now_ms() < PASTE_UNTIL.load(Ordering::Relaxed)
+}
+
+/// 当前 Typeless Status 窗口句柄（未运行时返回 0）。
+pub(crate) fn status_hwnd() -> isize {
+    bar::find().unwrap_or(0)
+}
+
 /// 键盘钩子看到别的程序注入的 Ctrl+V 时调用，返回 true 就吞掉。零分配。
 /// 吞掉第一次按下后只再留 0.8 秒吃掉它的抬键，免得误伤别的程序。
 #[inline]

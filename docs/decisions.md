@@ -71,6 +71,8 @@
 - **藏起它的录音条**：Typeless 的条画在一个标题为 `Status` 的透明窗口（`Chrome_WidgetWin_1`，进程 `Typeless.exe`）里，空闲时是左上角的小框，干活时撑成屏幕下方一大块，常盖住山谷的胶囊。山谷开始录音到拦粘贴的时限内，它一撑开就 `ShowWindowAsync(SW_HIDE)`，回到空闲小框或过了时限再还原；山谷启动时把上次没还原的还原。2026-12-16 用模拟说话键试过：藏起来以后它照常录完、照常写历史库，不会自己再显示。不改 Typeless 的文件和设置。
 - **胶囊不变，左边加小球**（用户 2026-12-16 定：胶囊维持现状，不改长条）：藏着它的条、它在录或在整理时，胶囊左边画一个深色玻璃小球（中间一个跳动的点），右边留同宽空位，胶囊仍居中；只跟着山谷的胶囊出现，胶囊收起就没了。共用说话键时胶囊窗口宽 316（不共用 240）。
 - **取消时让它也停**：点按模式下用说话键开始的录音，按 × 或 Esc 取消时，Typeless 那边还在录（Esc 被山谷吞了，× 它收不到），以前要等下次按说话键才停，两边从此一开一关。现在它的条撑开着就替用户按一下说话键让它停，它的结果被拦截吞掉。不发 Esc：前台程序也会收到（Claude Code 里是打断）。
+- **Typeless 2.17 键盘助手抢钩子与吞键兼容**（2026-12-22 修订）：IDA 反编译 `KeyboardHelper.dll` 确认 Typeless 2.17.0 在独立子进程启动 `WH_KEYBOARD_LL` 前会创建隐藏消息窗口 `Typeless_simplylab_KeyboardHookMessageWindow`（`HWND_MESSAGE`），匹配目标热键后直接 `return 1` 吞掉凑齐热键的最后一个键（如 `LAlt`）及其抬起，导致两件事：① 山谷排在它后面时收不到 `LAlt↓/↑`；② 即使山谷排在链首，下游 Typeless 吞掉 `LAlt↓` 也会让 Windows 不更新 `GetAsyncKeyState(LAlt)`。现行实现（`win.rs`）：① 钩子线程提升至 `THREAD_PRIORITY_HIGHEST`（参考 `KeyboardHelper.dll`），并用线程自带 `WM_TIMER` 每秒 O(1) 检查 `Typeless_simplylab_KeyboardHookMessageWindow`（未来改名时退回检查 `Status` 窗口）句柄变化，仅在协同开启且 Typeless 启动/重启时按 100/600/1500 ms 错峰重装钩子压回链首，并严格避开按键按下/录键/拦粘贴期（删除 1 秒全进程快照线程与 8 秒周期性摘装，移除 `ToolHelp` 依赖）；② `handle_raw_input` 改按每键 `HOOK_SEEN_DOWN/UP_MS`（80 ms）判定主钩子是否漏掉该键，正常路径立即返回，既能对选择性吞键兜底自愈，又彻底消除早版删掉 `hook_silent` 返回后引发的 1 ms 误发 `TalkUp`、`Esc` 双触发、录键竞态和自有 `SendInput` 回环；③ `sync_stale_down` 对共用热键下被下游 Typeless 吞掉的凑齐键（`TALK_TRIGGER_VK`）不做 `GetAsyncKeyState == 0` 误驱逐，恢复按住说话与 `Ctrl+Alt+其他键` 误触取消。隐藏跟录、拦粘贴、藏条行为不变。
+
 ## 发版与运维门禁（2026-12-21）
 
 - 一次性双窗记事本演示（`typeless/demo.rs`）已删除，回归纯隐藏跟录与粘贴拦截。

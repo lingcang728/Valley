@@ -28,7 +28,8 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThread, OpenProcess, QueryFullProcessImageNameW, SetThreadPriority,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -43,13 +44,14 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, PostMessageW,
-    RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, GWL_EXSTYLE, HC_ACTION, HHOOK, HWND_MESSAGE,
-    HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_INPUT, WM_KEYDOWN,
-    WM_SYSKEYDOWN, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, KillTimer, PostMessageW, RegisterClassW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, GWL_EXSTYLE, HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOPMOST,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 // ------------------------------------------------------------------ 热键
@@ -92,6 +94,12 @@ const WM_APP_MOUSE: u32 = WM_APP + 4;
 const WM_APP_REBIND: u32 = WM_APP + 1;
 const WM_APP_SUPPRESS_ALT: u32 = WM_APP + 2;
 const WM_APP_CAPTURE_STATE: u32 = WM_APP + 3;
+
+const TIMER_TYPELESS_WATCH: usize = 1;
+const TIMER_TYPELESS_REARM: usize = 2;
+const TYPELESS_WATCH_POLL_MS: u32 = 1000;
+const TYPELESS_REARM_DEFER_MS: u32 = 250;
+const TYPELESS_REARM_MAX_DEFERS: u8 = 20;
 
 const HOTKEY_ID_TALK: i32 = 1;
 const HOTKEY_ID_PASTE: i32 = 2;
@@ -140,9 +148,21 @@ pub static ENTER_AT: AtomicU32 = AtomicU32::new(0);
 static CAPTURE: Mutex<Option<(Vec<u32>, Sender<Vec<u32>>)>> = Mutex::new(None);
 /// WH_KEYBOARD_LL 最近一次看到任意键盘事件的单调时间（ms）。
 static LAST_HOOK_MS: AtomicU64 = AtomicU64::new(0);
-/// 最近一次成功触发 TalkDown / PasteLast 的单调时间（ms），三层之间防重复触发。
+/// 最近一次成功触发 TalkDown / PasteLast / Esc 的单调时间（ms），三层之间防重复触发。
 static LAST_TALK_FIRE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PASTE_FIRE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_ESC_FIRE_MS: AtomicU64 = AtomicU64::new(0);
+/// WH_KEYBOARD_LL 最近一次看到每个虚拟键按下/抬起的单调时间（ms 低 32 位，0 表示从未见过）。
+/// 用于让 Raw Input 精确区分「主钩子已正常处理本事件」与「主钩子活着但本键被上游钩子选择性吞掉」。
+static HOOK_SEEN_DOWN_MS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+static HOOK_SEEN_UP_MS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+/// 山谷自己通过 SendInput 发键时的屏蔽截止时间（ms），防止无设备句柄的 WM_INPUT 回环误触发。
+static OURS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// 共用说话键时凑齐热键的最后一个键（如 LAlt）：下游 Typeless 2.17 会吞掉它的按下/抬起，
+/// 使 Windows 不更新 GetAsyncKeyState，sync_stale_down 据此避免误判它已松开。
+static TALK_TRIGGER_VK: AtomicU32 = AtomicU32::new(0);
+/// 当前这次 TalkDown 是由 Raw Input 兜底触发的，需要由它接住对应的 TalkUp。
+static RAW_OWNED_TALK: AtomicBool = AtomicBool::new(false);
 /// 当前是否处于录键状态（录键时临时卸载 RegisterHotKey，避免系统吞掉正在录的旧快捷键）。
 static CAPTURING: AtomicBool = AtomicBool::new(false);
 
@@ -374,36 +394,96 @@ unsafe fn side_modifiers_compatible(p: u64) -> bool {
     true
 }
 
+#[inline]
+fn nz_ms32(now: u64) -> u32 {
+    let v = now as u32;
+    if v == 0 { 1 } else { v }
+}
+
+#[inline]
+fn record_hook_seen(vk: u32, down: bool, now: u64) {
+    let arr = if down { &HOOK_SEEN_DOWN_MS } else { &HOOK_SEEN_UP_MS };
+    arr[(vk & 0xFF) as usize].store(nz_ms32(now), Ordering::Relaxed);
+}
+
+#[inline]
+fn hook_saw_event_at(seen: u32, now: u64) -> bool {
+    seen != 0 && nz_ms32(now).wrapping_sub(seen) <= 80
+}
+
+#[inline]
+fn hook_saw_event(vk: u32, down: bool, now: u64) -> bool {
+    let arr = if down { &HOOK_SEEN_DOWN_MS } else { &HOOK_SEEN_UP_MS };
+    hook_saw_event_at(arr[(vk & 0xFF) as usize].load(Ordering::Relaxed), now)
+}
+
+#[inline]
+fn may_be_swallowed_downstream(
+    k: u32,
+    shared: bool,
+    trigger_vk: u32,
+    talk_active: bool,
+    last_talk_ms: u64,
+    now: u64,
+) -> bool {
+    if !shared || k == 0 || k != trigger_vk {
+        return false;
+    }
+    talk_active || now.saturating_sub(last_talk_ms) < 3_000
+}
+
+/// 与 Typeless 共用说话键时，Typeless 2.17 的 KeyboardHelper.dll 会吞掉凑齐热键的最后一个键（如 LAlt），
+/// 导致 Windows 不更新该键的 GetAsyncKeyState。只要该键仍在说话组合按下期内或刚松开 3 秒内，
+/// 不能单凭 GetAsyncKeyState == 0 就误判它已松开。
+#[inline]
+fn may_be_swallowed_by_typeless(k: u32, now: u64) -> bool {
+    may_be_swallowed_downstream(
+        k,
+        crate::typeless::shared(),
+        TALK_TRIGGER_VK.load(Ordering::Relaxed),
+        TALK_ACTIVE.load(Ordering::Relaxed),
+        LAST_TALK_FIRE_MS.load(Ordering::Relaxed),
+        now,
+    )
+}
+
 /// O(活跃键数) 同步失效按键：只扫 `set` 里真正为 1 的位（通常 0-2 位），同步清理残留的吞键标记与卡死的 TALK_ACTIVE。
 unsafe fn sync_stale_down(set: &[AtomicU64; 4], current_vk: u32, talk: u64) {
+    let now = now_ms();
     for word_idx in 0..4 {
         let mut w = set[word_idx].load(Ordering::Relaxed);
         while w != 0 {
             let bit_idx = w.trailing_zeros();
             w &= w - 1;
             let k = (word_idx as u32) * 64 + bit_idx;
-            if k == 0 || k == current_vk {
+            if k == 0 || k == current_vk || may_be_swallowed_by_typeless(k, now) {
                 continue;
             }
             if (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0 {
                 set_bit(set, k, false);
                 set_bit(&SWALLOWED, k, false);
                 if packed_contains(talk, k) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+                    RAW_OWNED_TALK.store(false, Ordering::Relaxed);
                     send(Key::TalkUp);
                 }
             }
         }
     }
-    // 兜底：如果 TALK_ACTIVE 仍为 true，但 talk 里已有键物理上松开了，强制解锁，绝不永久卡死。
+    // 兜底：如果 TALK_ACTIVE 仍为 true，但 talk 里已有未被下游吞掉的键物理上松开了，强制解锁，绝不永久卡死。
     if TALK_ACTIVE.load(Ordering::Relaxed) && talk != 0 {
         let mut x = talk;
         while x != 0 {
             let k = (x & 0xFF) as u32;
             x >>= 8;
-            if k != 0 && k != current_vk && (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0 {
+            if k != 0
+                && k != current_vk
+                && !may_be_swallowed_by_typeless(k, now)
+                && (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0
+            {
                 set_bit(set, k, false);
                 set_bit(&SWALLOWED, k, false);
                 if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+                    RAW_OWNED_TALK.store(false, Ordering::Relaxed);
                     send(Key::TalkUp);
                 }
                 break;
@@ -431,6 +511,8 @@ pub fn set_bindings(talk: &[u32], paste: &[u32]) {
     clear_bits(&SWALLOWED);
     TALK_ACTIVE.store(false, Ordering::Relaxed);
     TALK_OTHER.store(false, Ordering::Relaxed);
+    TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
+    RAW_OWNED_TALK.store(false, Ordering::Relaxed);
     post_msg(WM_APP_REBIND, 0);
 }
 
@@ -446,6 +528,8 @@ pub fn capture(timeout: Duration) -> Vec<u32> {
     clear_bits(&DOWN);
     clear_bits(&RAW_DOWN);
     clear_bits(&SWALLOWED);
+    TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
+    RAW_OWNED_TALK.store(false, Ordering::Relaxed);
     post_msg(WM_APP_CAPTURE_STATE, 0);
     if got == [VK_ESC] {
         Vec::new()
@@ -463,6 +547,8 @@ pub fn cancel_capture() {
     clear_bits(&DOWN);
     clear_bits(&RAW_DOWN);
     clear_bits(&SWALLOWED);
+    TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
+    RAW_OWNED_TALK.store(false, Ordering::Relaxed);
     post_msg(WM_APP_CAPTURE_STATE, 0);
 }
 
@@ -480,6 +566,176 @@ unsafe fn install_ll_hook() -> isize {
         Err(e) => {
             eprintln!("键盘钩子装不上：{e}");
             0
+        }
+    }
+}
+
+/// 探测 Typeless 2.17 键盘助手（KeyboardHelper.dll）的隐藏消息窗口；
+/// 每次 Typeless 启动或重启键盘助手都会新建该窗口再装 WH_KEYBOARD_LL 钩子。
+/// 若未来 Typeless 改了类名，退回观察它的 Status 窗口句柄，仍可感知重启。
+unsafe fn typeless_hook_signature() -> (isize, isize) {
+    let kb = FindWindowExW(
+        Some(HWND_MESSAGE),
+        None,
+        w!("Typeless_simplylab_KeyboardHookMessageWindow"),
+        None,
+    )
+    .ok()
+    .map_or(0, |h| h.0 as isize);
+    let status = if kb == 0 { crate::typeless::status_hwnd() } else { 0 };
+    (kb, status)
+}
+
+#[inline]
+fn can_rearm_safely() -> bool {
+    !CAPTURING.load(Ordering::Relaxed)
+        && !TALK_ACTIVE.load(Ordering::Relaxed)
+        && down_count(&DOWN) == 0
+        && !crate::typeless::paste_blocked()
+}
+
+/// 在钩子线程上跟踪 Typeless 键盘助手窗口句柄变化，只在真正启动/重启时错峰把山谷钩子压回链首；
+/// 零额外线程、零进程快照、零 8 秒周期性摘装，且只在无键按下、未拦粘贴的空闲时机执行。
+#[derive(Default)]
+struct TypelessWatch {
+    last: (isize, isize),
+    plan: &'static [u32],
+    step: usize,
+    defers: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RearmAction {
+    Done,
+    RearmNow { next_delay_ms: Option<u32> },
+    Defer(u32),
+}
+
+impl TypelessWatch {
+    const KB_PLAN: &'static [u32] = &[100, 500, 900];
+    const STATUS_PLAN: &'static [u32] = &[300, 900, 1800];
+    const SINGLE_PLAN: &'static [u32] = &[100];
+
+    fn init(&mut self, sig: (isize, isize)) {
+        self.last = sig;
+        self.plan = &[];
+        self.step = 0;
+        self.defers = 0;
+    }
+
+    /// 每秒轮询一次句柄变化；仅在 `shared` 开启且出现新的非零句柄时返回首跳错峰延迟（ms）。
+    fn poll(&mut self, shared: bool, sig: (isize, isize)) -> Option<u32> {
+        if !shared {
+            self.init((0, 0));
+            return None;
+        }
+        if sig == self.last {
+            return None;
+        }
+        self.last = sig;
+        if sig == (0, 0) {
+            self.plan = &[];
+            self.step = 0;
+            self.defers = 0;
+            return None;
+        }
+        self.plan = if sig.0 != 0 { Self::KB_PLAN } else { Self::STATUS_PLAN };
+        self.step = 0;
+        self.defers = 0;
+        self.plan.first().copied()
+    }
+
+    /// 协同模式刚切开且 Typeless 已在运行时，补一次单次压回链首。
+    fn arm_once_if_running(&mut self, shared: bool, sig: (isize, isize)) -> Option<u32> {
+        if !shared || sig == (0, 0) {
+            if !shared {
+                self.init((0, 0));
+            }
+            return None;
+        }
+        if sig == self.last && self.plan.is_empty() {
+            return None;
+        }
+        self.last = sig;
+        self.plan = Self::SINGLE_PLAN;
+        self.step = 0;
+        self.defers = 0;
+        self.plan.first().copied()
+    }
+
+    fn on_rearm_timer(&mut self, shared: bool, idle: bool) -> RearmAction {
+        if !shared || self.step >= self.plan.len() {
+            self.plan = &[];
+            self.step = 0;
+            self.defers = 0;
+            return RearmAction::Done;
+        }
+        if !idle {
+            if self.defers < TYPELESS_REARM_MAX_DEFERS {
+                self.defers += 1;
+                return RearmAction::Defer(TYPELESS_REARM_DEFER_MS);
+            }
+            // 超过 5 秒仍未空闲，放弃本跳避免卡死后续重装。
+            self.plan = &[];
+            self.step = 0;
+            self.defers = 0;
+            return RearmAction::Done;
+        }
+        self.defers = 0;
+        self.step += 1;
+        let next_delay_ms = self.plan.get(self.step).copied();
+        if next_delay_ms.is_none() {
+            self.plan = &[];
+            self.step = 0;
+        }
+        RearmAction::RearmNow { next_delay_ms }
+    }
+}
+
+thread_local! {
+    static TYPELESS_WATCH: std::cell::RefCell<TypelessWatch> = Default::default();
+}
+
+/// 只在钩子线程空闲时调用：摘掉重装山谷的低级键盘钩子，让它重新排到钩子链最前面。
+/// 低级钩子后装先调用；Typeless 2.17 的 KeyboardHelper.dll 装钩子后会吞掉凑齐热键的键（如 LAlt），
+/// 山谷排在它后面就收不到该键，所以在其键盘助手启动/重启后压回链首。
+unsafe fn rearm_ll_hook() {
+    let Some(cell) = HOOK_STATE.get() else { return };
+    let Ok(mut st) = cell.try_lock() else { return };
+    if st.hook != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(st.hook as _));
+        st.hook = 0;
+    }
+    st.hook = install_ll_hook();
+    st.last_reinstall = Instant::now();
+}
+
+unsafe fn on_typeless_watch_timer(hwnd: HWND) {
+    let shared = crate::typeless::shared();
+    let sig = if shared { typeless_hook_signature() } else { (0, 0) };
+    let delay = TYPELESS_WATCH.with(|w| w.borrow_mut().poll(shared, sig));
+    if let Some(ms) = delay {
+        let _ = SetTimer(Some(hwnd), TIMER_TYPELESS_REARM, ms, None);
+    } else if !shared {
+        let _ = KillTimer(Some(hwnd), TIMER_TYPELESS_REARM);
+    }
+}
+
+unsafe fn on_typeless_rearm_timer(hwnd: HWND) {
+    let _ = KillTimer(Some(hwnd), TIMER_TYPELESS_REARM);
+    let action = TYPELESS_WATCH.with(|w| {
+        w.borrow_mut().on_rearm_timer(crate::typeless::shared(), can_rearm_safely())
+    });
+    match action {
+        RearmAction::Done => {}
+        RearmAction::Defer(ms) => {
+            let _ = SetTimer(Some(hwnd), TIMER_TYPELESS_REARM, ms, None);
+        }
+        RearmAction::RearmNow { next_delay_ms } => {
+            rearm_ll_hook();
+            if let Some(ms) = next_delay_ms {
+                let _ = SetTimer(Some(hwnd), TIMER_TYPELESS_REARM, ms, None);
+            }
         }
     }
 }
@@ -516,7 +772,9 @@ unsafe fn heal_ll_hook_if_needed(current_vk: u32, talk: u64) {
         DOWN[i].store(RAW_DOWN[i].load(Ordering::Relaxed), Ordering::Relaxed);
     }
     clear_bits(&SWALLOWED);
+    TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
     if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+        RAW_OWNED_TALK.store(false, Ordering::Relaxed);
         send(Key::TalkUp);
     }
     TALK_OTHER.store(false, Ordering::Relaxed);
@@ -649,25 +907,41 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     };
     let down = (kb.Flags & RI_BREAK) == 0;
     let now = now_ms();
+    // 山谷自己通过 SendInput 发出的按键（无设备句柄），绝不由 Raw Input 兜底回环触发。
+    if raw.header.hDevice.is_invalid() && now < OURS_UNTIL_MS.load(Ordering::Relaxed) {
+        return;
+    }
     let talk = TALK.load(Ordering::Relaxed);
     let paste = PASTE.load(Ordering::Relaxed);
     let capturing = CAPTURING.load(Ordering::Relaxed);
+    let tracked = if capturing { !is_dummy(vk) } else { track_key(vk, talk, paste) };
     let was_down = bit(&RAW_DOWN, vk);
 
     if !down {
         set_bit(&RAW_DOWN, vk, false);
-    } else if if capturing { !is_dummy(vk) } else { track_key(vk, talk, paste) } {
+    } else if tracked {
         set_bit(&RAW_DOWN, vk, true);
     }
 
-    // 正常情况下 WH_KEYBOARD_LL 比 WM_INPUT 早几毫秒触发；如果超过 80ms 没看到主钩子事件，
-    // 说明主钩子已被系统摘除或被前台阻断，立刻用 Raw Input 兜底并自愈主钩子！
-    let hook_silent = now.saturating_sub(LAST_HOOK_MS.load(Ordering::Relaxed)) > 80;
-    if !hook_silent {
+    if !tracked {
         return;
     }
 
-    heal_ll_hook_if_needed(if down { vk } else { 0 }, talk);
+    // 正常情况下 WH_KEYBOARD_LL 比 WM_INPUT 早几毫秒同步执行并记下本键时间；
+    // 只有三种情况才由 Raw Input 兜底：
+    // 1. 主钩子超过 80ms 没看到任何事件（被系统摘除或超时）；
+    // 2. 选择性吞键：主钩子活着，但排在前面的钩子（如 Typeless 2.17）单吞了本键，主钩子 80ms 内没见过它；
+    // 3. 上一次 TalkDown 本身是由 Raw Input 兜底触发的，需接住对应的 TalkUp。
+    let hook_silent = now.saturating_sub(LAST_HOOK_MS.load(Ordering::Relaxed)) > 80;
+    let hook_missed = !hook_saw_event(vk, down, now);
+    let raw_talk_release = !down && RAW_OWNED_TALK.load(Ordering::Relaxed) && packed_contains(talk, vk);
+    if !hook_silent && !hook_missed && !raw_talk_release {
+        return;
+    }
+
+    if hook_silent || hook_missed {
+        heal_ll_hook_if_needed(if down { vk } else { 0 }, talk);
+    }
 
     // 录键兜底
     if capturing {
@@ -690,12 +964,13 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     }
 
     if !down {
+        if TALK_TRIGGER_VK.load(Ordering::Relaxed) == vk {
+            TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
+        }
         if packed_contains(talk, vk) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+            RAW_OWNED_TALK.store(false, Ordering::Relaxed);
             send(Key::TalkUp);
         }
-        return;
-    }
-    if !track_key(vk, talk, paste) {
         return;
     }
     if was_down {
@@ -708,7 +983,10 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         ENTER_AT.store(now as u32, Ordering::Relaxed);
     }
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
-        send(Key::Esc);
+        if now.saturating_sub(LAST_ESC_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
+            LAST_ESC_FIRE_MS.store(now, Ordering::Relaxed);
+            send(Key::Esc);
+        }
         return;
     }
     if TALK_ACTIVE.load(Ordering::Relaxed) && !packed_contains(talk, vk) && !TALK_OTHER.swap(true, Ordering::Relaxed) {
@@ -719,7 +997,10 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
             LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
             TALK_ACTIVE.store(true, Ordering::Relaxed);
             TALK_OTHER.store(false, Ordering::Relaxed);
-            if packed_has_alt(talk) {
+            RAW_OWNED_TALK.store(true, Ordering::Relaxed);
+            if crate::typeless::shared() {
+                TALK_TRIGGER_VK.store(vk, Ordering::Relaxed);
+            } else if packed_has_alt(talk) {
                 swallow_alt_menu_if_held();
             }
             send(Key::TalkDown);
@@ -815,12 +1096,32 @@ unsafe extern "system" fn msg_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             sync_mouse(hwnd);
             LRESULT(0)
         }
-        WM_APP_REBIND | WM_APP_CAPTURE_STATE => {
+        WM_APP_REBIND => {
+            sync_reg_hotkeys(hwnd);
+            let shared = crate::typeless::shared();
+            let sig = if shared { typeless_hook_signature() } else { (0, 0) };
+            let delay = TYPELESS_WATCH.with(|w| w.borrow_mut().arm_once_if_running(shared, sig));
+            if let Some(ms) = delay {
+                let _ = SetTimer(Some(hwnd), TIMER_TYPELESS_REARM, ms, None);
+            } else if !shared {
+                let _ = KillTimer(Some(hwnd), TIMER_TYPELESS_REARM);
+            }
+            LRESULT(0)
+        }
+        WM_APP_CAPTURE_STATE => {
             sync_reg_hotkeys(hwnd);
             LRESULT(0)
         }
         WM_APP_SUPPRESS_ALT => {
             swallow_alt_menu_if_held();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_TYPELESS_WATCH => on_typeless_watch_timer(hwnd),
+                TIMER_TYPELESS_REARM => on_typeless_rearm_timer(hwnd),
+                _ => {}
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -834,6 +1135,8 @@ pub fn start_hotkey(sink: impl Fn(Key) + Send + Sync + 'static) {
     std::thread::Builder::new()
         .name("keyboard-hook".into())
         .spawn(|| unsafe {
+            // 提升钩子线程优先级（参考 Typeless KeyboardHelper.dll），避免高负载编译/推理时卡过 200ms 低级钩子超时被系统摘除。
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             let hmod = GetModuleHandleW(None).ok().map(|m| m.into());
             let cls = w!("ValleyHotkeySink");
             let wc = WNDCLASSW {
@@ -879,6 +1182,11 @@ pub fn start_hotkey(sink: impl Fn(Key) + Send + Sync + 'static) {
                 hook,
                 last_reinstall: Instant::now(),
             }));
+            if let Some(h) = hwnd {
+                let sig = if crate::typeless::shared() { typeless_hook_signature() } else { (0, 0) };
+                TYPELESS_WATCH.with(|w| w.borrow_mut().init(sig));
+                let _ = SetTimer(Some(h), TIMER_TYPELESS_WATCH, TYPELESS_WATCH_POLL_MS, None);
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -887,6 +1195,8 @@ pub fn start_hotkey(sink: impl Fn(Key) + Send + Sync + 'static) {
             }
 
             if let Some(h) = hwnd {
+                let _ = KillTimer(Some(h), TIMER_TYPELESS_WATCH);
+                let _ = KillTimer(Some(h), TIMER_TYPELESS_REARM);
                 let _ = UnregisterHotKey(Some(h), HOTKEY_ID_TALK);
                 let _ = UnregisterHotKey(Some(h), HOTKEY_ID_PASTE);
             }
@@ -928,12 +1238,13 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     let now = now_ms();
     LAST_HOOK_MS.store(now, Ordering::Relaxed);
-    if kb.flags.0 & LLKHF_INJECTED.0 != 0 && kb.dwExtraInfo == OURS {
-        return false;
-    }
     let msg = wparam.0 as u32;
     let down = kb.flags.0 & LLKHF_UP.0 == 0 && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
     let vk = kb.vkCode & 0xFF;
+    record_hook_seen(vk, down, now);
+    if kb.flags.0 & LLKHF_INJECTED.0 != 0 && kb.dwExtraInfo == OURS {
+        return false;
+    }
     let injected = kb.flags.0 & LLKHF_INJECTED.0 != 0;
     if is_modifier(vk) || is_dummy(vk) || packed_contains(TALK.load(Ordering::Relaxed), vk) {
         trace_key(now, vk, down, injected.then_some(kb.dwExtraInfo));
@@ -970,7 +1281,11 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     if !down {
         set_bit(&DOWN, vk, false);
+        if TALK_TRIGGER_VK.load(Ordering::Relaxed) == vk {
+            TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
+        }
         if packed_contains(talk, vk) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+            RAW_OWNED_TALK.store(false, Ordering::Relaxed);
             send(Key::TalkUp);
         }
         if bit(&SWALLOWED, vk) {
@@ -997,7 +1312,10 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         ENTER_AT.store(now as u32, Ordering::Relaxed);
     }
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
-        send(Key::Esc);
+        if now.saturating_sub(LAST_ESC_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
+            LAST_ESC_FIRE_MS.store(now, Ordering::Relaxed);
+            send(Key::Esc);
+        }
         set_bit(&SWALLOWED, vk, true);
         return true;
     }
@@ -1022,15 +1340,24 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
         TALK_ACTIVE.store(true, Ordering::Relaxed);
         TALK_OTHER.store(false, Ordering::Relaxed);
+        RAW_OWNED_TALK.store(false, Ordering::Relaxed);
         if crate::typeless::shared() {
+            TALK_TRIGGER_VK.store(vk, Ordering::Relaxed);
             send(Key::TalkDown);
             return false;
         }
+        TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
         return fire(Key::TalkDown, packed_has_alt(talk));
     }
     if packed_complete(paste, vk, &DOWN) {
-        LAST_PASTE_FIRE_MS.store(now, Ordering::Relaxed);
-        return fire(Key::PasteLast, packed_has_alt(paste));
+        if now.saturating_sub(LAST_PASTE_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
+            LAST_PASTE_FIRE_MS.store(now, Ordering::Relaxed);
+            return fire(Key::PasteLast, packed_has_alt(paste));
+        }
+        if !is_modifier(vk) {
+            set_bit(&SWALLOWED, vk, true);
+            return true;
+        }
     }
     false
 }
@@ -1054,8 +1381,10 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 pub fn tap_keys(keys: &[u32]) {
     let down: Vec<INPUT> = keys.iter().map(|&k| key(VIRTUAL_KEY(k as u16), false)).collect();
     let up: Vec<INPUT> = keys.iter().rev().map(|&k| key(VIRTUAL_KEY(k as u16), true)).collect();
+    OURS_UNTIL_MS.fetch_max(now_ms() + 220, Ordering::Relaxed);
     unsafe { SendInput(&down, std::mem::size_of::<INPUT>() as i32); }
     std::thread::sleep(Duration::from_millis(80));
+    OURS_UNTIL_MS.fetch_max(now_ms() + 140, Ordering::Relaxed);
     unsafe { SendInput(&up, std::mem::size_of::<INPUT>() as i32); }
 }
 
@@ -1109,6 +1438,7 @@ pub fn wait_modifiers_released() -> bool {
 }
 
 pub fn send_paste() -> bool {
+    OURS_UNTIL_MS.fetch_max(now_ms() + 140, Ordering::Relaxed);
     unsafe {
         SendInput(
             &[key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)],
@@ -1757,5 +2087,45 @@ mod tests {
         assert!(packed_complete(talk, VK_LMENU_U32, &set));
         set_bit(&set, VK_LSHIFT_U32, true);
         assert!(!packed_complete(talk, VK_LMENU_U32, &set));
+    }
+
+    #[test]
+    fn hook_seen_and_typeless_swallow_guards_work() {
+        // 未见过（seen == 0）绝不误判已看过；80ms 内算已看过，超过 80ms 算漏掉；跨 u32 回绕仍正确。
+        assert!(!hook_saw_event_at(0, 10));
+        assert!(hook_saw_event_at(100, 100));
+        assert!(hook_saw_event_at(100, 180));
+        assert!(!hook_saw_event_at(100, 181));
+        assert!(hook_saw_event_at(u32::MAX - 10, (u32::MAX as u64) + 25));
+        assert!(!hook_saw_event_at(u32::MAX - 10, (u32::MAX as u64) + 95));
+
+        // 仅在 Typeless 协同开启时保护凑齐热键的最后一个键，避免 GetAsyncKeyState==0 误触发 TalkUp。
+        assert!(may_be_swallowed_downstream(VK_LMENU_U32, true, VK_LMENU_U32, true, 1000, 1001));
+        assert!(may_be_swallowed_downstream(VK_LMENU_U32, true, VK_LMENU_U32, true, 1000, 20_000));
+        assert!(!may_be_swallowed_downstream(VK_LCONTROL_U32, true, VK_LMENU_U32, true, 1000, 1001));
+        assert!(!may_be_swallowed_downstream(VK_LMENU_U32, false, VK_LMENU_U32, true, 1000, 1001));
+        // 松开 TALK_ACTIVE 后保留 3 秒宽限，超时后允许清理残留位。
+        assert!(may_be_swallowed_downstream(VK_LMENU_U32, true, VK_LMENU_U32, false, 1000, 3999));
+        assert!(!may_be_swallowed_downstream(VK_LMENU_U32, true, VK_LMENU_U32, false, 1000, 4000));
+    }
+
+    #[test]
+    fn typeless_watch_rearms_only_on_handle_change_and_defers_when_busy() {
+        let mut w = TypelessWatch::default();
+        w.init((0x111, 0));
+        // 稳定运行不重复触发。
+        assert_eq!(w.poll(true, (0x111, 0)), None);
+        // 键盘助手重启产生新 HWND：按 100/500/900ms 三跳错峰重装。
+        assert_eq!(w.poll(true, (0x222, 0)), Some(100));
+        // 正按着键或正在拦粘贴时推迟，不中断当前按键。
+        assert_eq!(w.on_rearm_timer(true, false), RearmAction::Defer(TYPELESS_REARM_DEFER_MS));
+        assert_eq!(w.on_rearm_timer(true, true), RearmAction::RearmNow { next_delay_ms: Some(500) });
+        assert_eq!(w.on_rearm_timer(true, true), RearmAction::RearmNow { next_delay_ms: Some(900) });
+        assert_eq!(w.on_rearm_timer(true, true), RearmAction::RearmNow { next_delay_ms: None });
+        assert_eq!(w.on_rearm_timer(true, true), RearmAction::Done);
+        // 协同关闭时不监控也不重装；再次开启时如果 Typeless 已运行，补一次单次压回。
+        assert_eq!(w.poll(false, (0x222, 0)), None);
+        assert_eq!(w.arm_once_if_running(true, (0x222, 0)), Some(100));
+        assert_eq!(w.on_rearm_timer(true, true), RearmAction::RearmNow { next_delay_ms: None });
     }
 }
