@@ -114,6 +114,8 @@ static SINK: OnceLock<Box<dyn Fn(Key) + Send + Sync>> = OnceLock::new();
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 当前按着的键（WH_KEYBOARD_LL 视角，256 位）。
 static DOWN: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// `DOWN` 中哪些键是程序注入（`LLKHF_INJECTED`），用于阻止物理键与外部注入键混拼触发热键。
+static DOWN_INJECTED: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Raw Input 独立追踪的物理按键状态（256 位），在主钩子失效时立刻兜底。
 static RAW_DOWN: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// 被山谷吞掉按下的键，它的松开也要吞掉。
@@ -142,8 +144,6 @@ impl Drop for Busy {
         BUSY.store(false, Ordering::SeqCst);
     }
 }
-/// 最近一次按回车的系统时间（单调毫秒），纠错学习用来判断「发出去了」。
-pub static ENTER_AT: AtomicU32 = AtomicU32::new(0);
 /// 录新快捷键：设置窗口点了「改」之后，下一组按键交给它，不触发任何功能。
 static CAPTURE: Mutex<Option<(Vec<u32>, Sender<Vec<u32>>)>> = Mutex::new(None);
 /// WH_KEYBOARD_LL 最近一次看到任意键盘事件的单调时间（ms）。
@@ -258,6 +258,30 @@ fn packed_all_down(p: u64, set: &[AtomicU64; 4]) -> bool {
 fn packed_complete(p: u64, vk: u32, set: &[AtomicU64; 4]) -> bool {
     let n = packed_len(p);
     n > 0 && packed_contains(p, vk) && packed_all_down(p, set) && down_count(set) == n
+}
+
+/// 组合热键（≥2 键）所有按键必须来源一致（全为物理按键，或全为程序注入，如鼠标宏），
+/// 防止用户按着物理 Alt 切窗时被 Typeless 晚到粘贴的注入 LCtrl 混拼出 `LCtrl+LAlt` 误开录音。
+#[inline]
+fn chord_source_consistent(p: u64, injected_set: &[AtomicU64; 4]) -> bool {
+    if packed_len(p) <= 1 {
+        return true;
+    }
+    let mut x = p;
+    let mut any_phys = false;
+    let mut any_inj = false;
+    while x != 0 {
+        let k = (x & 0xFF) as u32;
+        x >>= 8;
+        if k != 0 {
+            if bit(injected_set, k) {
+                any_inj = true;
+            } else {
+                any_phys = true;
+            }
+        }
+    }
+    !(any_phys && any_inj)
 }
 
 /// 只用来压住 Alt 菜单栏的空键，不代表按了别的键。
@@ -461,6 +485,7 @@ unsafe fn sync_stale_down(set: &[AtomicU64; 4], current_vk: u32, talk: u64) {
             }
             if (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0 {
                 set_bit(set, k, false);
+                set_bit(&DOWN_INJECTED, k, false);
                 set_bit(&SWALLOWED, k, false);
                 if packed_contains(talk, k) && TALK_ACTIVE.swap(false, Ordering::Relaxed) {
                     RAW_OWNED_TALK.store(false, Ordering::Relaxed);
@@ -481,6 +506,7 @@ unsafe fn sync_stale_down(set: &[AtomicU64; 4], current_vk: u32, talk: u64) {
                 && (GetAsyncKeyState(k as i32) as u16 & 0x8000) == 0
             {
                 set_bit(set, k, false);
+                set_bit(&DOWN_INJECTED, k, false);
                 set_bit(&SWALLOWED, k, false);
                 if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
                     RAW_OWNED_TALK.store(false, Ordering::Relaxed);
@@ -507,6 +533,7 @@ pub fn set_bindings(talk: &[u32], paste: &[u32]) {
     TALK.store(pack(talk), Ordering::Relaxed);
     PASTE.store(pack(paste), Ordering::Relaxed);
     clear_bits(&DOWN);
+    clear_bits(&DOWN_INJECTED);
     clear_bits(&RAW_DOWN);
     clear_bits(&SWALLOWED);
     TALK_ACTIVE.store(false, Ordering::Relaxed);
@@ -526,6 +553,7 @@ pub fn capture(timeout: Duration) -> Vec<u32> {
     *CAPTURE.lock().unwrap() = None;
     CAPTURING.store(false, Ordering::SeqCst);
     clear_bits(&DOWN);
+    clear_bits(&DOWN_INJECTED);
     clear_bits(&RAW_DOWN);
     clear_bits(&SWALLOWED);
     TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
@@ -545,6 +573,7 @@ pub fn cancel_capture() {
     }
     CAPTURING.store(false, Ordering::SeqCst);
     clear_bits(&DOWN);
+    clear_bits(&DOWN_INJECTED);
     clear_bits(&RAW_DOWN);
     clear_bits(&SWALLOWED);
     TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
@@ -979,9 +1008,6 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     }
 
     sync_stale_down(&RAW_DOWN, vk, talk);
-    if vk == VK_ENTER {
-        ENTER_AT.store(now as u32, Ordering::Relaxed);
-    }
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
         if now.saturating_sub(LAST_ESC_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
             LAST_ESC_FIRE_MS.store(now, Ordering::Relaxed);
@@ -1249,9 +1275,17 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     if is_modifier(vk) || is_dummy(vk) || packed_contains(TALK.load(Ordering::Relaxed), vk) {
         trace_key(now, vk, down, injected.then_some(kb.dwExtraInfo));
     }
-    // Typeless 跟录的那次粘贴。
+    // Typeless 晚到粘贴的 Ctrl+V（含其自带的 LCtrl 修饰键）：
+    // 1) VK_V 交给 typeless::swallow_paste 按来源与会话精准吞掉；
+    // 2) 带 Typeless 粘贴签名（0x4C45）的 LCtrl 不进入 DOWN，避免撞上用户物理 LAlt 误唤录音。
+    if injected
+        && crate::typeless::is_typeless_paste_tag(kb.dwExtraInfo)
+        && matches!(vk, VK_LCONTROL_U32 | VK_RCONTROL_U32 | VK_CONTROL_U32)
+    {
+        return false;
+    }
     if injected && vk == VK_V.0 as u32 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
-        && crate::typeless::swallow_paste(now, down) {
+        && crate::typeless::swallow_paste(now, down, kb.dwExtraInfo) {
         trace_key(now, vk, down, Some(kb.dwExtraInfo));
         return true;
     }
@@ -1281,6 +1315,7 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     if !down {
         set_bit(&DOWN, vk, false);
+        set_bit(&DOWN_INJECTED, vk, false);
         if TALK_TRIGGER_VK.load(Ordering::Relaxed) == vk {
             TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
         }
@@ -1305,12 +1340,10 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         return bit(&SWALLOWED, vk);
     }
     set_bit(&DOWN, vk, true);
+    set_bit(&DOWN_INJECTED, vk, injected);
     set_bit(&SWALLOWED, vk, false);
     sync_stale_down(&DOWN, vk, talk);
 
-    if vk == VK_ENTER {
-        ENTER_AT.store(now as u32, Ordering::Relaxed);
-    }
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
         if now.saturating_sub(LAST_ESC_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
             LAST_ESC_FIRE_MS.store(now, Ordering::Relaxed);
@@ -1336,7 +1369,10 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         false
     };
 
-    if packed_complete(talk, vk, &DOWN) && !TALK_ACTIVE.load(Ordering::Relaxed) {
+    if packed_complete(talk, vk, &DOWN)
+        && chord_source_consistent(talk, &DOWN_INJECTED)
+        && !TALK_ACTIVE.load(Ordering::Relaxed)
+    {
         LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
         TALK_ACTIVE.store(true, Ordering::Relaxed);
         TALK_OTHER.store(false, Ordering::Relaxed);
@@ -1388,6 +1424,18 @@ pub fn tap_keys(keys: &[u32]) {
     unsafe { SendInput(&up, std::mem::size_of::<INPUT>() as i32); }
 }
 
+/// 当前键盘是否空闲（无录键、无按住的修饰键/热键），供后台单次确认补停 Typeless 前检查。
+pub(crate) fn keys_idle_for_synthetic_tap() -> bool {
+    if CAPTURING.load(Ordering::Relaxed) || TALK_ACTIVE.load(Ordering::Relaxed) || down_count(&DOWN) > 0 {
+        return false;
+    }
+    unsafe {
+        ![VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|vk| GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000 != 0)
+    }
+}
+
 /// 仅当 Alt 仍按着时插入无用途按键（0xE8），防止松开 Alt 时前台窗口激活菜单栏。
 pub fn swallow_alt_menu_if_held() {
     unsafe {
@@ -1396,11 +1444,6 @@ pub fn swallow_alt_menu_if_held() {
             SendInput(&[key(vk, false), key(vk, true)], std::mem::size_of::<INPUT>() as i32);
         }
     }
-}
-
-/// 兼容旧调用点。
-pub fn swallow_alt_menu() {
-    swallow_alt_menu_if_held();
 }
 
 pub fn foreground() -> isize {
@@ -1570,11 +1613,12 @@ pub(crate) fn class_name(hwnd: isize) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-/// 前台窗口所属程序的文件名，比如 `chrome.exe`。
-pub fn exe_name(hwnd: isize) -> String {
+/// 按 PID 查进程文件名，比如 `Typeless.exe`。
+pub(crate) fn exe_name_by_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid));
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
         };
@@ -1587,6 +1631,15 @@ pub fn exe_name(hwnd: isize) -> String {
         }
         let full = String::from_utf16_lossy(&buf[..n as usize]);
         full.rsplit('\\').next().unwrap_or("").to_string()
+    }
+}
+
+/// 前台窗口所属程序的文件名，比如 `chrome.exe`。
+pub fn exe_name(hwnd: isize) -> String {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid));
+        exe_name_by_pid(pid)
     }
 }
 
@@ -1898,52 +1951,7 @@ pub fn classify(el: &IUIAutomationElement) -> (Focus, String) {
     }
 }
 
-#[windows::core::implement(IUIAutomationEventHandler)]
-struct TextChanged(std::sync::mpsc::SyncSender<()>);
-
-impl IUIAutomationEventHandler_Impl for TextChanged_Impl {
-    fn HandleAutomationEvent(
-        &self, _: windows_core::Ref<'_, IUIAutomationElement>, _: UIA_EVENT_ID,
-    ) -> windows_core::Result<()> {
-        let _ = self.0.try_send(());
-        Ok(())
-    }
-}
-
-pub struct TextEvents<'a> {
-    uia: &'a Uia,
-    element: &'a IUIAutomationElement,
-    handler: IUIAutomationEventHandler,
-    rx: std::sync::mpsc::Receiver<()>,
-}
-
-impl TextEvents<'_> {
-    /// 等文字变化事件，最多 140 ms。返回这段时间里是否真来了事件（判断组字要用）。
-    pub fn wait(&self) -> bool {
-        self.rx.recv_timeout(Duration::from_millis(140)).is_ok()
-    }
-}
-
-impl Drop for TextEvents<'_> {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.uia.0.RemoveAutomationEventHandler(UIA_Text_TextChangedEventId, self.element, &self.handler);
-        }
-    }
-}
-
 impl Uia {
-    pub fn text_events<'a>(&'a self, el: &'a IUIAutomationElement) -> TextEvents<'a> {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let handler: IUIAutomationEventHandler = TextChanged(tx).into();
-        unsafe {
-            let _ = self.0.AddAutomationEventHandler(
-                UIA_Text_TextChangedEventId, el, TreeScope_Element, None, &handler,
-            );
-        }
-        TextEvents { uia: self, element: el, handler, rx }
-    }
-
     pub fn field_id(&self) -> Option<Vec<i32>> {
         let el = self.focused()?;
         field_id(&el)
@@ -1955,65 +1963,6 @@ pub fn field_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
         if el.CurrentIsPassword().ok()?.as_bool() { return None; }
         let id = runtime_id(el.GetRuntimeId().ok()?);
         (!id.is_empty()).then_some(id)
-    }
-}
-
-pub enum EditWindow {
-    Local(IUIAutomationTextRange),
-    Editor,
-    Value,
-}
-
-impl EditWindow {
-    /// Capture a live range around the paste. Reusing it keeps the window fixed
-    /// when the user moves the caret inside the inserted text to correct a word.
-    pub fn near_caret(el: &IUIAutomationElement, length: usize) -> Option<Self> {
-        unsafe {
-            let pattern = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
-            let caret = el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
-                .ok().and_then(|p| {
-                    let mut active = windows_core::BOOL::default();
-                    let range = p.GetCaretRange(&mut active).ok()?;
-                    active.as_bool().then_some(range)
-                }).or_else(|| pattern.GetSelection().ok()?.GetElement(0).ok())?;
-            caret.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(length as i32 + 160)).ok()?;
-            caret.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 160).ok()?;
-            Some(Self::Local(caret))
-        }
-    }
-
-    pub fn read(&self, el: &IUIAutomationElement, limit: usize) -> Option<String> {
-        unsafe {
-            if el.CurrentIsPassword().ok()?.as_bool() { return None; }
-            let value = match self {
-                Self::Local(range) => range.GetText(limit as i32 + 1).ok()?,
-                Self::Editor => {
-                    if el.CurrentControlType().ok()? != UIA_EditControlTypeId { return None; }
-                    el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                        .ok()?.DocumentRange().ok()?.GetText(limit as i32 + 1).ok()?
-                }
-                Self::Value => el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .ok()?.CurrentValue().ok()?,
-            };
-            (value.len() <= limit).then(|| value.to_string())
-        }
-    }
-}
-
-/// 两个元素是不是同一个控件（比运行时 ID）。
-pub fn same_element(a: &IUIAutomationElement, b: &IUIAutomationElement) -> bool {
-    unsafe {
-        let ia = a.cast::<IUIAutomationElement>().ok();
-        let ib = b.cast::<IUIAutomationElement>().ok();
-        match (ia, ib) {
-            (Some(x), Some(y)) => x
-                .GetRuntimeId()
-                .ok()
-                .zip(y.GetRuntimeId().ok())
-                .map(|(p, q)| runtime_id(p) == runtime_id(q))
-                .unwrap_or(false),
-            _ => false,
-        }
     }
 }
 
@@ -2127,5 +2076,19 @@ mod tests {
         assert_eq!(w.poll(false, (0x222, 0)), None);
         assert_eq!(w.arm_once_if_running(true, (0x222, 0)), Some(100));
         assert_eq!(w.on_rearm_timer(true, true), RearmAction::RearmNow { next_delay_ms: None });
+    }
+
+    #[test]
+    fn mixed_physical_and_injected_keys_never_trigger_talk_chord() {
+        let talk = pack(&[VK_LCONTROL_U32, VK_LMENU_U32]);
+        let inj = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        // 全物理按键：允许触发。
+        assert!(chord_source_consistent(talk, &inj));
+        // 物理 LAlt + 注入 LCtrl（复现 11:17:26 误触发）：拒绝混拼。
+        set_bit(&inj, VK_LCONTROL_U32, true);
+        assert!(!chord_source_consistent(talk, &inj));
+        // 全注入（如鼠标宏 0x484B 同时注入 LCtrl + LAlt）：允许触发。
+        set_bit(&inj, VK_LMENU_U32, true);
+        assert!(chord_source_consistent(talk, &inj));
     }
 }

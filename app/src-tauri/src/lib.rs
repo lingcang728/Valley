@@ -869,7 +869,7 @@ impl Controller {
             Ev::CapsuleCancel => {
                 if self.recording.is_some() { self.cancel(true); } else { hide(&self.app); }
             }
-            Ev::CapsuleDone(at) => self.finish(at),
+            Ev::CapsuleDone(at) => self.finish(at, typeless::EndedBy::UiOrEsc),
             Ev::Key(k, at) => self.on_key(k, at),
         }
     }
@@ -894,12 +894,12 @@ impl Controller {
                     OVERLAY.orb.store(0, Ordering::Release);
                     self.start(at, None, false);
                 } else if !hold {
-                    self.finish(at);
+                    self.finish(at, typeless::EndedBy::TalkKey);
                 }
             }
             Key::TalkUp => {
                 if hold {
-                    self.finish(at);
+                    self.finish(at, typeless::EndedBy::TalkKey);
                 } else if let Some(st) = &mut self.recording {
                     st.fresh = false;
                 }
@@ -952,7 +952,9 @@ impl Controller {
     /// 打开麦克风开始一段录音。输入框变了、开不了麦克风、焦点在密码框时出提示，返回 None。
     fn open(&self, pressed: Instant, offer: Option<Offer>, from_ball: bool) -> Option<Recording> {
         let app = &self.app;
-        win::swallow_alt_menu_if_held();
+        if !typeless::shared() || from_ball {
+            win::swallow_alt_menu_if_held();
+        }
         if let Some(o) = &offer { win::return_overlay_focus(o.window); }
         let near = win::foreground();
         let cfg = config::get();
@@ -980,7 +982,7 @@ impl Controller {
             return None;
         }
         if st.cfg.mode == Mode::Deep && st.cfg.api_ready() { st.screen = context::capture(near); }
-        typeless::recording_started();
+        typeless::session_started(st.id, !from_ball);
         show(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
         st.field = field;
         st.from_ball = from_ball;
@@ -995,10 +997,14 @@ impl Controller {
     fn cancel(&mut self, by_user: bool) {
         let Some(st) = self.recording.take() else { return };
         st.screen.stop();
-        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
-        if by_user && !st.from_ball && st.cfg.trigger == Trigger::Toggle {
-            typeless::stop_recording(st.cfg.talk_keys.clone());
-        }
+        typeless::session_ended(
+            st.id,
+            !st.from_ball,
+            if by_user { typeless::EndedBy::UiOrEsc } else { typeless::EndedBy::TalkKey },
+            st.cfg.trigger == Trigger::Toggle,
+            st.cfg.talk_keys.clone(),
+            st.t0.elapsed().as_millis() as u64,
+        );
         log_keys(&self.app, "取消");
         let _ = self.rec.stop_raw();
         hide(&self.app);
@@ -1006,10 +1012,10 @@ impl Controller {
 
     /// 结束录音：停麦克风、识别尾段、整理、交付、记录。任一步被取消或没有内容就收起胶囊或出提示；
     /// 每个出口丢掉 `st` 时都会放下 `BUSY`。
-    fn finish(&mut self, released: Instant) {
+    fn finish(&mut self, released: Instant, ended_by: typeless::EndedBy) {
         let Some(mut st) = self.recording.take() else { return };
         let mut control = Finishing { events: &self.rx, esc_raw: st.cfg.esc_raw, raw: false };
-        let Some(mut stopped) = self.stop(&mut st, released, &mut control) else { return };
+        let Some(mut stopped) = self.stop(&mut st, released, ended_by, &mut control) else { return };
         let Some((faithful, asr_ms)) = self.transcribe_tail(&mut st, &mut stopped, &mut control) else { return };
         let Ok(mut polished) = self.polish(&st, &faithful, &mut control) else { return hide(&self.app) };
         // 交付前最后看一眼：整理期间按的 Esc、取消也算。
@@ -1035,12 +1041,21 @@ impl Controller {
     }
 
     /// 松键以后：先切处理态，多录 70ms 尾音，关麦克风，等还在识别的那一段，切出尾段。
-    fn stop(&self, st: &mut Recording, released: Instant, control: &mut Finishing) -> Option<Stopped> {
+    fn stop(&self, st: &mut Recording, released: Instant, ended_by: typeless::EndedBy, control: &mut Finishing) -> Option<Stopped> {
         let app = &self.app;
-        win::swallow_alt_menu_if_held();
+        if !typeless::shared() || st.from_ball {
+            win::swallow_alt_menu_if_held();
+        }
         st.screen.stop();
-        // Typeless 在后台跟录：它的结果晚几秒才到，拦下它那次粘贴（长录音它更慢，多给些时间）。
-        typeless::recording_ended(30_000 + st.t0.elapsed().as_millis() as u64 / 10);
+        // Typeless 在后台跟录：按会话挂载晚到粘贴拦截与录麦监测（悬浮球不进协同）。
+        typeless::session_ended(
+            st.id,
+            !st.from_ball,
+            ended_by,
+            st.cfg.trigger == Trigger::Toggle,
+            st.cfg.talk_keys.clone(),
+            st.t0.elapsed().as_millis() as u64,
+        );
         log_keys(app, "结束");
         let held = released.saturating_duration_since(st.t0);
         if st.from_ball {
@@ -1083,7 +1098,7 @@ impl Controller {
         let total_audio_s = (base + all_raw.len()) as f64 / rate.max(1) as f64;
         let saved_audio = st.diag.then_some(all_raw);
         if st.committed_aliased.is_empty() && st.seg_start == 0 && tail_16k.len() < 4800 {
-            typeless::allow_paste();
+            typeless::allow_paste_for(st.id);
             hide(app);
             return None;
         }
@@ -1118,7 +1133,7 @@ impl Controller {
             }
             Ok(None) => {}
             Err(error) => {
-                typeless::allow_paste();
+                typeless::allow_paste_for(st.id);
                 let partial = text::join_parts(&st.committed_aliased);
                 let message = if partial.is_empty() {
                     Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
@@ -1133,7 +1148,7 @@ impl Controller {
         }
         let faithful = text::join_parts(&st.committed_aliased);
         if faithful.trim().is_empty() {
-            typeless::allow_paste();
+            typeless::allow_paste_for(st.id);
             let g = show(app, st.target, Capsule { state: CapsuleState::Error, text: "没有听到说话".into(), ..Default::default() });
             hide_later(app, g, Duration::from_millis(1500));
             return None;
