@@ -192,6 +192,8 @@ pub fn check_deep(source: &str, raw_content: &str, polished: &str) -> Vec<String
         reasons.push(format!("极端截断 {src_n}→{out_n}"));
     } else if (16..60).contains(&src_n) && (out_n < 4 || (out_n as f64) < (src_n as f64) * 0.25) {
         reasons.push(format!("短中句严重截断 {src_n}→{out_n}"));
+    } else if (6..16).contains(&src_n) && out_n <= 2 && out_n * 100 < src_n * 30 {
+        reasons.push(format!("短句疑被当指令执行或截断 {src_n}→{out_n}"));
     } else if src_n < 28 && !source.contains('\n') && !source_implies_list(source) && has_multi_item_list(trimmed) {
         reasons.push("短句扩写列表".into());
     } else if (4..25).contains(&src_n) && (out_n as f64) > (src_n as f64) * 1.45 + 6.0 {

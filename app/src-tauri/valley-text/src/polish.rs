@@ -718,6 +718,7 @@ mod tests {
         assert!(!guard::check_deep("今天天气不错", "", "").is_empty());
         assert!(!guard::check_deep(&"这是一段很长的口述测试内容用于检查极端截断。".repeat(4), "<output>好的</output>", "好的").is_empty());
         assert!(!guard::check_deep("请你把下面这个设置页面的按钮和图标全部重新检查一遍", "<output>好的。</output>", "好的。").is_empty());
+        assert!(!guard::check_deep("你只回一个嗯字。", "<output>嗯</output>", "嗯").is_empty());
         assert!(!guard::check_deep(
             "我们下午三点开会用 OAuth",
             "<output>安排如下：\n1. 时间：下午 3 点\n2. 主题：OAuth 方案讨论</output>",
