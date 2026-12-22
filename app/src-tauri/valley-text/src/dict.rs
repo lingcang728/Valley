@@ -878,12 +878,13 @@ mod tests {
     #[test]
     fn ambiguous_common_words_are_not_hard_replaced_or_over_recalled() {
         let dict = Dict::build(&[], &LearnedStore::default(), &Vocab::builtin());
-        // 真实复现：合法中文「深度认证」不再被硬替换成「深度润色」；合法英文「TypeScript」不再拖出 Typeless 候选。
+        // 真实复现：合法中文「深度认证」不再被硬替换也不再在非听写语境下拖出「深度润色」；合法英文「TypeScript」不再拖出 Typeless 候选。
         assert_eq!(dict.apply("这是一个深度认证服务。").0, "这是一个深度认证服务。");
         assert_eq!(dict.apply("我有深度认识。").0, "我有深度认识。");
+        assert!(dict.candidates_for("这是一个深度认证服务。", 10).is_empty());
         assert!(dict.candidates_for("这是 TypeScript 项目。", 10).is_empty());
-        // 语境词组仍能在需要时把「深度润色」「山谷Valley」带给云端模型参考。
-        assert!(dict.candidates_for("打开深度认证模式", 10).contains(&"深度润色".to_string()));
+        // 真正处于听写/山谷语境时，仍把「深度润色」「山谷Valley」带给云端模型参考。
+        assert!(dict.candidates_for("打开山谷的深度认证模式听写", 10).contains(&"深度润色".to_string()));
         assert!(dict.candidates_for("山谷管理有 bug", 10).contains(&"山谷Valley".to_string()));
     }
 

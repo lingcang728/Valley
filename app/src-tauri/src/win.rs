@@ -74,6 +74,7 @@ pub enum Key {
 /// 山谷自己发出的按键带这个标记，钩子据此跳过。
 const OURS: usize = 0x5641_4C4C;
 const VK_ESC: u32 = 0x1B;
+#[cfg(test)]
 const VK_ENTER: u32 = 0x0D;
 const VK_LMENU_U32: u32 = 0xA4;
 const VK_RMENU_U32: u32 = 0xA5;

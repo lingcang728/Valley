@@ -469,10 +469,6 @@
       "terms": ["Typeless", "山谷Valley", "深度润色", "自然整理", "转录"]
     },
     {
-      "triggers": ["深度认证", "深度认识"],
-      "terms": ["深度润色"]
-    },
-    {
       "triggers": ["tablet", "tablets", "tabular", "tablist", "typelist"],
       "terms": ["Typeless"]
     },

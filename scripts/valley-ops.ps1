@@ -66,6 +66,18 @@ function Stop-ValleyProcesses {
     Start-Sleep -Milliseconds 400
 }
 
+function Get-Sha256Hex {
+    param([string]$FilePath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = [System.IO.File]::OpenRead($FilePath)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace "-", "")
+    } finally {
+        $fs.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Get-LnkTarget {
     param([string]$LnkPath)
     if (-not (Test-Path $LnkPath)) { return $null }
@@ -113,13 +125,13 @@ function Invoke-Ship {
         Stop-ValleyProcesses
         Copy-Item -Path $CargoExe -Destination $ReleaseExe -Force
 
-        $hCargo = (Get-FileHash -Path $CargoExe -Algorithm SHA256).Hash
-        $hRel = (Get-FileHash -Path $ReleaseExe -Algorithm SHA256).Hash
+        $hCargo = Get-Sha256Hex $CargoExe
+        $hRel = Get-Sha256Hex $ReleaseExe
         $lnkTarget = Get-LnkTarget $DesktopLnk
         if (-not $lnkTarget -or -not (Test-Path $lnkTarget)) {
             throw "桌面快捷方式无效或目标不存在：$DesktopLnk -> $lnkTarget"
         }
-        $hLnk = (Get-FileHash -Path $lnkTarget -Algorithm SHA256).Hash
+        $hLnk = Get-Sha256Hex $lnkTarget
 
         Write-Host "  cargo-target : $hCargo"
         Write-Host "  app\release  : $hRel"
