@@ -69,5 +69,6 @@ python -I ../../eval/golden.py check   # 黄金回放：18 条忠实成品逐字
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 ship   # 串行门禁 + 出正式版 + 三处 SHA-256 核对 + 重启验证
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 audit-dict   # 词典脏词体检
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 brief   # 近期双录与交付健康摘要
+python -I ../eval/long_ab.py report v7 v8   # 长口述整理的新旧对照（run / judge / report / blind，用法见文件头）
 python -I ../eval/run_eval.py --per-set 150    # 识别评测（重活，单独跑）
 ```

@@ -1,4 +1,4 @@
-"""短句与保意回归测试：直接调用 `valley.exe --pipeline` 走真实生产管线（本地规则 + 词典 + DeepSeek deep-v7）。
+"""短句与保意回归测试：直接调用 `valley.exe --pipeline` 走真实生产管线（本地规则 + 词典 + DeepSeek）。
 
 用法：
   python -I eval/short_regression.py [--exe app/release/valley.exe] [--offline]

@@ -163,7 +163,7 @@ pub fn check_deep(source: &str, raw_content: &str, polished: &str) -> Vec<String
     }
 
     // 1. 内部提示词标签泄漏
-    for tag in ["<input>", "</input>", "<terms>", "</terms>", "<pinyin>", "</pinyin>", "<output>", "<think>", "</think>"] {
+    for tag in ["<input>", "</input>", "<terms>", "</terms>", "<pinyin>", "</pinyin>", "<screen>", "</screen>", "<style>", "</style>", "<long>", "</long>", "<output>", "<think>", "</think>"] {
         if trimmed.contains(tag) {
             reasons.push(format!("泄漏标签 {tag}"));
             break;
