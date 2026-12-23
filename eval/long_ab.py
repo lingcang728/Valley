@@ -5,7 +5,8 @@
   git show <rev>:app/src-tauri/valley-text/src/polish.rs > old.rs，再 run --rs old.rs --name v7
   python -I eval/long_ab.py judge --name v8     # 让模型逐条核对漏掉、编造、否定反转（只是初筛，要人看）
   python -I eval/long_ab.py report v7 v8
-  python -I eval/long_ab.py blind v7 v8         # 生成盲选页：旧版、新版、Typeless 打乱顺序，选完揭晓
+  python -I eval/long_ab.py blind v7 v8         # 生成盲选页，选完揭晓；加 --typeless 一起比
+                                                    # 选过的段落记在 picks-*.txt，下一轮自动避开
 
 历史库不存屏幕原文，所以两版都不带 <screen>。结果写进 eval/results/long_ab/（不进 git）。
 """
@@ -154,6 +155,34 @@ FILLER = re.compile(r"然后|就是|好吧|对吧|的话|怎么说呢")
 ITEM = re.compile(r"^\s*(?:\d+[.、]|[-•*] )", re.M)
 
 
+def misheard(row: dict) -> list[tuple[str, str]]:
+    """识别原文和 Typeless 稿之间读音相近、写法不同的短片段，当作「听错的词」。只适合比相对好坏：Typeless 自己也会改错。"""
+    from difflib import SequenceMatcher
+
+    from pypinyin import lazy_pinyin
+
+    a, b = row["input"], row["ref"]
+    out = []
+    for op, i, j, k, l in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op != "replace" or not (1 <= j - i <= 8 and 1 <= l - k <= 8):
+            continue
+        # 单字差异带上左边一个相同的字，才能在整理稿里唯一找到。
+        if min(j - i, l - k) == 1 and i and k and a[i - 1].isalnum():
+            i, k = i - 1, k - 1
+        w, r = a[i:j].strip(), b[k:l].strip()
+        if not re.fullmatch(r"[\w ]{2,}", w) or not re.fullmatch(r"[\w ]{2,}", r) or re.search(r"\d", w + r) or w.lower() == r.lower():
+            continue
+        x, y = ("".join(lazy_pinyin(t)).lower().replace(" ", "") for t in (w, r))
+        if SequenceMatcher(None, x, y).ratio() >= 0.7:
+            out.append((w, r))
+    return out
+
+
+def fixed(row: dict, w: str, r: str) -> bool:
+    n = lambda s, t: s.lower().count(t.lower())
+    return n(row["out"], r) > n(row["input"], r) or (n(row["out"], r) > 0 and n(row["out"], w) == 0)
+
+
 def report(names: list[str]) -> None:
     data = {n: load(n) for n in names}
     ids = sorted(set.intersection(*(set(d) for d in data.values())))
@@ -167,6 +196,8 @@ def report(names: list[str]) -> None:
         line = [f"{n:9}", f"长度/原文 {st.mean(len(r['out']) / len(r['input']) for r in rs):.2f}",
                 f"口头词/百字 {sum(len(FILLER.findall(r['out'])) for r in rs) / sum(len(r['out']) for r in rs) * 100:.2f}",
                 f"分点 {sum(len(ITEM.findall(r['out'])) >= 2 for r in rs)}", f"英文数字保留 {st.mean(keep):.2f}"]
+        hits = [fixed(r, *m) for r in rs for m in misheard(r)]
+        line.append(f"听错的词改对 {sum(hits)}/{len(hits)}")
         if "tokens" in rs[0] and n != "Typeless":
             line.append(f"输出 token 中位 {st.median(r['tokens'] for r in rs):.0f}  请求中位 {st.median(r['api_ms'] for r in rs):.0f} ms  p90 {st.quantiles([r['api_ms'] for r in rs], n=10)[-1]:.0f} ms")
         if all("judge" in r for r in rs) and n != "Typeless":
@@ -201,15 +232,21 @@ function done(){const n={};P.forEach(p=>n[p]=(n[p]||0)+1);const t=el('table');Ob
 draw()</script></html>"""
 
 
-def blind(old: str, new: str, count: int = 12) -> None:
+def blind(old: str, new: str, typeless: bool, count: int = 12) -> None:
     a, b = load(old), load(new)
     rng = random.Random(20261223)
-    rows = sorted((r for i, r in b.items() if i in a and r["out"] != a[i]["out"]), key=lambda r: r["ms"])
+    seen = {line.split()[0] for f in OUT.glob("picks-*.txt") for line in f.read_text(encoding="utf-8").splitlines() if line.strip()}
+    from difflib import SequenceMatcher
+
+    differs = lambda i, t: SequenceMatcher(None, a[i]["out"], t, autojunk=False).ratio() < 0.93  # 几乎一样的比不出好坏
+    rows = sorted((r for i, r in b.items() if i in a and i not in seen and differs(i, r["out"])), key=lambda r: r["ms"])
     step = len(rows) / count
     items = []
     for k in range(count):  # 按时长均分，每档随机取一段
         r = rng.choice(rows[int(k * step):int((k + 1) * step)])
-        opts = [{"n": "山谷旧版", "t": a[r["id"]]["out"]}, {"n": "山谷新版", "t": r["out"]}, {"n": "Typeless", "t": r["ref"]}]
+        opts = [{"n": "山谷旧版", "t": a[r["id"]]["out"]}, {"n": "山谷新版", "t": r["out"]}]
+        if typeless:
+            opts.append({"n": "Typeless", "t": r["ref"]})
         rng.shuffle(opts)
         items.append({"id": r["id"], "s": r["ms"] // 1000, "input": r["input"], "o": opts})
     rng.shuffle(items)
@@ -232,13 +269,14 @@ def main() -> None:
     p = sub.add_parser("blind")
     p.add_argument("old")
     p.add_argument("new")
+    p.add_argument("--typeless", action="store_true")
     a = ap.parse_args()
     if a.cmd == "run":
         run(a.rs, a.name, a.split)
     elif a.cmd == "judge":
         judge(a.name)
     elif a.cmd == "blind":
-        blind(a.old, a.new)
+        blind(a.old, a.new, a.typeless)
     else:
         report(a.names)
 
