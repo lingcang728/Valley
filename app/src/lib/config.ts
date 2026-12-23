@@ -5,15 +5,51 @@ import { invoke } from '@tauri-apps/api/core'
 export type Mode = 'faithful' | 'deep'
 export type Trigger = 'toggle' | 'hold'
 export type TypelessMode = 'off' | 'shadow' | 'both'
+export type PolishStyle = 'general' | 'agent' | 'chat' | 'formal' | 'faithful'
+
+export interface AppStyleRule {
+  name: string
+  apps: string[]
+  style: PolishStyle
+}
+
+export const POLISH_STYLE_LABEL: Record<PolishStyle, string> = {
+  general: '默认通用',
+  agent: '编程与 Agent',
+  chat: '即时聊天',
+  formal: '正式写作',
+  faithful: '纯本地听写',
+}
+
+export const DEFAULT_APP_RULES: AppStyleRule[] = [
+  {
+    name: '编程与 Agent 指令',
+    apps: ['Cursor', 'Code', 'Windsurf', 'WindowsTerminal', 'claude', 'codex', 'idea64'],
+    style: 'agent',
+  },
+  {
+    name: '即时聊天',
+    apps: ['Weixin', 'WeChat', 'QQ', 'Telegram', 'Discord'],
+    style: 'chat',
+  },
+  {
+    name: '文档与正式写作',
+    apps: ['Obsidian', 'Notion', 'WINWORD', 'Feishu'],
+    style: 'formal',
+  },
+]
 
 export interface Config {
   mode: Mode
   trigger: Trigger
+  app_styles_enabled: boolean
+  app_rules: AppStyleRule[]
   talk_keys: number[]
   paste_keys: number[]
   esc_raw: boolean
   shake_ball: boolean
   mic: string
+  learn: boolean
   keep_history: boolean
   autostart: boolean
   typeless: boolean
@@ -27,11 +63,14 @@ export interface Config {
 export const DEFAULT_CONFIG: Config = {
   mode: 'deep',
   trigger: 'toggle',
+  app_styles_enabled: true,
+  app_rules: DEFAULT_APP_RULES,
   talk_keys: [0xa2, 0xa4],
   paste_keys: [0xa2, 0xa1, 0x56],
   esc_raw: true,
   shake_ball: true,
   mic: '',
+  learn: true,
   keep_history: true,
   autostart: true,
   typeless: true,
@@ -58,6 +97,8 @@ function normalizeConfig(saved: Partial<Config>): Config {
   return {
     ...DEFAULT_CONFIG,
     ...saved,
+    app_styles_enabled: saved.app_styles_enabled ?? DEFAULT_CONFIG.app_styles_enabled,
+    app_rules: Array.isArray(saved.app_rules) ? saved.app_rules : DEFAULT_CONFIG.app_rules,
     typeless,
     typeless_mode,
     sync_typeless: keep_history && typeless,

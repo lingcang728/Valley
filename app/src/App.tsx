@@ -1,114 +1,221 @@
-import { Component, memo, useEffect, useRef, useState, type ReactNode } from 'react'
-import { HugeiconsIcon } from '@hugeicons/react'
-import { ComputerIcon, Moon02Icon, Sun03Icon } from '@hugeicons/core-free-icons'
-import { GlassTabs, setGlassTempo } from '@/components/liquid-glass'
-import { GlassToaster } from '@/components/liquid-glass/glass-toast'
+import { Component, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { lessMotion, type ThemeOrigin } from '@alightjs/core'
+import { IconProvider, SegmentTrack, type SegmentItem } from '@alightjs/react'
+import { AlightIcon } from '@/components/AlightIcons'
+import { ToastHost } from '@/components/Toast'
 import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
-import { lessMotion } from '@/lib/motion'
-import { runPageTransition, useResolvedTheme, useTheme, type ThemeChoice } from '@/lib/theme'
-import { DictationPage } from '@/pages/Dictation'
+import { useTheme, type ThemeChoice } from '@/lib/theme'
+import { InsightsPage } from '@/pages/Insights'
+import { History } from '@/pages/History'
 import { DictionaryPage } from '@/pages/Dictionary'
 import { SettingsPage } from '@/pages/Settings'
 
-// 组件库的快节奏：按下、放大、落位都更干脆。
-setGlassTempo('quick')
+// 一级导航四项，居中悬浮在顶栏：默认打开即看「洞察」。
+type Page = 'insights' | 'history' | 'dictionary' | 'settings'
 
-// 主导航三项，在顶栏居中的胶囊里。新内容进页面里的卡，不占导航位。
-type Page = 'dictation' | 'dictionary' | 'settings'
-
-const PAGES = [
-  { value: 'dictation', label: '听写' },
+const PAGES: SegmentItem<Page>[] = [
+  { value: 'insights', label: '洞察' },
+  { value: 'history', label: '历史' },
   { value: 'dictionary', label: '词典' },
   { value: 'settings', label: '设置' },
-] as const
+]
 
-const THEMES = [
-  { value: 'light', label: '', icon: <HugeiconsIcon icon={Sun03Icon} />, 'aria-label': '浅色' },
-  { value: 'dark', label: '', icon: <HugeiconsIcon icon={Moon02Icon} />, 'aria-label': '深色' },
-  { value: 'system', label: '', icon: <HugeiconsIcon icon={ComputerIcon} />, 'aria-label': '跟随系统' },
-] as const
-
-const isPage = (v: string): v is Page => PAGES.some((p) => p.value === v)
-const fromHash = (): Page => (isPage(location.hash.slice(1)) ? (location.hash.slice(1) as Page) : 'dictation')
-
-// 顶栏先滑动、随后才切换内容。等待快照时无需重绘即将离开的整副卡片。
-/** 等顶栏透镜滑到位再挂新页：挂整副卡叠要占主线程，和透镜动画同帧会把透镜卡住，恢复时直接瞬移（“跳变”）。 */
-function afterLensLands(done: () => void) {
-  if (lessMotion() || document.hidden) return done()
-  const t0 = performance.now()
-  let seen = false
-  const tick = () => {
-    const traveling = Boolean(document.querySelector('.topbar [data-glass-traveling]'))
-    seen ||= traveling
-    const waited = performance.now() - t0
-    // 透镜没动起来（很快就到、或被系统关了动画）最多等 120ms；动起来了等它落位，最长 450ms。
-    if ((seen && !traveling) || waited > 450 || (!seen && waited > 120)) done()
-    else requestAnimationFrame(tick)
-  }
-  requestAnimationFrame(tick)
+const PAGE_INDEX: Record<Page, number> = {
+  insights: 0,
+  history: 1,
+  dictionary: 2,
+  settings: 3,
 }
 
-const PageContent = memo(function PageContent({ page }: { page: Page }) {
-  if (page === 'dictation') return <DictationPage />
+const THEMES: SegmentItem<ThemeChoice>[] = [
+  { value: 'light', label: '浅色', icon: 'sun' },
+  { value: 'dark', label: '深色', icon: 'moon' },
+  { value: 'system', label: '跟随系统', icon: 'monitor' },
+]
+
+const isPage = (v: string): v is Page => PAGES.some((p) => p.value === v)
+const fromHash = (): Page => {
+  const raw = location.hash.slice(1)
+  if (raw === 'dictation') return 'settings'
+  return isPage(raw) ? raw : 'insights'
+}
+
+const PageContent = memo(function PageContent({ page, live = true }: { page: Page; live?: boolean }) {
+  if (page === 'insights') return <InsightsPage />
+  if (page === 'history') return <History live={live} />
   if (page === 'dictionary') return <DictionaryPage />
-  return <SettingsPage />
+  return <SettingsPage live={live} />
 })
+
+/**
+ * 零卡顿并发切页舞台：
+ * - 移除每帧全屏重绘的 filter: blur()，改用纯 GPU 合成层 opacity + translate3d；
+ * - 已访问过的一级页面保持挂载（非激活时 display: none），再次切回零重渲染、零滚动丢失、零 IPC 闪烁。
+ */
+function PageStage({ page }: { page: Page }) {
+  const [visited, setVisited] = useState<Page[]>(() => [page])
+  const [leaving, setLeaving] = useState<{ page: Page; key: number } | null>(null)
+  const prevPageRef = useRef<Page>(page)
+  const layerRefs = useRef<Partial<Record<Page, HTMLDivElement | null>>>({})
+  const seqRef = useRef(0)
+
+  // 首次访问新页在渲染期立即纳入列表，保证同帧 useLayoutEffect 拿到真实 DOM 节点，彻底消除首次切页突现叠层。
+  const effectiveVisited = visited.includes(page) ? visited : [...visited, page]
+
+  const setLayerRef = useCallback((p: Page) => (el: HTMLDivElement | null) => {
+    layerRefs.current[p] = el
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!visited.includes(page)) setVisited((cur) => (cur.includes(page) ? cur : [...cur, page]))
+    const prev = prevPageRef.current
+    if (prev === page) return
+    const dir: 1 | -1 = PAGE_INDEX[page] >= PAGE_INDEX[prev] ? 1 : -1
+    prevPageRef.current = page
+    const seq = ++seqRef.current
+
+    // 先清掉所有层残留的旧动画，防止连续快切时多层叠加跑偏。
+    for (const el of Object.values(layerRefs.current)) {
+      if (!el) continue
+      for (const a of el.getAnimations()) a.cancel()
+    }
+
+    if (lessMotion()) {
+      setLeaving(null)
+      return
+    }
+
+    setLeaving({ page: prev, key: seq })
+
+    const enterEl = layerRefs.current[page]
+    if (enterEl) {
+      const dx = dir * 12
+      const enterAnim = enterEl.animate(
+        [
+          { opacity: 0, transform: `translate3d(${dx}px, 0, 0)` },
+          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+        ],
+        { duration: 170, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'both' },
+      )
+      enterAnim.onfinish = () => { enterAnim.cancel() }
+    }
+
+    const leaveEl = layerRefs.current[prev]
+    if (leaveEl) {
+      const dx = -dir * 10
+      const leaveAnim = leaveEl.animate(
+        [
+          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+          { opacity: 0, transform: `translate3d(${dx}px, 0, 0)` },
+        ],
+        { duration: 110, easing: 'cubic-bezier(0.32, 0.72, 0, 1)', fill: 'forwards' },
+      )
+      leaveAnim.onfinish = () => {
+        leaveAnim.cancel()
+        setLeaving((cur) => (cur?.key === seq ? null : cur))
+      }
+    } else {
+      setLeaving(null)
+    }
+  }, [page, visited])
+
+  return (
+    <main className="page-stage">
+      {effectiveVisited.map((p) => {
+        const isCurrent = p === page
+        const isLeaving = !isCurrent && leaving?.page === p
+        const hidden = !isCurrent && !isLeaving
+        return (
+          <div
+            key={p}
+            id={isCurrent ? 'main-content' : undefined}
+            ref={setLayerRef(p)}
+            className={`page-layer ${isLeaving ? 'is-leaving' : isCurrent && leaving ? 'is-entering' : ''}`}
+            style={hidden ? { display: 'none' } : undefined}
+            aria-hidden={isCurrent ? undefined : true}
+            inert={!isCurrent}
+          >
+            <PageGuard>
+              <PageContent page={p} live={isCurrent} />
+            </PageGuard>
+          </div>
+        )
+      })}
+    </main>
+  )
+}
 
 export function App() {
   const [page, setPage] = useState<Page>(fromHash)
-  const [shown, setShown] = useState<Page>(page)
   const [theme, setTheme] = useTheme()
-  const resolvedTheme = useResolvedTheme()
-  const navSeq = useRef(0)
+  const themeWrapRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     // 窗口打开时把已确认的词典同步给后端（后端自己也存盘，这里只是兜底）。
     syncStoredDictionaryToBackend()
   }, [])
 
-  const go = (p: Page) => {
-    if (p === page) return
-    setPage(p)
-    history.replaceState(null, '', '#' + p)
-    const seq = ++navSeq.current
-    afterLensLands(() => { if (seq === navSeq.current) runPageTransition(() => setShown(p)) })
+  const go = (next: Page) => {
+    if (next === page) return
+    setPage(next)
+    history.replaceState(null, '', '#' + next)
   }
 
   const pickTheme = (next: ThemeChoice) => {
-    // 正在等待切页落位时如果立刻切换外观，把待切换页面合进同一次主题提交，避免两次过渡互相打断。
-    navSeq.current++
-    setTheme(next, shown !== page ? () => setShown(page) : undefined)
+    // 始终取目标选中胶囊按钮的几何中心，避免拖动或连续快切时从错位指针点扩散。
+    const btn = themeWrapRef.current?.querySelector<HTMLElement>(`[data-value="${next}"]`)
+    const box = (btn ?? themeWrapRef.current)?.getBoundingClientRect()
+    const origin: ThemeOrigin | undefined = box ? { x: box.left + box.width / 2, y: box.top + box.height / 2 } : undefined
+    setTheme(next, origin)
   }
 
   useEffect(() => {
-    const on = () => go(fromHash())
+    const on = () => setPage(fromHash())
     addEventListener('hashchange', on)
     return () => removeEventListener('hashchange', on)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page])
+  }, [])
 
   return (
-    <div className="shell">
-      <header className="topbar">
-        <img
-          src="/valley-icon.svg"
-          alt="山谷 Valley"
-          className="size-9 justify-self-start select-none"
-          draggable={false}
-        />
-        <GlassTabs key={`pages-${resolvedTheme}`} aria-label="页面" size="md" options={PAGES} value={page} onValueChange={(v) => go(v as Page)} />
-        <GlassTabs key={`themes-${resolvedTheme}`} aria-label="外观" size="sm" className="justify-self-end" options={THEMES} value={theme} onValueChange={(v) => pickTheme(v as ThemeChoice)} />
-      </header>
+    <IconProvider icon={AlightIcon}>
+      <div className="shell">
+        <header className="topbar">
+          <div className="flex items-center gap-2.5 justify-self-start select-none">
+            <img
+              src="/valley-icon.svg"
+              alt=""
+              aria-hidden="true"
+              className="size-8 shrink-0"
+              draggable={false}
+            />
+            <span className="text-label font-semibold tracking-tight text-ink">山谷</span>
+          </div>
 
-      <main className="page-stage">
-        <PageGuard key={shown}>
-          <PageContent page={shown} />
-        </PageGuard>
-      </main>
+          <SegmentTrack
+            variant="glass"
+            ariaLabel="页面"
+            items={PAGES}
+            value={page}
+            onChange={go}
+          />
 
-      {/* 词典里「不要 / 收入」的撤销提示，从右下角弹出来（组件库的 Toast）。 */}
-      <GlassToaster gather={false} maxVisible={1} side="bottom" align="end" aria-label="提示" labels={{ less: '收起', clear: '清除' }} />
-    </div>
+          <div ref={themeWrapRef} className="justify-self-end">
+            <SegmentTrack
+              variant="glass"
+              iconOnly
+              compact
+              ariaLabel="外观"
+              items={THEMES}
+              value={theme}
+              onChange={pickTheme}
+            />
+          </div>
+        </header>
+
+        <PageStage page={page} />
+
+        <ToastHost />
+      </div>
+    </IconProvider>
   )
 }
 

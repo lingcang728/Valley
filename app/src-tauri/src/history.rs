@@ -6,7 +6,7 @@ use crate::config;
 use crate::typeless::history as typeless;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Mutex, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 use unicode_normalization::UnicodeNormalization;
 
@@ -110,6 +110,8 @@ pub(super) fn start(app: AppHandle) {
 }
 
 static IMPORT: Mutex<()> = Mutex::new(());
+/// 若 Typeless 粘贴比山谷写库更早到达，先暂存在内存里，等 `insert` 写 `v-{started}` 时顺手合并进去。
+static PENDING_TYPELESS_MS: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
 
 pub fn sync(full: bool) -> Result<usize> {
     let _lock = IMPORT.lock().unwrap();
@@ -126,9 +128,67 @@ pub(super) struct Dictation {
     pub meta_json: String,
 }
 
-fn insert(db: &mut Connection, item: Dictation) -> Result<()> {
+fn inject_meta_u64(meta_json: &str, key: &str, val: u64) -> String {
+    let mut v = serde_json::from_str::<serde_json::Value>(meta_json)
+        .ok()
+        .filter(|x| x.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v[key] = serde_json::json!(val);
+    v.to_string()
+}
+
+fn take_pending_typeless_ms(started: i64) -> Option<u64> {
+    let mut list = PENDING_TYPELESS_MS.lock().unwrap();
+    let idx = list.iter().position(|&(s, _)| s == started)?;
+    Some(list.remove(idx).1)
+}
+
+fn stash_pending_typeless_ms(started: i64, paste_ms: u64) {
+    let mut list = PENDING_TYPELESS_MS.lock().unwrap();
+    if let Some(slot) = list.iter_mut().find(|(s, _)| *s == started) {
+        slot.1 = paste_ms;
+        return;
+    }
+    if list.len() >= 16 {
+        list.remove(0);
+    }
+    list.push((started, paste_ms));
+}
+
+fn attach_typeless_paste_ms(db: &mut Connection, started: i64, paste_ms: u64) -> Result<bool> {
+    let id = format!("v-{started}");
+    let changed = db.execute(
+        "UPDATE entries SET meta_json = json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.typeless_paste_ms', ?2)
+         WHERE id=?1 AND source='valley'",
+        params![id, paste_ms as i64],
+    )?;
+    if changed == 0 {
+        stash_pending_typeless_ms(started, paste_ms);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub(super) fn record_typeless_paste_ms(app: &AppHandle, started: i64, paste_ms: u64) {
+    if started <= 0 || paste_ms > 120_000 {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Ok(mut db) = database() {
+            if attach_typeless_paste_ms(&mut db, started, paste_ms).unwrap_or(false) {
+                let _ = app.emit("history-changed", ());
+            }
+        }
+    });
+}
+
+fn insert(db: &mut Connection, mut item: Dictation) -> Result<()> {
     if item.ms <= 0 && item.text.trim().is_empty() {
         return Err("记录为空".into());
+    }
+    if let Some(paste_ms) = take_pending_typeless_ms(item.started) {
+        item.meta_json = inject_meta_u64(&item.meta_json, "typeless_paste_ms", paste_ms);
     }
     let id = format!("v-{}", item.started);
     let (owner, device) = config::identity();
@@ -307,6 +367,7 @@ pub struct Entry {
     other: Option<String>,
     reference: Option<String>,
     other_audio: bool,
+    other_meta_json: String,
     verdict: Option<Verdict>,
 }
 
@@ -331,7 +392,9 @@ pub struct Page {
     warning: Option<String>,
 }
 
+#[cfg(test)]
 const PAGE_SIZE: usize = 12;
+const DEFAULT_FEED_LIMIT: usize = 24;
 const SUMMARY_WINDOW: i64 = 200;
 
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
@@ -357,6 +420,7 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         other,
         reference,
         other_audio: r.get(11)?,
+        other_meta_json: r.get(12)?,
         verdict,
     })
 }
@@ -431,7 +495,13 @@ fn compute_summary(tx: &Connection) -> Result<(Summary, Vec<String>)> {
     Ok((summary, issues))
 }
 
+#[cfg(test)]
 fn list(db: &Connection, filter: &str, query: &str, page: u32) -> Result<Page> {
+    list_paged(db, filter, query, page, PAGE_SIZE)
+}
+
+fn list_paged(db: &Connection, filter: &str, query: &str, page: u32, limit: usize) -> Result<Page> {
+    let limit = limit.clamp(1, 100);
     let clause = match filter {
         "pairs" | "issues" => "t.id IS NOT NULL",
         "valley" => "e.source='valley'",
@@ -452,7 +522,7 @@ fn list(db: &Connection, filter: &str, query: &str, page: u32) -> Result<Page> {
         // 「有问题」直接用缓存里的 id，只读出这一页的行，不再把 200 对重新比一遍。
         let mut stmt = tx.prepare(&format!(
             "SELECT e.id,e.source,e.kind,e.started,e.ms,e.body,e.raw,e.draft,e.meta_json,
-            t.id,t.body,coalesce(t.has_audio,0) {from} AND e.id=?2"
+            t.id,t.body,coalesce(t.has_audio,0),coalesce(t.meta_json,'') {from} AND e.id=?2"
         ))?;
         let mut matched = Vec::new();
         for id in &issue_ids {
@@ -461,19 +531,19 @@ fn list(db: &Connection, filter: &str, query: &str, page: u32) -> Result<Page> {
             }
         }
         let total = matched.len() as i64;
-        let start = (page as usize) * PAGE_SIZE;
-        let slice = matched.into_iter().skip(start).take(PAGE_SIZE).collect();
+        let start = (page as usize) * limit;
+        let slice = matched.into_iter().skip(start).take(limit).collect();
         (slice, total)
     } else {
         let total: i64 = tx.query_row(&format!("SELECT count(*) {from}"), [query], |r| r.get(0))?;
         let items = tx
             .prepare(&format!(
                 "SELECT e.id,e.source,e.kind,e.started,e.ms,e.body,e.raw,e.draft,e.meta_json,
-                t.id,t.body,coalesce(t.has_audio,e.has_audio,0) {from}
+                t.id,t.body,coalesce(t.has_audio,e.has_audio,0),coalesce(t.meta_json,'') {from}
                 ORDER BY e.started DESC,e.id DESC LIMIT ?2 OFFSET ?3"
             ))?
             .query_map(
-                params![query, PAGE_SIZE as i64, page as i64 * PAGE_SIZE as i64],
+                params![query, limit as i64, page as i64 * limit as i64],
                 row_to_entry,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -499,7 +569,7 @@ fn agent_brief(db: &Connection, limit: usize) -> Result<String> {
     let rows: Vec<Entry> = tx
         .prepare(
             "SELECT e.id,e.source,e.kind,e.started,e.ms,e.body,e.raw,e.draft,e.meta_json,
-            t.id,t.body,coalesce(t.has_audio,0)
+            t.id,t.body,coalesce(t.has_audio,0),coalesce(t.meta_json,'')
             FROM entries e JOIN pairs p ON p.v=e.id JOIN entries t ON t.id=p.t
             ORDER BY e.started DESC,e.id DESC LIMIT ?1",
         )?
@@ -632,6 +702,251 @@ pub async fn history_insights() -> std::result::Result<Vec<DayStat>, String> {
     work(|| with_reader(insights)).await
 }
 
+// ------------------------------------------------------------------ 转录耗时对比（山谷 vs Typeless）
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct BucketLatency {
+    pub label: &'static str,
+    pub count: usize,
+    pub valley_med_ms: Option<i64>,
+    pub typeless_med_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct PairedLatency {
+    pub count: usize,
+    pub exact_count: usize,
+    pub valley_med_ms: Option<i64>,
+    pub valley_p90_ms: Option<i64>,
+    pub valley_asr_med_ms: Option<i64>,
+    pub valley_polish_med_ms: Option<i64>,
+    pub typeless_med_ms: Option<i64>,
+    pub typeless_p90_ms: Option<i64>,
+    pub valley_wins: usize,
+    pub typeless_wins: usize,
+    pub ties: usize,
+    pub buckets: Vec<BucketLatency>,
+}
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct DayLatency {
+    pub day: String,
+    pub valley_count: usize,
+    pub valley_med_ms: Option<i64>,
+    pub valley_asr_med_ms: Option<i64>,
+    pub valley_polish_med_ms: Option<i64>,
+    pub typeless_count: usize,
+    pub typeless_med_ms: Option<i64>,
+    pub typeless_version: Option<String>,
+    pub paired_count: usize,
+    pub paired_valley_med_ms: Option<i64>,
+    pub paired_typeless_med_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Default, Clone, PartialEq)]
+pub struct LatencyInsights {
+    pub paired: PairedLatency,
+    pub days: Vec<DayLatency>,
+}
+
+fn valid_latency(v: Option<i64>) -> Option<i64> {
+    v.filter(|&ms| (1..=120_000).contains(&ms))
+}
+
+fn median_ms(vals: &mut [i64]) -> Option<i64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    let mid = vals.len() / 2;
+    Some(if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        (vals[mid - 1] + vals[mid]) / 2
+    })
+}
+
+fn p90_ms(vals: &mut [i64]) -> Option<i64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    let idx = ((vals.len() - 1) * 9) / 10;
+    Some(vals[idx])
+}
+
+#[derive(Default)]
+struct DayAcc {
+    valley: Vec<i64>,
+    valley_asr: Vec<i64>,
+    valley_polish: Vec<i64>,
+    typeless: Vec<i64>,
+    typeless_version: Option<String>,
+    paired_valley: Vec<i64>,
+    paired_typeless: Vec<i64>,
+}
+
+fn latency_insights(db: &Connection) -> Result<LatencyInsights> {
+    let mut by_day: BTreeMap<String, DayAcc> = BTreeMap::new();
+
+    // 1. 各自全量按天统计（含未配对记录与 Typeless 历史版本演进）
+    {
+        let mut stmt = db.prepare(
+            "SELECT date(started/1000,'unixepoch','localtime') AS d,
+                    source,
+                    json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END, '$.total_ms'),
+                    json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END, '$.asr_ms'),
+                    json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END, '$.polish_ms'),
+                    json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END, '$.proc_ms'),
+                    json_extract(CASE WHEN json_valid(meta_json) THEN meta_json END, '$.app_version')
+             FROM entries WHERE body<>'' AND meta_json<>''
+             ORDER BY started ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let day: String = r.get(0)?;
+            let source: String = r.get(1)?;
+            let acc = by_day.entry(day).or_default();
+            if source == "valley" {
+                if let Some(tot) = valid_latency(r.get::<_, Option<i64>>(2)?) {
+                    acc.valley.push(tot);
+                    if let Some(asr) = valid_latency(r.get::<_, Option<i64>>(3)?) {
+                        acc.valley_asr.push(asr);
+                    }
+                    if let Some(pol) = valid_latency(r.get::<_, Option<i64>>(4)?) {
+                        acc.valley_polish.push(pol);
+                    }
+                }
+            } else if source == "typeless" {
+                if let Some(proc_ms) = valid_latency(r.get::<_, Option<i64>>(5)?) {
+                    acc.typeless.push(proc_ms);
+                }
+                if let Some(ver) = r.get::<_, Option<String>>(6)?.filter(|s| !s.trim().is_empty()) {
+                    acc.typeless_version = Some(ver);
+                }
+            }
+        }
+    }
+
+    // 2. 同句双录严格配对对比（Typeless 优先采用实测 0x4C45 上屏耗时，否则回退库记录推算）
+    let mut pv = Vec::new();
+    let mut pv_asr = Vec::new();
+    let mut pv_pol = Vec::new();
+    let mut pt = Vec::new();
+    let mut exact_count = 0usize;
+    let mut valley_wins = 0usize;
+    let mut typeless_wins = 0usize;
+    let mut ties = 0usize;
+    let mut b_short: (Vec<i64>, Vec<i64>) = Default::default();
+    let mut b_mid: (Vec<i64>, Vec<i64>) = Default::default();
+    let mut b_long: (Vec<i64>, Vec<i64>) = Default::default();
+
+    {
+        let mut stmt = db.prepare(
+            "SELECT date(e.started/1000,'unixepoch','localtime') AS d,
+                    e.ms,
+                    json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json END, '$.total_ms'),
+                    json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json END, '$.asr_ms'),
+                    json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json END, '$.polish_ms'),
+                    json_extract(CASE WHEN json_valid(e.meta_json) THEN e.meta_json END, '$.typeless_paste_ms'),
+                    json_extract(CASE WHEN json_valid(t.meta_json) THEN t.meta_json END, '$.proc_ms')
+             FROM entries e JOIN pairs p ON p.v=e.id JOIN entries t ON t.id=p.t
+             WHERE e.body<>''",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let day: String = r.get(0)?;
+            let dur_ms: i64 = r.get(1)?;
+            let Some(v_tot) = valid_latency(r.get::<_, Option<i64>>(2)?) else { continue };
+            let exact = valid_latency(r.get::<_, Option<i64>>(5)?);
+            let db_est = valid_latency(r.get::<_, Option<i64>>(6)?);
+            let Some(t_ms) = exact.or(db_est) else { continue };
+            if exact.is_some() {
+                exact_count += 1;
+            }
+            pv.push(v_tot);
+            pt.push(t_ms);
+            if let Some(asr) = valid_latency(r.get::<_, Option<i64>>(3)?) {
+                pv_asr.push(asr);
+            }
+            if let Some(pol) = valid_latency(r.get::<_, Option<i64>>(4)?) {
+                pv_pol.push(pol);
+            }
+            let diff = v_tot - t_ms;
+            if diff.abs() <= 100 {
+                ties += 1;
+            } else if diff < 0 {
+                valley_wins += 1;
+            } else {
+                typeless_wins += 1;
+            }
+            let bucket = if dur_ms <= 15_000 {
+                &mut b_short
+            } else if dur_ms <= 30_000 {
+                &mut b_mid
+            } else {
+                &mut b_long
+            };
+            bucket.0.push(v_tot);
+            bucket.1.push(t_ms);
+
+            let acc = by_day.entry(day).or_default();
+            acc.paired_valley.push(v_tot);
+            acc.paired_typeless.push(t_ms);
+        }
+    }
+
+    let make_bucket = |label: &'static str, (mut v, mut t): (Vec<i64>, Vec<i64>)| BucketLatency {
+        label,
+        count: v.len(),
+        valley_med_ms: median_ms(&mut v),
+        typeless_med_ms: median_ms(&mut t),
+    };
+
+    let paired = PairedLatency {
+        count: pv.len(),
+        exact_count,
+        valley_med_ms: median_ms(&mut pv),
+        valley_p90_ms: p90_ms(&mut pv),
+        valley_asr_med_ms: median_ms(&mut pv_asr),
+        valley_polish_med_ms: median_ms(&mut pv_pol),
+        typeless_med_ms: median_ms(&mut pt),
+        typeless_p90_ms: p90_ms(&mut pt),
+        valley_wins,
+        typeless_wins,
+        ties,
+        buckets: vec![
+            make_bucket("短句 ≤15s", b_short),
+            make_bucket("中段 15–30s", b_mid),
+            make_bucket("长段 >30s", b_long),
+        ],
+    };
+
+    let days = by_day
+        .into_iter()
+        .map(|(day, mut a)| DayLatency {
+            day,
+            valley_count: a.valley.len(),
+            valley_med_ms: median_ms(&mut a.valley),
+            valley_asr_med_ms: median_ms(&mut a.valley_asr),
+            valley_polish_med_ms: median_ms(&mut a.valley_polish),
+            typeless_count: a.typeless.len(),
+            typeless_med_ms: median_ms(&mut a.typeless),
+            typeless_version: a.typeless_version,
+            paired_count: a.paired_valley.len(),
+            paired_valley_med_ms: median_ms(&mut a.paired_valley),
+            paired_typeless_med_ms: median_ms(&mut a.paired_typeless),
+        })
+        .collect();
+
+    Ok(LatencyInsights { paired, days })
+}
+
+#[tauri::command]
+pub async fn history_latency() -> std::result::Result<LatencyInsights, String> {
+    work(|| with_reader(latency_insights)).await
+}
+
 async fn work<T: Send + 'static>(
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, String> {
@@ -645,8 +960,10 @@ pub async fn history_page(
     filter: String,
     query: String,
     page: u32,
+    limit: Option<u32>,
 ) -> std::result::Result<Page, String> {
-    work(move || with_reader(|db| list(db, &filter, query.trim(), page))).await
+    let lim = limit.map(|n| n as usize).unwrap_or(DEFAULT_FEED_LIMIT);
+    work(move || with_reader(|db| list_paged(db, &filter, query.trim(), page, lim))).await
 }
 
 #[tauri::command]

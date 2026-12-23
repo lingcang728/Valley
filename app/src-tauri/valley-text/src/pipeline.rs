@@ -3,7 +3,7 @@
 //! 整理模式再带 `<terms>` 和屏幕文字发云端，回来的文字再规范化一次。
 
 use crate::dict::Dict;
-use crate::polish::{self, ApiUsage, DeepApi, PolishOutcome};
+use crate::polish::{self, ApiUsage, DeepApi, PolishOutcome, PolishStyle};
 use crate::text;
 
 /// 整理时 `<terms>` 最多带几个词典候选。
@@ -67,8 +67,22 @@ pub fn terms(dict: &Dict, faithful: &str) -> Vec<String> {
 /// 整理：忠实成品带命中词、候选词和屏幕文字发云端；回来的文字只做标点规范化（不再重跑删口癖/去口吃）。
 /// 没配接口或调用失败时 `outcome.text` 是忠实成品，`used_fallback` 为真。
 pub fn deep(api: &DeepApi, faithful: &str, hits: &[String], candidates: &[String], screen: &str) -> (PolishOutcome, Option<ApiUsage>) {
-    let (mut out, usage) = polish::run_deep(api, faithful, hits, candidates, screen);
-    out.text = text::normalize_punct(&out.text);
+    deep_styled(api, faithful, hits, candidates, screen, PolishStyle::General)
+}
+
+/// 带前台应用场景风格的整理；`PolishStyle::Faithful` 不发云端直接返回忠实成品。
+pub fn deep_styled(
+    api: &DeepApi,
+    faithful: &str,
+    hits: &[String],
+    candidates: &[String],
+    screen: &str,
+    style: PolishStyle,
+) -> (PolishOutcome, Option<ApiUsage>) {
+    let (mut out, usage) = polish::run_deep_styled(api, faithful, hits, candidates, screen, style);
+    if style != PolishStyle::Faithful {
+        out.text = text::normalize_punct(&out.text);
+    }
     (out, usage)
 }
 

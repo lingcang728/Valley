@@ -12,6 +12,7 @@ mod decode;
 pub mod dict;
 pub mod engine;
 pub mod history;
+pub mod learn;
 #[cfg(test)]
 mod perf;
 pub mod polish;
@@ -73,6 +74,7 @@ struct Offer {
 
 enum Ev {
     Hide(u64),
+    Learned(isize, learn::Note),
     BallStart(Instant, u64),
     BallDismiss(u64),
     Key(Key, Instant),
@@ -113,6 +115,8 @@ impl Overlay {
     fn drag(&self) -> u64 { self.drag.load(Ordering::Acquire) }
     pub(crate) fn orb(&self) -> u64 { self.orb.load(Ordering::Acquire) }
     fn next(&self) -> u64 { self.generation.fetch_add(1, Ordering::SeqCst) + 1 }
+    /// 有球或结果卡片时，学词提示和摇鼠标出球都不打扰。
+    fn occupied(&self) -> bool { self.orb() != 0 || self.panel() != 0 }
 }
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -142,7 +146,11 @@ const BALL_SIZE: (f64, f64) = (60., 60.);
 const BALL_DELAY: Duration = Duration::from_millis(100);
 
 fn panel_size(expanded: bool) -> (f64, f64) {
-    if expanded { (456., 228.) } else { (324., 76.) }
+    if expanded { (476., 256.) } else { (424., 84.) }
+}
+
+fn capsule_window_size_for(with_typeless: bool) -> (f64, f64) {
+    if with_typeless { CAPSULE_SIZE_TYPELESS } else { CAPSULE_SIZE }
 }
 
 /// 换说话键、粘贴键，以及与 Typeless 的协同模式。
@@ -179,14 +187,15 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
     OVERLAY.panel.store(if c.state == CapsuleState::Card { g } else { 0 }, Ordering::Release);
     OVERLAY.orb.store(orb, Ordering::Release);
     // 键盘录音、识别和整理共用固定窗口，拖走以后不会被进度消息拉回原位。
+    let has_undo = c.state == CapsuleState::Toast && c.note.starts_with("undo\u{1f}");
     let (w, h) = match c.state {
         CapsuleState::Ball => BALL_SIZE,
         CapsuleState::Card => panel_size(false),
+        CapsuleState::Toast if has_undo => ((c.text.chars().count() as f64 * 15. + 170.).clamp(320., 560.), 64.),
         CapsuleState::Error | CapsuleState::Toast if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
         CapsuleState::Error => (448.0, 96.0),
         CapsuleState::Toast => (432.0, 88.0),
-        _ if typeless::hiding() => CAPSULE_SIZE_TYPELESS,
-        _ => CAPSULE_SIZE,
+        _ => capsule_window_size_for(typeless::hiding() || typeless::bar_active()),
     };
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -233,6 +242,16 @@ fn show_toast(app: &AppHandle, near: isize, text: impl Into<String>, after: Dura
             note: String::new(),
         },
     );
+    hide_later(app, g, after);
+}
+
+/// 改词学词提示：自动入库的词带「撤销」按钮，多留 5.5 秒方便一键撤回。
+fn show_learned_toast(app: &AppHandle, near: isize, note: learn::Note) {
+    let (note_field, after) = match &note.undo {
+        Some((wrong, right)) => (format!("undo\u{1f}{wrong}\u{1f}{right}"), Duration::from_millis(5500)),
+        None => (String::new(), Duration::from_millis(2800)),
+    };
+    let g = show(app, near, Capsule { state: CapsuleState::Toast, text: note.text, note: note_field });
     hide_later(app, g, after);
 }
 
@@ -736,6 +755,7 @@ fn deliver_final(
     release_target: isize,
     text: &str,
     extra_toast: &str,
+    allow_learn: bool,
     from_ball: bool,
 ) -> (&'static str, String, isize) {
     let overlay = win::overlay_hwnd();
@@ -747,11 +767,11 @@ fn deliver_final(
                 current_fg,
                 text,
                 copied,
-                "窗口已切换，已复制 · Ctrl+V 粘贴",
-                "窗口已切换，已复制 · 可直接 Ctrl+V",
+                "窗口已切换 · 已复制 · Ctrl+V",
+                "窗口已切换 · 已复制",
                 "clipboard:switched",
                 "card:switched",
-                "窗口已切换且自动复制失败，请点复制",
+                "窗口已切换 · 复制失败",
                 false,
             );
             return (tag, "switched".into(), current_fg);
@@ -779,11 +799,11 @@ fn deliver_final(
             eff_target,
             text,
             copied,
-            "没有输入框，已复制 · Ctrl+V 粘贴",
-            "无输入框，已复制 · 可直接 Ctrl+V",
+            "无输入框 · 已复制 · Ctrl+V",
+            "无输入框 · 已复制",
             "clipboard:not-editable",
             "card:copied",
-            "没有输入框且自动复制失败，请点复制",
+            "无输入框 · 复制失败",
             false,
         );
         return (tag, focus_desc, eff_target);
@@ -797,22 +817,38 @@ fn deliver_final(
             text,
             copied,
             "",
-            "未写入，已复制 · 可直接 Ctrl+V",
+            "未写入 · 已复制",
             "card:not-ready",
             "card:not-ready",
-            "未写入且自动复制失败，请点复制",
+            "未写入 · 复制失败",
             true,
         );
         return (tag, focus_desc, eff_target);
     }
 
     let restore = focus == Focus::Editable;
+    let field = if allow_learn && eff_target != 0 && config::learning_enabled() {
+        let id = uia.and_then(win::Uia::field_id);
+        if id.is_none() {
+            learn::log_line(app, &format!("拿不到输入框标识，这次不学词 app={}", win::exe_name(eff_target)));
+        }
+        id
+    } else {
+        None
+    };
     match paste_text_fast(text, restore, same_now) {
         Ok(()) => {
             if !extra_toast.is_empty() {
                 show_toast(app, eff_target, extra_toast, Duration::from_millis(2500));
             } else {
                 hide(app);
+            }
+            if let Some(field) = field {
+                let app_cb = app.clone();
+                let t_cb = eff_target;
+                learn::start_watch(app.clone(), eff_target, field, text.to_string(), move |note| {
+                    send_ev(&app_cb, Ev::Learned(t_cb, note));
+                });
             }
             let tag = if restore { "paste:editable" } else { "paste:unknown" };
             (tag, focus_desc, eff_target)
@@ -851,6 +887,7 @@ struct Polished {
     usage: Option<polish::ApiUsage>,
     chunks: Vec<polish::ChunkTrace>,
     candidates: Vec<String>,
+    style: polish::PolishStyle,
     ms: u128,
 }
 
@@ -936,6 +973,12 @@ impl Controller {
         match ev {
             Ev::Hide(g) => {
                 if g == OVERLAY.generation() { hide(&self.app); }
+            }
+            Ev::Learned(window, note) => {
+                if self.recording.is_none() && !OVERLAY.occupied() {
+                    let near = if window == win::foreground() { window } else { win::foreground() };
+                    show_learned_toast(&self.app, near, note);
+                }
             }
             Ev::BallStart(at, id) => {
                 if self.recording.is_some() || win::BUSY.load(Ordering::SeqCst) { return; }
@@ -1033,7 +1076,7 @@ impl Controller {
         }
         win::swallow_alt_menu_if_held();
         let target = win::foreground();
-        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", false);
+        let _ = deliver_final(&self.app, self.uia.as_ref(), target, &last, "", false, false);
     }
 
     fn start(&mut self, pressed: Instant, offer: Option<Offer>, from_ball: bool) {
@@ -1043,6 +1086,7 @@ impl Controller {
     /// 打开麦克风开始一段录音。输入框变了、开不了麦克风、焦点在密码框时出提示，返回 None。
     fn open(&self, pressed: Instant, offer: Option<Offer>, from_ball: bool) -> Option<Recording> {
         let app = &self.app;
+        learn::finish_watch();
         if !typeless::shared() || from_ball {
             win::swallow_alt_menu_if_held();
         }
@@ -1072,7 +1116,11 @@ impl Controller {
             show_toast(app, near, "密码框不录入", Duration::from_secs(2));
             return None;
         }
-        if st.cfg.mode == Mode::Deep && st.cfg.api_ready() { st.screen = context::capture(near); }
+        let focus_app = win::exe_name(near);
+        let style = st.cfg.style_for_app(&focus_app);
+        if st.cfg.mode == Mode::Deep && st.cfg.api_ready() && style != polish::PolishStyle::Faithful {
+            st.screen = context::capture(near);
+        }
         typeless::session_started(st.id, !from_ball);
         show(app, near, Capsule { state: CapsuleState::Listening, ..Default::default() });
         st.field = field;
@@ -1080,7 +1128,7 @@ impl Controller {
         st.diag = st.cfg.keep_history && diag_dir(app).is_some();
         st.mic_open_ms = opened.duration_since(pressed).as_millis();
         st.mic_name = mic_name;
-        st.focus_app = win::exe_name(near);
+        st.focus_app = focus_app;
         Some(st)
     }
 
@@ -1090,6 +1138,7 @@ impl Controller {
         st.screen.stop();
         typeless::session_ended(
             st.id,
+            0,
             !st.from_ball,
             if by_user { typeless::EndedBy::UiOrEsc } else { typeless::EndedBy::TalkKey },
             st.cfg.trigger == Trigger::Toggle,
@@ -1108,7 +1157,7 @@ impl Controller {
         let mut control = Finishing { events: &self.rx, esc_raw: st.cfg.esc_raw, raw: false };
         let Some(mut stopped) = self.stop(&mut st, released, ended_by, &mut control) else { return };
         let Some((faithful, asr_ms)) = self.transcribe_tail(&mut st, &mut stopped, &mut control) else { return };
-        let Ok(mut polished) = self.polish(&st, &faithful, &mut control) else { return hide(&self.app) };
+        let Ok(mut polished) = self.polish(&st, &stopped, &faithful, &mut control) else { return hide(&self.app) };
         // 交付前最后看一眼：整理期间按的 Esc、取消也算。
         for event in self.rx.try_iter() {
             if control.handle(event).is_err() { return hide(&self.app); }
@@ -1121,7 +1170,7 @@ impl Controller {
         let t_deliver = Instant::now();
         let (how, focus, delivered_hwnd) = deliver_final(
             &self.app, self.uia.as_ref(), stopped.release_target, &polished.text, &polished.toast,
-            st.from_ball,
+            st.cfg.learn, st.from_ball,
         );
         // 交付完就算处理完，后面写历史和日志时热键、悬浮球、Typeless 同步已经可以用。
         st.busy = None;
@@ -1141,6 +1190,7 @@ impl Controller {
         // Typeless 在后台跟录：按会话挂载晚到粘贴拦截与录麦监测（悬浮球不进协同）。
         typeless::session_ended(
             st.id,
+            st.started,
             !st.from_ball,
             ended_by,
             st.cfg.trigger == Trigger::Toggle,
@@ -1249,9 +1299,20 @@ impl Controller {
     }
 
     /// 整理模式：整段加音近候选词和屏幕文字一次发给云端。没配 API 或请求失败时退回原话并提示。
-    /// 忠实模式、处理中按过 Esc 用原文时原样返回。被取消返回 Err。
-    fn polish(&self, st: &Recording, faithful: &str, control: &mut Finishing) -> Result<Polished, Cancelled> {
+    /// 忠实模式、按应用规则切到忠实、或处理中按过 Esc 用原文时原样返回。被取消返回 Err。
+    fn polish(&self, st: &Recording, stopped: &Stopped, faithful: &str, control: &mut Finishing) -> Result<Polished, Cancelled> {
         let started = Instant::now();
+        let target_app = if stopped.release_target != 0 {
+            let name = win::exe_name(stopped.release_target);
+            if name.is_empty() { st.focus_app.clone() } else { name }
+        } else {
+            st.focus_app.clone()
+        };
+        let style = if st.cfg.mode == Mode::Deep {
+            st.cfg.style_for_app(&target_app)
+        } else {
+            polish::PolishStyle::Faithful
+        };
         let mut out = Polished {
             text: faithful.to_owned(),
             toast: String::new(),
@@ -1259,9 +1320,10 @@ impl Controller {
             usage: None,
             chunks: Vec::new(),
             candidates: Vec::new(),
+            style,
             ms: 0,
         };
-        if !control.raw && st.cfg.mode == Mode::Deep {
+        if !control.raw && st.cfg.mode == Mode::Deep && style != polish::PolishStyle::Faithful {
             show(&self.app, st.target, Capsule { state: CapsuleState::Working, note: "整理中".into(), ..Default::default() });
             let (ptx, prx) = mpsc::bounded(1);
             let src = faithful.to_owned();
@@ -1278,7 +1340,7 @@ impl Controller {
                 .name("polish-deep".into())
                 .spawn(move || {
                     let candidates = if api.ready() { dict::with(|d| pipeline::terms(d, &src)) } else { Vec::new() };
-                    let _ = ptx.send(pipeline::deep(&api, &src, &hits, &candidates, &screen_text));
+                    let _ = ptx.send(pipeline::deep_styled(&api, &src, &hits, &candidates, &screen_text, style));
                 })
                 .ok();
             match control.wait(&prx, true)? {
@@ -1347,6 +1409,7 @@ impl Controller {
                 "app_built": env!("VALLEY_BUILD_UNIX"),
                 "prompt_ver": prompt_ver,
                 "mode": cfg.mode,
+                "polish_style": p.style.as_str(),
                 "mic": st.mic_name,
                 "focus_app": delivered_app,
                 "audio_s": audio_s,
@@ -1485,6 +1548,7 @@ async fn set_config(app: AppHandle, patch: serde_json::Value) -> Result<config::
             send_ev(&app, Ev::BallDismiss(0));
         }
         if cfg.autostart != previous.autostart { win::set_autostart(cfg.autostart); }
+        if previous.learn && !cfg.learn { learn::cancel_watch(); }
         if cfg.talk_keys != previous.talk_keys || cfg.paste_keys != previous.paste_keys
             || cfg.keep_history != previous.keep_history || cfg.typeless != previous.typeless
             || cfg.typeless_mode() != previous.typeless_mode() {
@@ -1559,6 +1623,49 @@ fn remove_learned(app: AppHandle, canonical: String) -> Result<dict::LearnedStor
 }
 
 #[tauri::command]
+fn save_learned_entry(
+    app: AppHandle,
+    canonical: String,
+    aliases: Vec<String>,
+    prev_canonical: Option<String>,
+) -> Result<dict::LearnedStore, String> {
+    let store = dict::save_learned_entry(&canonical, aliases, prev_canonical.as_deref())?;
+    let _ = app.emit("learned-updated", store.clone());
+    Ok(store)
+}
+
+#[tauri::command]
+fn get_vocab() -> Result<dict::Vocab, String> {
+    dict::get_vocab()
+}
+
+#[tauri::command]
+fn save_vocab_entry(
+    app: AppHandle,
+    canonical: String,
+    aliases: Vec<String>,
+    prev_canonical: Option<String>,
+) -> Result<dict::Vocab, String> {
+    let vocab = dict::save_vocab_entry(&canonical, aliases, prev_canonical.as_deref())?;
+    let _ = app.emit("vocab-updated", vocab.clone());
+    Ok(vocab)
+}
+
+#[tauri::command]
+fn remove_vocab_entry(app: AppHandle, canonical: String) -> Result<dict::Vocab, String> {
+    let vocab = dict::remove_vocab_entry(&canonical)?;
+    let _ = app.emit("vocab-updated", vocab.clone());
+    Ok(vocab)
+}
+
+#[tauri::command]
+fn save_context_groups(app: AppHandle, groups: Vec<dict::ContextGroup>) -> Result<dict::Vocab, String> {
+    let vocab = dict::save_context_groups(groups)?;
+    let _ = app.emit("vocab-updated", vocab.clone());
+    Ok(vocab)
+}
+
+#[tauri::command]
 fn capsule_copy(app: AppHandle, id: u64) {
     if id != OVERLAY.generation() { return; }
     let text = app.state::<Arc<Shared>>().last.lock().unwrap().clone();
@@ -1600,7 +1707,8 @@ fn overlay_move(window: tauri::WebviewWindow, id: u64, dx: f64, dy: f64, expande
     let (w, h) = if OVERLAY.panel() == id {
         panel_size(expanded)
     } else if OVERLAY.drag() == id {
-        CAPSULE_SIZE
+        // 拖动时保留 Typeless 跟录小圆点宽度，避免窗口从 316px 被收窄到 240px 把左侧圆点裁掉。
+        capsule_window_size_for(typeless::hiding() || typeless::bar_active())
     } else if OVERLAY.orb() == id {
         BALL_SIZE
     } else { return; };
@@ -1639,6 +1747,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             history::history_page,
             history::history_insights,
+            history::history_latency,
             history::history_agent_brief,
             history::history_audio,
             history::history_download,
@@ -1662,7 +1771,12 @@ pub fn run() {
             accept_suggestion,
             dismiss_suggestion,
             remove_learned,
+            save_learned_entry,
             undo_learned,
+            get_vocab,
+            save_vocab_entry,
+            remove_vocab_entry,
+            save_context_groups,
             capsule_copy,
             capsule_close,
             capsule_cancel,
@@ -1701,6 +1815,8 @@ pub fn run() {
             app.manage(shared);
             let bar_app = handle.clone();
             typeless::on_bar(move |on| { let _ = bar_app.emit_to("capsule", "typeless", on); });
+            let paste_app = handle.clone();
+            typeless::on_paste_latency(move |started, ms| { history::record_typeless_paste_ms(&paste_app, started, ms); });
 
             if let Some(h) = capsule_hwnd(&handle) {
                 win::make_capsule(h);
@@ -1758,6 +1874,8 @@ mod pipeline_tests {
     #[test]
     fn keyboard_capsule_clears_the_toolbar() {
         assert_eq!(CAPSULE_SIZE, (240., 40.));
+        assert_eq!(capsule_window_size_for(false), CAPSULE_SIZE);
+        assert_eq!(capsule_window_size_for(true), CAPSULE_SIZE_TYPELESS);
         // 按录像 3840×2160、250% 缩放估算，工具栏中心距底约 148 物理像素。
         assert!((CAPSULE_SIZE.1 + 2.) * 2.5 < 148. - 30.);
     }

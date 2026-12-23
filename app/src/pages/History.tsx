@@ -1,26 +1,28 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+// 历史：单行工具栏 + 按日分组 Bento 卡片 + 顺滑流式无限滚动；双录对比实验室按需开启，日常首屏清爽纯粹。
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { HugeiconsIcon } from '@hugeicons/react'
 import {
   Add01Icon,
   ArrowDown01Icon,
-  ArrowLeft02Icon,
+  ArrowRight01Icon,
   ArrowUp01Icon,
   Copy01Icon,
   Delete02Icon,
   Download04Icon,
+  FilterIcon,
   PauseIcon,
   PlayIcon,
   RefreshIcon,
   Search01Icon,
 } from '@hugeicons/core-free-icons'
-import { GlassInput } from '@/components/liquid-glass/glass-input'
-import { toast } from '@/components/liquid-glass/glass-toast'
-import { isTauri, useConfig, vkName } from '@/lib/config'
+import { ModalDialog, SegmentTrack, type SegmentItem } from '@alightjs/react'
+import { toast } from '@/components/Toast'
+import { isTauri, POLISH_STYLE_LABEL, type PolishStyle } from '@/lib/config'
 import { diffPair, learnCandidates, type DiffPart } from '@/lib/diff'
 import { count, usageDetail, yuan, type ApiUsage } from '@/lib/usage'
-import { CardButton, CardSwitch, CardTabs, Help, Row, Tag, type Tone } from './ui'
+import { ActionButton, Empty, Help, Tag, TextInput, useStored, type Tone } from './ui'
 
 type VerdictTag = 'polish_drift' | 'guard_fallback' | 'asr_gap' | 'style_diff' | 'match'
 
@@ -45,6 +47,7 @@ interface Entry {
   other: string | null
   reference: string | null
   other_audio: boolean
+  other_meta_json: string
   verdict: Verdict | null
 }
 
@@ -82,8 +85,15 @@ interface EntryMeta {
   app_rev?: string
   prompt_ver?: string
   focus_app?: string
+  polish_style?: PolishStyle
   gain_db?: number
   esc_raw?: boolean
+  total_ms?: number
+  asr_ms?: number
+  polish_ms?: number
+  typeless_paste_ms?: number
+  proc_ms?: number
+  app_version?: string
   segments?: Array<{ kind?: string; start_s?: number; end_s?: number; asr_ms?: number; gain_db?: number; raw_asr?: string }>
   terms_hit?: string[]
   terms_candidates?: string[]
@@ -93,14 +103,9 @@ interface EntryMeta {
   deep_usage?: ApiUsage | null
 }
 
-// 默认「山谷全部」：说完就能看到（约等于听写收尾用时）；Typeless 那份同步进来后会自动贴在同一张卡上。
-// 「双录对照」要等 Typeless 写完库、20 秒一轮的同步配上对才出现，不适合当默认。
-const filters = [
-  { value: 'valley', label: '山谷全部' },
-  { value: 'typeless', label: 'Typeless' },
-  { value: 'pairs', label: '双录对照' },
-  { value: 'issues', label: '需关注' },
-] as const
+type HistoryFilter = 'valley' | 'typeless' | 'pairs' | 'issues'
+
+const BATCH_SIZE = 24
 
 const kinds: Record<string, string> = {
   faithful: '忠实听写',
@@ -119,26 +124,38 @@ const verdictTone: Record<VerdictTag, Tone> = {
   match: 'green',
 }
 
-const HISTORY_HELP = `#### 数据与存储
-山谷历史库保存文字和诊断信息。点「同步 Typeless」只读导入本机已完成的历史，在「Typeless」查看。原音仍由 Typeless 管理，删除山谷内的副本不影响原记录。
+const HISTORY_HELP = `#### 日常视角与双录实验室
+默认只展示清爽的「山谷听写」按日时间流，向下滚动自动续载。打开右上角 **双录实验室** 可查看 Typeless 历史、归因统计、同步与诊断导出。
 
-#### 归因标签
-- **整理差异**：原始识别比终稿更接近另一份文字。两份文字都可能有错，判断时请核对原话。
-- **护栏退回**：润色被护栏拦截退回原文。
-- **识别差异**：核心词与参考稿差异较大，常见于专名漏词或轻声误听。
-- **风格差异**：核心词都在，只是 Typeless 做了更大幅度精简或分段。
-- **基本一致**：两边文本高度吻合。
+#### 数据与存储
+山谷历史库只保存文字与诊断信息，不占音频空间（「保存听写历史」开关在「设置 → 系统与关于」）。有差异的记录可直接点 **收词** 入库。`
 
-#### 给 Agent 排查
-点**复制给 Agent**会把近期诊断和听写内容放到剪贴板。分享前请先检查隐私。`
-
-const day = (ms: number) => new Date(ms).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' })
+const dayKey = (ms: number) => {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
+}
+const dayLabel = (ms: number) => {
+  const d = new Date(ms)
+  const now = new Date()
+  const diffDays = Math.floor(
+    (new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() -
+      new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) /
+      86_400_000,
+  )
+  const base = d.toLocaleDateString('zh-CN', { year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric', month: 'long', day: 'numeric' })
+  if (diffDays === 0) return `今天 · ${base}`
+  if (diffDays === 1) return `昨天 · ${base}`
+  return base
+}
 const clock = (ms: number) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' })
 const length = (ms: number) => Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0')
+const sec = (ms: number) => `${(ms / 1000).toFixed(1)}s`
+const validMs = (ms: number | undefined): number | null => (typeof ms === 'number' && ms > 0 && ms <= 120_000 ? ms : null)
+const shortVer = (v: string | undefined) => (v ? v.replace(/^win_/i, '') : '')
+const shortExe = (v: string | undefined) => (v ? v.replace(/\.exe$/i, '') : '')
 const warn = (e: unknown) => { toast(String(e)) }
 const copy = (text: string, msg = '已复制') => navigator.clipboard.writeText(text).then(() => { toast(msg) }).catch(warn)
 const download = (id: string) => invoke<string>('history_download', { id }).then(path => { toast('已保存到 ' + path) }).catch(warn)
-const iconStyle = '!size-8 !px-0 bg-btn-neutral text-ink-2'
 
 function parseMeta(raw: string): EntryMeta | null {
   if (!raw) return null
@@ -152,15 +169,15 @@ function parseMeta(raw: string): EntryMeta | null {
 function usePlayer() {
   const current = useRef<{ id: string; audio: HTMLAudioElement } | null>(null)
   const [playing, setPlaying] = useState('')
-  const stop = () => {
+  const stop = useCallback(() => {
     const item = current.current
     current.current = null
     item?.audio.pause()
     if (item?.audio.src) URL.revokeObjectURL(item.audio.src)
     setPlaying('')
-  }
-  useEffect(() => stop, [])
-  const toggle = async (id: string) => {
+  }, [])
+  useEffect(() => stop, [stop])
+  const toggle = useCallback(async (id: string) => {
     const same = current.current?.id === id
     stop()
     if (same) return
@@ -177,50 +194,23 @@ function usePlayer() {
     } catch (e) {
       if (current.current?.audio === audio) { stop(); warn(e) }
     }
-  }
+  }, [stop])
   return { playing, stop, toggle }
 }
 
-function Preferences() {
-  const [cfg, patch] = useConfig()
+function SummaryBar({ s }: { s: Summary }) {
   return (
-    <section className="well mb-3 px-5">
-      <Row
-        label="保存听写历史"
-        help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录。"
-      >
-        <CardSwitch
-          checked={cfg.keep_history}
-          onChange={v => void patch(v ? { keep_history: true } : { keep_history: false })}
-        />
-      </Row>
-    </section>
-  )
-}
-
-function SummaryBar({ s, onPickIssues }: { s: Summary; onPickIssues: () => void }) {
-  const issues = s.polish_drift + s.guard_fallback + s.asr_gap
-  return (
-    <div className="well mb-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5 text-hint tabular-nums">
-      <span className="text-ink-2">双录 <strong className="font-semibold text-ink">{s.total_pairs}</strong></span>
-      <CardButton
-        size="sm"
-        onClick={onPickIssues}
-        className="!h-7 !px-3 !text-hint !font-normal"
-      >
-        <span className="inline-flex items-center gap-1 text-ink-2">
-          需关注
-          <strong className={issues ? 'font-semibold text-danger' : 'font-semibold text-brand-strong'}>{issues}</strong>
-        </span>
-      </CardButton>
+    <div className="well flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2 text-hint tabular-nums">
       <span className="text-muted">整理差异 <strong className="font-medium text-ink-2">{s.polish_drift}</strong></span>
       <span className="text-muted">护栏退回 <strong className="font-medium text-ink-2">{s.guard_fallback}</strong></span>
       <span className="text-muted">识别差异 <strong className="font-medium text-ink-2">{s.asr_gap}</strong></span>
       <span className="text-muted">风格差异 <strong className="font-medium text-ink-2">{s.style_diff}</strong></span>
-      <span className="ml-auto text-meta text-muted">Typeless 历史 {s.typeless_corpus.toLocaleString()}</span>
+      <span className="ml-auto text-meta text-muted">Typeless 库 {s.typeless_corpus.toLocaleString()}</span>
     </div>
   )
 }
+
+const stripSpacePunct = (s: string) => s.replace(/[\s，。！？、；：,.!?;:"'“”‘’（）()【】\[\]—…·-]+/g, '')
 
 function DiffText({ parts, markClass }: { parts: DiffPart[]; markClass: string }) {
   return (
@@ -238,48 +228,297 @@ function DiffText({ parts, markClass }: { parts: DiffPart[]; markClass: string }
   )
 }
 
-function EntryCard({
+function EntryRow({
   entry: e,
   expanded,
   confirmDelete,
+  showLab,
   player,
   onToggleExpand,
   onAskDelete,
   onCancelDelete,
   onConfirmDelete,
+  onOpenCollect,
 }: {
   entry: Entry
   expanded: boolean
   confirmDelete: boolean
+  showLab: boolean
   player: ReturnType<typeof usePlayer>
   onToggleExpand: () => void
   onAskDelete: () => void
   onCancelDelete: () => void
   onConfirmDelete: () => void
+  onOpenCollect: (entry: Entry, origin: HTMLElement | null) => void
 }) {
   const [valleyParts, refParts] = useMemo(() => {
-    if (!e.reference || !e.body) return [null, null] as const
+    if (!showLab || !e.reference || !e.body) return [null, null] as const
     return diffPair(e.body, e.reference)
-  }, [e.body, e.reference])
+  }, [showLab, e.body, e.reference])
 
   const meta = useMemo(() => parseMeta(e.meta_json), [e.meta_json])
+  const otherMeta = useMemo(() => parseMeta(e.other_meta_json), [e.other_meta_json])
   const usage = meta?.deep_usage ?? null
   const imported = e.source === 'typeless'
+  const vTotal = imported ? null : validMs(meta?.total_ms)
+  const vAsr = imported ? null : validMs(meta?.asr_ms)
+  const vPolish = imported ? null : validMs(meta?.polish_ms)
+  const tExact = imported ? null : validMs(meta?.typeless_paste_ms)
+  const tProc = imported ? validMs(meta?.proc_ms) : validMs(otherMeta?.proc_ms)
+  const tMs = tExact ?? tProc
+  const tVer = shortVer(imported ? meta?.app_version : otherMeta?.app_version)
+  const tSourceLabel = tExact !== null ? '实测上屏' : '库推算'
+  const tDiff = vTotal !== null && tMs !== null ? tMs - vTotal : null
+  const vTimingTitle = vTotal !== null
+    ? `山谷总耗时 ${sec(vTotal)}${vAsr !== null || vPolish !== null ? `（识别 ${vAsr !== null ? sec(vAsr) : '—'} · 整理 ${vPolish !== null ? sec(vPolish) : '—'}）` : ''}`
+    : ''
+  const tTimingTitle = tMs !== null
+    ? `Typeless ${tSourceLabel} ${sec(tMs)}${tVer ? ` · ${tVer}` : ''}`
+    : ''
   const audioId = e.other_audio ? (imported ? e.id : e.other ?? '') : ''
   const playing = Boolean(audioId && player.playing === audioId)
+  const canCollect = !imported && Boolean(e.reference) && e.body !== e.reference
+  const styleLabel = meta?.polish_style && meta.polish_style !== 'general' ? POLISH_STYLE_LABEL[meta.polish_style] : ''
+  const appName = shortExe(meta?.focus_app)
 
-  // 双录差异一键收词：只对「山谷 + 已配对的 Typeless 参考稿且两边不同」展示。
-  const [collecting, setCollecting] = useState(false)
+  return (
+    <article className={`item-card px-5 py-4 lg:px-6 ${expanded ? 'is-editing' : ''}`}>
+      <div className="group flex items-start gap-4">
+        <div className="mt-0.5 w-14 shrink-0 text-hint text-ink-2 tabular-nums">
+          <time>{clock(e.started)}</time>
+          <div className="mt-0.5 text-meta text-faint">{length(e.ms)}</div>
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-hint font-semibold text-brand-strong">{imported ? 'Typeless' : '山谷'}</span>
+            <span className="text-meta text-muted">{kinds[e.kind] ?? e.kind}</span>
+            {appName && styleLabel && <Tag tone="green">{appName} · {styleLabel}</Tag>}
+            {!styleLabel && appName && showLab && <Tag>{appName}</Tag>}
+            {showLab && e.verdict && <Tag tone={verdictTone[e.verdict.tag]}>{e.verdict.label}</Tag>}
+            {vTotal !== null && (
+              <span title={vTimingTitle} className="tabular-nums">
+                <Tag tone={showLab && tDiff !== null && tDiff > 100 ? 'green' : 'neutral'}>{sec(vTotal)}</Tag>
+              </span>
+            )}
+            {imported && tMs !== null && (
+              <span title={tTimingTitle} className="tabular-nums">
+                <Tag>{sec(tMs)}</Tag>
+              </span>
+            )}
+            {showLab && usage && (
+              <span title={usageDetail(usage)}>
+                <Tag tone="blue">
+                  {usage.cost_yuan !== null ? yuan(usage.cost_yuan) + ' · ' : ''}{count(usage.prompt + usage.completion)} token
+                </Tag>
+              </span>
+            )}
+
+            <div className="ml-auto flex items-center gap-1.5">
+              {canCollect && (
+                <ActionButton
+                  aria-label="从双录差异收入词典"
+                  title="从双录差异收入词典"
+                  icon={<HugeiconsIcon icon={Add01Icon} />}
+                  onClick={(ev) => onOpenCollect(e, ev.currentTarget)}
+                >
+                  收词
+                </ActionButton>
+              )}
+              {e.body && (
+                <ActionButton
+                  iconOnly
+                  aria-label="复制这条文字"
+                  title="复制这条文字"
+                  icon={<HugeiconsIcon icon={Copy01Icon} />}
+                  onClick={() => copy(e.body)}
+                />
+              )}
+              {audioId && (
+                <ActionButton
+                  iconOnly
+                  aria-label={playing ? '停止' : '播放原音'}
+                  title={playing ? '停止' : '播放 Typeless 原音'}
+                  className={playing || expanded ? '' : 'opacity-75 group-hover:opacity-100'}
+                  icon={<HugeiconsIcon icon={playing ? PauseIcon : PlayIcon} />}
+                  onClick={() => void player.toggle(audioId)}
+                />
+              )}
+              <ActionButton
+                iconOnly
+                aria-label={expanded ? '收起详情' : '展开诊断'}
+                title={expanded ? '收起详情' : '展开诊断'}
+                aria-expanded={expanded}
+                className={expanded ? '' : 'opacity-75 group-hover:opacity-100'}
+                icon={<HugeiconsIcon icon={expanded ? ArrowUp01Icon : ArrowDown01Icon} />}
+                onClick={onToggleExpand}
+              />
+            </div>
+          </div>
+
+          <p className={'select-text mt-2 text-body leading-relaxed whitespace-pre-wrap break-words text-ink ' + (expanded ? '' : 'line-clamp-4')}>
+            {valleyParts ? <DiffText parts={valleyParts} markClass="bg-amber-500/15" /> : e.body || '未生成文字'}
+          </p>
+
+          {showLab && e.other && e.reference && (
+            <div className="well mt-3 px-4 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-meta font-semibold text-ink-2">
+                <span>Typeless 参考</span>
+                {tMs !== null && (
+                  <span title={tTimingTitle} className="font-normal tabular-nums">
+                    <Tag tone={tDiff !== null && tDiff < -100 ? 'amber' : 'neutral'}>
+                      {sec(tMs)}
+                      {tDiff !== null && Math.abs(tDiff) > 100
+                        ? (tDiff > 0 ? ` · 慢 ${sec(tDiff)}` : ` · 快 ${sec(-tDiff)}`)
+                        : tDiff !== null ? ' · 持平' : ''}
+                    </Tag>
+                  </span>
+                )}
+                <div className="ml-auto">
+                  <ActionButton
+                    iconOnly
+                    aria-label="复制参考稿"
+                    title="复制参考稿"
+                    icon={<HugeiconsIcon icon={Copy01Icon} />}
+                    onClick={() => copy(e.reference!)}
+                  />
+                </div>
+              </div>
+              <p className={'select-text mt-1 text-body leading-relaxed whitespace-pre-wrap break-words ' + (expanded ? '' : 'line-clamp-3')}>
+                {refParts ? <DiffText parts={refParts} markClass="bg-brand-soft" /> : e.reference}
+              </p>
+            </div>
+          )}
+
+          {/* 展开详情：按需挂载，清晰分为「识别原话」「处理摘要」「底层参数」三层，不再平铺调试噪音 */}
+          {expanded && (
+            <div className="rise-in mt-3 space-y-3 border-t border-line pt-3">
+              {/* 1. 原话与退回对照（仅当存在实质文字差异时展示，避免原始识别与词典处理后逐字重复） */}
+              {(e.raw && stripSpacePunct(e.raw) !== stripSpacePunct(e.body)) && (
+                <div className="well space-y-2 px-4 py-3">
+                  <div>
+                    <div className="mb-1 text-meta font-semibold text-muted">识别原话</div>
+                    <p className="select-text text-hint leading-relaxed whitespace-pre-wrap break-words text-ink-2">{e.raw}</p>
+                  </div>
+                  {e.draft && stripSpacePunct(e.draft) !== stripSpacePunct(e.raw) && stripSpacePunct(e.draft) !== stripSpacePunct(e.body) && (
+                    <div className="border-t border-line pt-2">
+                      <div className="mb-1 text-meta font-semibold text-muted">词典纠错后</div>
+                      <p className="select-text text-hint leading-relaxed whitespace-pre-wrap break-words text-ink-2">{e.draft}</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {meta?.guard_reasons && meta.guard_reasons.length > 0 && (
+                <div className="well border border-danger/25 px-4 py-2.5 text-hint text-danger">
+                  <span className="font-semibold">护栏拦截：</span>
+                  {meta.guard_reasons.join('；')}
+                  {meta.polish_chunks?.some(c => c.used_fallback && c.model_out) && (
+                    <p className="select-text mt-1.5 text-meta whitespace-pre-wrap break-words text-ink-2">
+                      退回前输出：{meta.polish_chunks.filter(c => c.used_fallback && c.model_out).map(c => c.model_out).join('')}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* 2. 结构化处理摘要 */}
+              <div className="space-y-1.5 text-meta text-muted tabular-nums">
+                {(vTotal !== null || tMs !== null) && (
+                  <div className="select-text">
+                    <span className="font-medium text-ink-2">耗时</span>
+                    <span className="mx-1.5 text-faint">·</span>
+                    {vTotal !== null && vTimingTitle}
+                    {vTotal !== null && tMs !== null && ' · '}
+                    {tMs !== null && tTimingTitle}
+                  </div>
+                )}
+                {usage && (
+                  <div className="select-text">
+                    <span className="font-medium text-ink-2">DeepSeek</span>
+                    <span className="mx-1.5 text-faint">·</span>
+                    {usageDetail(usage)}
+                    {usage.cost_yuan !== null && <> · 约 {yuan(usage.cost_yuan)}</>}
+                  </div>
+                )}
+                {meta?.terms_hit && meta.terms_hit.length > 0 && (
+                  <div className="select-text">
+                    <span className="font-medium text-ink-2">词典命中</span>
+                    <span className="mx-1.5 text-faint">·</span>
+                    {meta.terms_hit.join('、')}
+                  </div>
+                )}
+                {meta?.terms_candidates && meta.terms_candidates.length > 0 && (
+                  <div className="select-text">
+                    <span className="font-medium text-ink-2">音近候选</span>
+                    <span className="mx-1.5 text-faint">·</span>
+                    {meta.terms_candidates.join('、')}
+                  </div>
+                )}
+                {meta?.screen_terms && meta.screen_terms.length > 0 && (
+                  <div className="select-text">
+                    <span className="font-medium text-ink-2">屏幕词</span>
+                    <span className="mx-1.5 text-faint">·</span>
+                    {meta.screen_terms.join('、')}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. 底部操作栏 + 低调技术角标 */}
+              <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2.5">
+                {meta && (
+                  <span className="mr-auto truncate text-meta text-faint tabular-nums">
+                    {[
+                      meta.focus_app,
+                      typeof meta.gain_db === 'number' ? `增益 +${meta.gain_db.toFixed(1)} dB` : '',
+                      meta.segments && meta.segments.length > 1 ? `${meta.segments.length} 段` : '',
+                      meta.esc_raw ? 'Esc 用原文' : '',
+                      meta.prompt_ver,
+                      meta.app_rev,
+                    ].filter(Boolean).join(' · ')}
+                  </span>
+                )}
+                {confirmDelete ? (
+                  <>
+                    <span className="text-hint text-ink-2">从山谷删除这条记录？</span>
+                    <ActionButton onClick={onCancelDelete}>取消</ActionButton>
+                    <ActionButton tone="danger" onClick={onConfirmDelete}>确认删除</ActionButton>
+                  </>
+                ) : (
+                  <>
+                    {audioId && (
+                      <ActionButton onClick={() => download(audioId)} icon={<HugeiconsIcon icon={Download04Icon} />}>
+                        下载原音
+                      </ActionButton>
+                    )}
+                    <ActionButton onClick={onAskDelete} icon={<HugeiconsIcon icon={Delete02Icon} />}>
+                      删除
+                    </ActionButton>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </article>
+  )
+}
+
+function CollectDialog({
+  entry,
+  origin,
+  onClose,
+}: {
+  entry: Entry
+  origin: HTMLElement | null
+  onClose: () => void
+}) {
+  const candidates = useMemo(() => learnCandidates(entry.raw || entry.body, entry.reference || ''), [entry.raw, entry.body, entry.reference])
   const [wrong, setWrong] = useState('')
   const [right, setRight] = useState('')
   const [saving, setSaving] = useState(false)
-  const canCollect = !imported && Boolean(e.reference) && e.body !== e.reference
-  const candidates = useMemo(
-    () => (canCollect ? learnCandidates(e.raw || e.body, e.reference || '') : []),
-    [canCollect, e.raw, e.body, e.reference],
-  )
 
-  const submitCollect = async (ev: FormEvent) => {
+  const submit = async (ev: FormEvent) => {
     ev.preventDefault()
     const r = right.trim()
     const w = wrong.trim()
@@ -291,9 +530,7 @@ function EntryCard({
         id: 'learn-decision',
         ...(w ? { action: { label: '撤销', onAction: () => { void invoke('undo_learned', { wrong: w, right: r }).catch(warn) } } } : {}),
       })
-      setWrong('')
-      setRight('')
-      setCollecting(false)
+      onClose()
     } catch (err) {
       warn(err)
     } finally {
@@ -302,281 +539,244 @@ function EntryCard({
   }
 
   return (
-    <div className="flex items-start gap-4 border-b border-line py-3.5">
-      <div className="mt-1 w-14 shrink-0 text-hint text-ink-2 tabular-nums">
-        <time>{clock(e.started)}</time>
-        <div className="mt-0.5 text-meta text-muted">{length(e.ms)}</div>
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-hint font-semibold text-brand-strong">{imported ? 'Typeless' : '山谷'}</span>
-          <span className="text-meta text-muted">{kinds[e.kind] ?? e.kind}</span>
-          {e.verdict && <Tag tone={verdictTone[e.verdict.tag]}>{e.verdict.label}</Tag>}
-          {!imported && !e.other && <Tag>未配对</Tag>}
-          {usage && (
-            <span title={usageDetail(usage)}>
-              <Tag tone="blue">
-                {usage.cost_yuan !== null ? yuan(usage.cost_yuan) + ' · ' : ''}{count(usage.prompt + usage.completion)} token
-              </Tag>
-            </span>
-          )}
-          <div className="ml-auto flex items-center gap-1.5">
-            {canCollect && (
-              <CardButton
-                className="!h-8 !px-2.5 !text-hint"
-                material="tinted"
-                aria-label="从双录差异收入词典"
-                title="从双录差异收入词典"
-                aria-expanded={collecting}
-                onClick={() => setCollecting(!collecting)}
-              >
-                <HugeiconsIcon icon={Add01Icon} />
-                收词
-              </CardButton>
-            )}
-            {e.body && (
-              <CardButton className={iconStyle} material="tinted" aria-label="复制这条文字" title="复制这条文字" onClick={() => copy(e.body)}>
-                <HugeiconsIcon icon={Copy01Icon} />
-              </CardButton>
-            )}
-            {audioId && (
-              <CardButton
-                className={iconStyle}
-                material="tinted"
-                aria-label={playing ? '停止' : '播放原音'}
-                title={playing ? '停止' : '播放 Typeless 原音'}
-                onClick={() => void player.toggle(audioId)}
-              >
-                <HugeiconsIcon icon={playing ? PauseIcon : PlayIcon} />
-              </CardButton>
-            )}
-            <CardButton
-              material="tinted"
-              className={iconStyle}
-              aria-label={expanded ? '收起详情' : '展开诊断'}
-              title={expanded ? '收起详情' : '展开诊断'}
-              aria-expanded={expanded}
-              onClick={onToggleExpand}
-            >
-              <HugeiconsIcon icon={expanded ? ArrowUp01Icon : ArrowDown01Icon} />
-            </CardButton>
+    <ModalDialog labelledby="collect-term-title" maxWidth={540} origin={origin} onClose={onClose}>
+      <form className="space-y-4 p-1.5" onSubmit={(ev) => void submit(ev)}>
+        <div className="flex items-start gap-3">
+          <span className="inline-grid size-9 shrink-0 place-items-center rounded-2xl bg-brand-soft text-brand-strong">
+            <HugeiconsIcon icon={Add01Icon} size={18} />
+          </span>
+          <div className="min-w-0">
+            <h3 id="collect-term-title" className="text-section font-semibold text-ink">从双录差异收入词典</h3>
+            <p className="mt-0.5 text-meta text-muted">选中下方错词片段或手动调整，保存后下次自动纠正</p>
           </div>
         </div>
 
-        <p className={'select-text mt-1.5 text-body leading-relaxed whitespace-pre-wrap break-words ' + (expanded ? '' : 'line-clamp-3')}>
-          {valleyParts ? <DiffText parts={valleyParts} markClass="bg-rose-500/15" /> : e.body || '未生成文字'}
-        </p>
-
-        {e.other && e.reference && (
-          <div className="well mt-2.5 px-4 py-2.5">
-            <div className="flex items-center gap-2 text-meta font-semibold text-ink-2">
-              <span className="mr-auto">Typeless 参考</span>
-              <CardButton className={iconStyle} material="tinted" aria-label="复制参考稿" title="复制参考稿" onClick={() => copy(e.reference!)}>
-                <HugeiconsIcon icon={Copy01Icon} />
-              </CardButton>
-            </div>
-            <p className={'select-text mt-1 text-body leading-relaxed whitespace-pre-wrap break-words ' + (expanded ? '' : 'line-clamp-3')}>
-              {refParts ? <DiffText parts={refParts} markClass="bg-brand-soft" /> : e.reference}
-            </p>
-          </div>
-        )}
-
-        {collecting && (
-          <form className="well mt-2.5 flex flex-wrap items-center gap-2 px-4 py-3" onSubmit={(ev) => void submitCollect(ev)}>
-            {candidates.length > 0 && (
-              <div className="flex w-full flex-wrap items-center gap-1.5">
-                <span className="text-meta text-muted">差异片段</span>
-                {candidates.map((c, i) => (
-                  <CardButton
+        {candidates.length > 0 ? (
+          <div className="space-y-2">
+            <div className="text-meta font-medium text-muted">点选检测到的替词片段</div>
+            <div className="flex flex-wrap gap-2">
+              {candidates.map((c, i) => {
+                const picked = wrong === c.wrong && right === c.right
+                return (
+                  <button
                     key={i}
                     type="button"
-                    size="sm"
-                    className="!h-7 !px-2.5 !text-hint !font-normal"
-                    title={`填入：${c.wrong} → ${c.right}`}
                     onClick={() => { setWrong(c.wrong); setRight(c.right) }}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-hint transition-all active:scale-95 ${
+                      picked
+                        ? 'border-brand/50 bg-brand-soft shadow-xs'
+                        : 'border-line bg-surface hover:border-brand/35 hover:bg-brand-soft/45'
+                    }`}
                   >
-                    <span className="text-muted line-through">{c.wrong}</span>
-                    <span className="text-faint">→</span>
-                    <span className="font-semibold">{c.right}</span>
-                  </CardButton>
-                ))}
-              </div>
-            )}
-            <GlassInput
-              className="glass-fallback min-w-36 flex-1 w-auto !shrink"
-              inputClassName="text-label"
-              size="md"
-              clearLabel="清空"
-              aria-label="标准写法"
-              placeholder="标准写法"
-              value={right}
-              maxLength={80}
-              onValueChange={setRight}
-            />
-            <GlassInput
-              className="glass-fallback min-w-36 flex-1 w-auto !shrink"
-              inputClassName="text-label"
-              size="md"
-              clearLabel="清空"
-              aria-label="听成了什么"
-              placeholder="听成了什么（可选）"
-              value={wrong}
-              maxLength={80}
-              onValueChange={setWrong}
-            />
-            <CardButton type="submit" size="sm" disabled={!right.trim() || saving}>收入</CardButton>
-            <CardButton type="button" size="sm" onClick={() => { setCollecting(false); setWrong(''); setRight('') }}>取消</CardButton>
-          </form>
-        )}
-
-        {expanded && (
-          <div className="mt-3 space-y-2.5 border-t border-line pt-3">
-            {usage && (
-              <div className="select-text text-hint text-ink-2">
-                <span className="font-semibold text-muted">DeepSeek 用量：</span>
-                {usageDetail(usage)}
-                {usage.cost_yuan !== null && <> · 约 {yuan(usage.cost_yuan)}</>}
-              </div>
-            )}
-            {meta && (
-              <div className="flex flex-wrap gap-1.5">
-                {meta.app_rev && <Tag>{meta.app_rev}</Tag>}
-                {meta.prompt_ver && <Tag>{meta.prompt_ver}</Tag>}
-                {meta.focus_app && <Tag>{meta.focus_app}</Tag>}
-                {typeof meta.gain_db === 'number' && <Tag>增益 +{meta.gain_db.toFixed(1)} dB</Tag>}
-                {meta.segments && meta.segments.length > 0 && <Tag>{meta.segments.length} 段</Tag>}
-                {meta.esc_raw && <Tag tone="amber">Esc 用原文</Tag>}
-              </div>
-            )}
-            {meta?.terms_hit && meta.terms_hit.length > 0 && (
-              <div className="select-text text-hint text-ink-2">
-                <span className="font-semibold text-muted">词典命中：</span>
-                {meta.terms_hit.join('、')}
-              </div>
-            )}
-            {meta?.terms_candidates && meta.terms_candidates.length > 0 && (
-              <div className="select-text text-hint text-ink-2">
-                <span className="font-semibold text-muted">音近候选：</span>
-                {meta.terms_candidates.join('、')}
-              </div>
-            )}
-            {meta?.screen_terms && meta.screen_terms.length > 0 && (
-              <div className="select-text text-hint text-ink-2">
-                <span className="font-semibold text-muted">注入屏幕词：</span>
-                {meta.screen_terms.join('、')}
-              </div>
-            )}
-            {meta?.guard_reasons && meta.guard_reasons.length > 0 && (
-              <div className="select-text text-hint text-danger">
-                <span className="font-semibold">护栏拦截：</span>
-                {meta.guard_reasons.join('；')}
-              </div>
-            )}
-            {meta?.polish_chunks?.some(c => c.used_fallback && c.model_out) && (
-              <div className="select-text text-body whitespace-pre-wrap break-words">
-                <h4 className="mb-1 text-hint font-semibold text-muted">退回前的模型输出</h4>
-                {meta.polish_chunks.filter(c => c.used_fallback && c.model_out).map(c => c.model_out).join('')}
-              </div>
-            )}
-            {e.raw && (
-              <div className="select-text text-body whitespace-pre-wrap break-words">
-                <h4 className="mb-1 text-hint font-semibold text-muted">原始识别</h4>
-                {e.raw}
-              </div>
-            )}
-            {e.draft && e.draft !== e.body && e.draft !== e.raw && (
-              <div className="select-text text-body whitespace-pre-wrap break-words">
-                <h4 className="mb-1 text-hint font-semibold text-muted">词典处理后</h4>
-                {e.draft}
-              </div>
-            )}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {confirmDelete ? (
-                <>
-                  <span className="text-hint">从山谷删除这条记录？</span>
-                  <CardButton onClick={onCancelDelete}>取消</CardButton>
-                  <CardButton className="text-danger" onClick={onConfirmDelete}>确认删除</CardButton>
-                </>
-              ) : (
-                <>
-                  {audioId && (
-                    <CardButton onClick={() => download(audioId)} icon={<HugeiconsIcon icon={Download04Icon} />}>
-                      下载原音
-                    </CardButton>
-                  )}
-                  <CardButton className="ml-auto" onClick={onAskDelete} icon={<HugeiconsIcon icon={Delete02Icon} />}>
-                    删除
-                  </CardButton>
-                </>
-              )}
+                    <span className="rounded-md bg-ink/[0.06] px-1.5 py-0.5 text-meta text-muted line-through decoration-amber-600/70 dark:decoration-amber-400/70">
+                      {c.wrong}
+                    </span>
+                    <HugeiconsIcon icon={ArrowRight01Icon} size={13} className="text-faint" />
+                    <span className="rounded-md bg-brand-soft px-1.5 py-0.5 text-meta font-semibold text-brand-strong">
+                      {c.right}
+                    </span>
+                  </button>
+                )
+              })}
             </div>
           </div>
+        ) : (
+          <div className="well grid gap-2.5 p-3 text-meta sm:grid-cols-2">
+            <div className="min-w-0">
+              <div className="mb-1 font-medium text-muted">山谷原话</div>
+              <p className="select-text line-clamp-3 leading-relaxed text-ink-2">{entry.raw || entry.body}</p>
+            </div>
+            {entry.reference && (
+              <div className="min-w-0 border-t border-line pt-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-3">
+                <div className="mb-1 font-medium text-muted">Typeless 参考</div>
+                <p className="select-text line-clamp-3 leading-relaxed text-ink-2">{entry.reference}</p>
+              </div>
+            )}
+          </div>
         )}
-      </div>
-    </div>
+
+        <div className="well p-4">
+          <div className="grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+            <div>
+              <label className="mb-1.5 flex items-center gap-1.5 text-hint font-medium text-ink-2">
+                <span className="size-1.5 rounded-full bg-amber-500/80" />
+                听成了什么（可选）
+              </label>
+              <TextInput
+                placeholder="如 三股脉络"
+                value={wrong}
+                maxLength={80}
+                onValueChange={setWrong}
+              />
+            </div>
+
+            <div className="hidden pb-2 sm:flex">
+              <span className="inline-grid size-7 place-items-center rounded-full bg-brand-soft text-brand-strong">
+                <HugeiconsIcon icon={ArrowRight01Icon} size={15} />
+              </span>
+            </div>
+
+            <div>
+              <label className="mb-1.5 flex items-center gap-1.5 text-hint font-medium text-ink-2">
+                <span className="size-1.5 rounded-full bg-brand" />
+                标准写法
+              </label>
+              <TextInput
+                placeholder="如 山谷 Valley"
+                value={right}
+                maxLength={80}
+                onValueChange={setRight}
+                autoFocus
+              />
+            </div>
+          </div>
+
+          {right.trim() && (
+            <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-2.5 text-meta text-muted">
+              <span>生效规则</span>
+              {wrong.trim() ? (
+                <>
+                  <span className="rounded-md bg-ink/[0.06] px-2 py-0.5 text-muted line-through decoration-amber-600/70 dark:decoration-amber-400/70">
+                    {wrong.trim()}
+                  </span>
+                  <HugeiconsIcon icon={ArrowRight01Icon} size={13} className="text-brand" />
+                </>
+              ) : null}
+              <span className="rounded-md bg-brand-soft px-2 py-0.5 font-semibold text-brand-strong">
+                {right.trim()}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex justify-end gap-2 pt-1">
+          <ActionButton onClick={onClose}>取消</ActionButton>
+          <ActionButton type="submit" tone="primary" disabled={!right.trim() || saving}>
+            {saving ? '保存中…' : '收入词典'}
+          </ActionButton>
+        </div>
+      </form>
+    </ModalDialog>
   )
 }
 
-export function History({ back }: { back: () => void }) {
-  const [filter, setFilter] = useState<(typeof filters)[number]['value']>('valley')
+export function History({ live = true }: { live?: boolean }) {
+  const [labOpen, setLabOpen] = useStored<boolean>('history.labOpen', false)
+  const [labFilter, setLabFilter] = useState<HistoryFilter>('valley')
   const [query, setQuery] = useState('')
-  const [page, setPage] = useState(0)
-  const [data, setData] = useState<Page>()
+  const [items, setItems] = useState<Entry[]>([])
+  const [total, setTotal] = useState(0)
+  const [summary, setSummary] = useState<Summary | null>(null)
+  const [warning, setWarning] = useState<string | null>(null)
   const [error, setError] = useState('')
-  const [open, setOpen] = useState('')
-  const [confirm, setConfirm] = useState('')
-  const [settings, setSettings] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [nextPage, setNextPage] = useState(0)
+  const [openId, setOpenId] = useState('')
+  const [confirmId, setConfirmId] = useState('')
+  const [collecting, setCollecting] = useState<{ entry: Entry; origin: HTMLElement | null } | null>(null)
   const [revision, setRevision] = useState(0)
-  const scroll = useRef<HTMLDivElement>(null)
+  const sentinelRef = useRef<HTMLDivElement | null>(null)
+  const reqIdRef = useRef(0)
   const player = usePlayer()
-  const refresh = () => setRevision(n => n + 1)
+  const { stop: stopPlayer } = player
+
+  useEffect(() => {
+    if (!live) stopPlayer()
+  }, [live, stopPlayer])
+
+  const activeFilter: HistoryFilter = labOpen ? labFilter : 'valley'
+  const hasMore = items.length < total
 
   useEffect(() => {
     if (!isTauri()) return
-    const off = listen('history-changed', refresh)
+    const off = listen('history-changed', () => setRevision(n => n + 1))
     return () => { void off.then(fn => fn()) }
   }, [])
 
-  useEffect(() => {
-    setOpen('')
-    setConfirm('')
-    player.stop()
-    scroll.current?.scrollTo(0, 0)
-  }, [page, filter, query])
-
+  // 筛选条件、搜索词或数据版本变化时刷新首批（保留清爽滚动，避免多页状态错乱）
   useEffect(() => {
     if (!isTauri()) {
       setError('请在山谷桌面端查看本机历史')
       return
     }
-    let live = true
+    const myReq = ++reqIdRef.current
+    stopPlayer()
+    setOpenId('')
+    setConfirmId('')
     const timer = setTimeout(() => {
-      invoke<Page>('history_page', { filter, page, query })
-        .then(result => {
-          if (!live) return
-          if (!result.items.length && page > 0) {
-            setPage(page - 1)
-            return
-          }
-          setData(result)
+      setLoading(true)
+      invoke<Page>('history_page', { filter: activeFilter, page: 0, query, limit: BATCH_SIZE })
+        .then(res => {
+          if (myReq !== reqIdRef.current) return
+          setItems(res.items)
+          setTotal(res.total)
+          setSummary(res.summary)
+          setWarning(res.warning)
+          setNextPage(1)
           setError('')
         })
-        .catch(e => { if (live) setError(String(e)) })
+        .catch(e => { if (myReq === reqIdRef.current) setError(String(e)) })
+        .finally(() => { if (myReq === reqIdRef.current) setLoading(false) })
     }, query ? 160 : 0)
-    return () => {
-      live = false
-      clearTimeout(timer)
+    return () => clearTimeout(timer)
+  }, [activeFilter, query, revision, stopPlayer])
+
+  const loadMore = useCallback(() => {
+    if (!isTauri() || loading || loadingMore || !hasMore) return
+    const myReq = reqIdRef.current
+    setLoadingMore(true)
+    invoke<Page>('history_page', { filter: activeFilter, page: nextPage, query, limit: BATCH_SIZE })
+      .then(res => {
+        if (myReq !== reqIdRef.current) return
+        setItems(prev => {
+          const seen = new Set(prev.map(x => x.id))
+          return [...prev, ...res.items.filter(x => !seen.has(x.id))]
+        })
+        setTotal(res.total)
+        setSummary(res.summary)
+        setWarning(res.warning)
+        setNextPage(p => p + 1)
+      })
+      .catch(e => { if (myReq === reqIdRef.current) warn(e) })
+      .finally(() => { if (myReq === reqIdRef.current) setLoadingMore(false) })
+  }, [activeFilter, hasMore, loading, loadingMore, nextPage, query])
+
+  // IntersectionObserver 自动触底续载
+  useEffect(() => {
+    const el = sentinelRef.current
+    if (!el || !hasMore || loading) return
+    const scrollRoot = el.closest('.page-layer')
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some(e => e.isIntersecting)) loadMore()
+      },
+      { root: scrollRoot, rootMargin: '260px 0px' },
+    )
+    io.observe(el)
+    return () => io.disconnect()
+  }, [hasMore, loadMore, loading, items.length])
+
+  // 按日分组为独立 Bento 卡片
+  const groups = useMemo(() => {
+    const out: Array<{ key: string; label: string; rows: Entry[] }> = []
+    for (const row of items) {
+      const k = dayKey(row.started)
+      const last = out[out.length - 1]
+      if (last && last.key === k) last.rows.push(row)
+      else out.push({ key: k, label: dayLabel(row.started), rows: [row] })
     }
-  }, [page, filter, query, revision])
+    return out
+  }, [items])
 
   const sync = async () => {
     try {
-      const count = await invoke<number>('history_sync')
-      toast(count ? '已同步 ' + count + ' 条 Typeless 记录' : 'Typeless 记录已是最新')
-      setFilter('typeless')
+      const n = await invoke<number>('history_sync')
+      toast(n ? '已同步 ' + n + ' 条 Typeless 记录' : 'Typeless 记录已是最新')
+      setLabOpen(true)
+      setLabFilter('typeless')
       setQuery('')
-      setPage(0)
-      refresh()
+      setRevision(r => r + 1)
     } catch (e) { warn(e) }
   }
 
@@ -591,106 +791,156 @@ export function History({ back }: { back: () => void }) {
     try {
       await invoke('history_delete', { id })
       player.stop()
-      setConfirm('')
-      setOpen('')
-      refresh()
+      setConfirmId('')
+      setOpenId('')
+      setItems(prev => prev.filter(x => x.id !== id))
+      setTotal(t => Math.max(0, t - 1))
     } catch (e) { warn(e) }
   }
 
-  const pages = Math.max(1, Math.ceil((data?.total ?? 0) / 12))
+  const labFilterItems = useMemo<SegmentItem<HistoryFilter>[]>(() => {
+    const pairsN = summary?.total_pairs ?? 0
+    const issuesN = summary ? summary.polish_drift + summary.guard_fallback + summary.asr_gap : 0
+    return [
+      { value: 'valley', label: '山谷全部', short: '山谷' },
+      { value: 'typeless', label: 'Typeless' },
+      { value: 'pairs', label: pairsN ? `双录 ${pairsN}` : '双录对照', short: '双录' },
+      { value: 'issues', label: issuesN ? `需关注 ${issuesN}` : '需关注', short: '需关注' },
+    ]
+  }, [summary])
 
   return (
-    <section className="card mx-auto my-5 flex min-h-0 w-[min(1060px,95%)] flex-1 flex-col px-5 py-4 lg:px-8 lg:py-6">
-      <header className="mb-3 flex flex-wrap items-center gap-2">
-        <CardButton className="!size-8 !px-0" aria-label="返回听写" onClick={back}>
-          <HugeiconsIcon icon={ArrowLeft02Icon} />
-        </CardButton>
-        <h2 className="ml-1 text-section font-semibold">历史记录</h2>
-        <Help title="历史记录">{HISTORY_HELP}</Help>
-        <div className="ml-auto flex flex-wrap gap-2">
-          <CardButton onClick={() => void copyBrief()} icon={<HugeiconsIcon icon={Copy01Icon} />}>
-            复制给 Agent
-          </CardButton>
-          <CardButton onClick={() => void sync()} icon={<HugeiconsIcon icon={RefreshIcon} />}>
-            同步 Typeless
-          </CardButton>
-          <CardButton onClick={() => setSettings(!settings)} aria-expanded={settings}>
-            {settings ? '收起设置' : '记录设置'}
-          </CardButton>
+    <div className="bento-stage flex flex-col gap-4">
+      {/* 单行清爽悬浮工具栏 */}
+      <header className="flex flex-wrap items-center gap-2.5 px-1">
+        <h2 className="text-section font-semibold text-ink">历史</h2>
+        <Help title="历史">{HISTORY_HELP}</Help>
+        <Tag>{total.toLocaleString()} 条</Tag>
+
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <TextInput
+            className="w-56"
+            size="sm"
+            start={<HugeiconsIcon icon={Search01Icon} />}
+            aria-label="搜索历史"
+            placeholder="搜索文字"
+            value={query}
+            onValueChange={setQuery}
+          />
+          <ActionButton
+            tone={labOpen ? 'primary' : 'default'}
+            icon={<HugeiconsIcon icon={FilterIcon} />}
+            onClick={() => setLabOpen(v => !v)}
+          >
+            双录实验室
+          </ActionButton>
         </div>
       </header>
 
-      {settings && <Preferences />}
-      {data?.summary && (
-        <SummaryBar
-          s={data.summary}
-          onPickIssues={() => { setFilter('issues'); setPage(0) }}
-        />
+      {/* 双录实验室抽屉：单一筛选条，按需挂载零重排 */}
+      {labOpen && (
+        <div className="card rise-in space-y-3 px-5 py-4">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <SegmentTrack
+              variant="inset"
+              compact
+              ariaLabel="历史视角"
+              items={labFilterItems}
+              value={labFilter}
+              onChange={setLabFilter}
+            />
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <ActionButton onClick={() => void copyBrief()} icon={<HugeiconsIcon icon={Copy01Icon} />}>
+                复制给 Agent
+              </ActionButton>
+              <ActionButton onClick={() => void sync()} icon={<HugeiconsIcon icon={RefreshIcon} />}>
+                同步 Typeless
+              </ActionButton>
+            </div>
+          </div>
+          {summary && <SummaryBar s={summary} />}
+        </div>
       )}
 
-      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <CardTabs
-          size="sm"
-          aria-label="历史视角"
-          options={filters}
-          value={filter}
-          onValueChange={v => { setFilter(v as (typeof filters)[number]['value']); setPage(0) }}
-        />
-        <GlassInput
-          className="w-48"
-          size="sm"
-          start={<HugeiconsIcon icon={Search01Icon} />}
-          aria-label="搜索历史"
-          placeholder="搜索文字"
-          clearLabel="清空"
-          value={query}
-          onValueChange={v => { setQuery(v); setPage(0) }}
-        />
-      </div>
-
-      {(error || data?.warning) && (
-        <p role="alert" className="py-2 text-hint text-danger">{error || data?.warning}</p>
+      {(error || warning) && (
+        <div role="alert" className="card px-5 py-3 text-hint text-danger">
+          {error || warning}
+        </div>
       )}
 
-      <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto pr-2">
-        {!error && !data?.items.length && (
-          <div className="flex h-full items-center justify-center text-body text-muted">
-            {!data
-              ? '正在读取…'
+      {/* 按日分组 Bento 卡片流 */}
+      {!error && !items.length && (
+        <div className="card px-6 py-10">
+          <Empty>
+            {loading
+              ? '正在读取历史记录…'
               : query
                 ? '没有匹配的记录'
-                : filter === 'issues'
+                : activeFilter === 'issues'
                   ? '近期双录里没有需要关注的异常差异'
-                  : filter === 'pairs'
-                    ? '在「设置 → Typeless 协同」开启跟录后，共用说话键录制并等待配对'
-                    : filter === 'typeless' ? '点「同步 Typeless」导入这台电脑上的听写历史' : '还没有山谷听写记录'}
-          </div>
-        )}
-        {data?.items.map((e, i, rows) => (
-          <article key={e.id}>
-            {(!i || day(rows[i - 1].started) !== day(e.started)) && (
-              <h3 className="mt-3 mb-1 text-hint font-semibold text-muted">{day(e.started)}</h3>
-            )}
-            <EntryCard
-              entry={e}
-              expanded={open === e.id}
-              confirmDelete={confirm === e.id}
-              player={player}
-              onToggleExpand={() => { setOpen(open === e.id ? '' : e.id); setConfirm('') }}
-              onAskDelete={() => setConfirm(e.id)}
-              onCancelDelete={() => setConfirm('')}
-              onConfirmDelete={() => void remove(e.id)}
-            />
-          </article>
+                  : activeFilter === 'pairs'
+                    ? '在「设置 → 系统与关于 → Typeless 协同」开启跟录后，共用说话键录制并等待配对'
+                    : activeFilter === 'typeless'
+                      ? '点「同步 Typeless」导入这台电脑上的听写历史'
+                      : '还没有山谷听写记录'}
+          </Empty>
+        </div>
+      )}
+
+      <div className="space-y-6">
+        {groups.map((g, gi) => (
+          <section
+            key={g.key}
+            className="stagger-in space-y-2.5"
+            style={{ '--i': Math.min(gi, 6) } as React.CSSProperties}
+          >
+            <header className="flex items-center gap-2.5 px-1.5">
+              <h3 className="text-hint font-semibold text-ink-2">{g.label}</h3>
+              <span className="inline-flex h-5 items-center rounded-full bg-ink/[0.07] px-2 text-meta font-medium text-muted tabular-nums">
+                {g.rows.length} 条
+              </span>
+            </header>
+            <div className="space-y-2.5">
+              {g.rows.map(e => (
+                <EntryRow
+                  key={e.id}
+                  entry={e}
+                  expanded={openId === e.id}
+                  confirmDelete={confirmId === e.id}
+                  showLab={labOpen}
+                  player={player}
+                  onToggleExpand={() => { setOpenId(openId === e.id ? '' : e.id); setConfirmId('') }}
+                  onAskDelete={() => setConfirmId(e.id)}
+                  onCancelDelete={() => setConfirmId('')}
+                  onConfirmDelete={() => void remove(e.id)}
+                  onOpenCollect={(entry, origin) => setCollecting({ entry, origin })}
+                />
+              ))}
+            </div>
+          </section>
         ))}
       </div>
 
-      <footer className="mt-3 flex items-center gap-3 text-hint text-muted tabular-nums">
-        <span className="mr-auto">共 {data?.total.toLocaleString() ?? '…'} 条</span>
-        <CardButton disabled={!page} onClick={() => setPage(page - 1)}>上一页</CardButton>
-        {page + 1} / {pages}
-        <CardButton disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>下一页</CardButton>
-      </footer>
-    </section>
+      {/* 流式续载哨兵 */}
+      {items.length > 0 && (
+        <div ref={sentinelRef} className="flex items-center justify-center py-4 text-hint text-muted tabular-nums">
+          {hasMore ? (
+            <ActionButton tone="quiet" disabled={loadingMore} onClick={loadMore}>
+              {loadingMore ? '正在加载更多…' : `继续加载（已显示 ${items.length} / ${total.toLocaleString()} 条）`}
+            </ActionButton>
+          ) : (
+            <span>已显示全部 {total.toLocaleString()} 条记录</span>
+          )}
+        </div>
+      )}
+
+      {collecting && (
+        <CollectDialog
+          entry={collecting.entry}
+          origin={collecting.origin}
+          onClose={() => setCollecting(null)}
+        />
+      )}
+    </div>
   )
 }

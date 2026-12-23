@@ -231,3 +231,68 @@ fn insights_sum_deep_usage_per_local_day() -> Result<()> {
     assert!((d.cost - 0.0014).abs() < 1e-12);
     Ok(())
 }
+
+#[test]
+fn latency_insights_and_typeless_meta_compare_fairly() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "valley-lat-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+    ));
+    std::fs::create_dir_all(&root)?;
+    let src_path = root.join("typeless.db");
+    let src = Connection::open(&src_path)?;
+    // 3 条不同时长：短句(4s，处理 1.8s)、中段(20s，处理 3.2s)、长段(40s，处理 7.5s)，外加 1 条云端事后改写时间戳（应忽略 proc_ms）
+    src.execute_batch(
+        "CREATE TABLE history_v2(id,user_id,mode,refined_text,duration,created_at,updated_at,app_version,audio_local_path,status);
+        INSERT INTO history_v2 VALUES('11111111-1111-1111-1111-111111111111','me','voice_transcript','短句',4.0,'2026-12-23T02:00:00.000Z','2026-12-23T02:00:05.800Z','win_2.17.0','','completed');
+        INSERT INTO history_v2 VALUES('22222222-2222-2222-2222-222222222222','me','voice_transcript','中段',20.0,'2026-12-23T02:01:00.000Z','2026-12-23T02:01:23.200Z','win_2.17.0','','completed');
+        INSERT INTO history_v2 VALUES('33333333-3333-3333-3333-333333333333','me','voice_transcript','长段',40.0,'2026-12-23T02:02:00.000Z','2026-12-23T02:02:47.500Z','win_2.17.0','','completed');
+        INSERT INTO history_v2 VALUES('44444444-4444-4444-4444-444444444444','me','voice_transcript','异常',5.0,'2026-12-23T02:03:00.000Z','2026-12-23T03:03:00.000Z','win_2.17.0','','completed');",
+    )?;
+
+    let mut db = open(Path::new(":memory:"))?;
+    assert_eq!(typeless::import(&mut db, &root, true)?, 4);
+    let base_ms: i64 = 1_797_991_200_000; // 2026-12-23T02:00:00Z
+    // 先测试 Typeless 比山谷先到：attach_typeless_paste_ms 暂存，insert 时自动合并进 meta_json
+    assert!(!attach_typeless_paste_ms(&mut db, base_ms, 950)?);
+    insert(&mut db, Dictation {
+        started: base_ms, ms: 4000, mode: "deep".into(), raw: "短句".into(), draft: "短句".into(), text: "短句".into(),
+        meta_json: r#"{"total_ms":1100,"asr_ms":300,"polish_ms":700}"#.into(),
+    })?;
+    // 中段：山谷快（1.5s vs DB 3.2s）
+    insert(&mut db, Dictation {
+        started: base_ms + 60_000, ms: 20_000, mode: "deep".into(), raw: "中段".into(), draft: "中段".into(), text: "中段".into(),
+        meta_json: r#"{"total_ms":1500,"asr_ms":500,"polish_ms":900}"#.into(),
+    })?;
+    // 长段：山谷先写完，后到达实测粘贴 7.9s
+    insert(&mut db, Dictation {
+        started: base_ms + 120_000, ms: 40_000, mode: "deep".into(), raw: "长段".into(), draft: "长段".into(), text: "长段".into(),
+        meta_json: r#"{"total_ms":2400,"asr_ms":800,"polish_ms":1500}"#.into(),
+    })?;
+    assert!(attach_typeless_paste_ms(&mut db, base_ms + 120_000, 7900)?);
+
+    let page = list(&db, "pairs", "", 0)?;
+    assert_eq!(page.total, 3);
+    assert!(page.items[0].other_meta_json.contains("win_2.17.0"));
+    assert!(page.items[0].meta_json.contains("7900"));
+
+    let lat = latency_insights(&db)?;
+    assert_eq!(lat.paired.count, 3);
+    assert_eq!(lat.paired.exact_count, 2);
+    assert_eq!(lat.paired.valley_med_ms, Some(1500));
+    assert_eq!(lat.paired.typeless_med_ms, Some(3200));
+    assert_eq!(lat.paired.valley_wins, 2);
+    assert_eq!(lat.paired.typeless_wins, 1);
+    assert_eq!(lat.paired.ties, 0);
+    assert_eq!(lat.paired.buckets[0].typeless_med_ms, Some(950));
+    assert_eq!(lat.paired.buckets[1].typeless_med_ms, Some(3200));
+    assert_eq!(lat.paired.buckets[2].typeless_med_ms, Some(7900));
+    assert_eq!(lat.days.len(), 1);
+    assert_eq!(lat.days[0].typeless_count, 3); // 第 4 条 1 小时的异常 proc_ms 被过滤
+    assert_eq!(lat.days[0].typeless_version.as_deref(), Some("win_2.17.0"));
+
+    drop(src);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

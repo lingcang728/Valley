@@ -35,6 +35,37 @@ struct Row {
     ms: i64,
     started: i64,
     local: bool,
+    meta_json: String,
+}
+
+fn table_has_column(tx: &Connection, table: &str, col: &str) -> bool {
+    tx.prepare(&format!("PRAGMA table_info({table})"))
+        .and_then(|mut s| {
+            let names = s
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(names.iter().any(|n| n.eq_ignore_ascii_case(col)))
+        })
+        .unwrap_or(false)
+}
+
+fn build_typeless_meta(started: i64, ms: i64, updated_ms: Option<i64>, app_version: &str) -> String {
+    // 仅当 updated_at 落在录音结束后 0..=120 秒内才视为本次转录处理耗时，过滤事后云端回写改时间戳的异常行。
+    let proc_ms = updated_ms
+        .map(|u| u - (started + ms))
+        .filter(|&d| (0..=120_000).contains(&d));
+    let ver = app_version.trim();
+    if proc_ms.is_none() && ver.is_empty() {
+        return String::new();
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(p) = proc_ms {
+        obj.insert("proc_ms".into(), serde_json::json!(p));
+    }
+    if !ver.is_empty() {
+        obj.insert("app_version".into(), serde_json::json!(ver));
+    }
+    serde_json::Value::Object(obj).to_string()
 }
 
 fn rows(path: &Path, full: bool) -> Result<(String, Vec<Row>)> {
@@ -48,6 +79,14 @@ fn rows(path: &Path, full: bool) -> Result<(String, Vec<Row>)> {
         if table == "history" && (!full || !tx.table_exists(None, "history")?) {
             continue;
         }
+        let has_updated = table_has_column(&tx, table, "updated_at");
+        let has_ver = table_has_column(&tx, table, "app_version");
+        let updated_expr = if has_updated {
+            "cast(round(unixepoch(updated_at,'subsec')*1000) as integer)"
+        } else {
+            "NULL"
+        };
+        let ver_expr = if has_ver { "coalesce(app_version,'')" } else { "''" };
         let recent = if full {
             String::new()
         } else {
@@ -56,7 +95,7 @@ fn rows(path: &Path, full: bool) -> Result<(String, Vec<Row>)> {
         let mut stmt = tx.prepare(&format!(
             "SELECT id,user_id,mode,coalesce(refined_text,''),
             cast(round(duration*1000) as integer),cast(round(unixepoch(created_at,'subsec')*1000) as integer),
-            coalesce(audio_local_path,'')<>'' FROM {table}
+            coalesce(audio_local_path,'')<>'',{updated_expr},{ver_expr} FROM {table}
             WHERE status=?1 AND mode IN ('voice_transcript','voice_translation','voice_command')
             AND user_id IS NOT NULL AND duration>0 {recent} ORDER BY rowid DESC"
         ))?;
@@ -74,6 +113,11 @@ fn rows(path: &Path, full: bool) -> Result<(String, Vec<Row>)> {
                 continue;
             }
             let body: String = row.get(3)?;
+            let ms: i64 = row.get(4)?;
+            let started: i64 = row.get(5)?;
+            let updated_ms: Option<i64> = row.get(7)?;
+            let app_version: String = row.get(8)?;
+            let meta_json = build_typeless_meta(started, ms, updated_ms, &app_version);
             out.push(Row {
                 id,
                 kind: row.get(2)?,
@@ -82,9 +126,10 @@ fn rows(path: &Path, full: bool) -> Result<(String, Vec<Row>)> {
                 } else {
                     body
                 },
-                ms: row.get(4)?,
-                started: row.get(5)?,
+                ms,
+                started,
                 local: row.get(6)?,
+                meta_json,
             });
         }
     }
@@ -156,11 +201,13 @@ pub(crate) fn import(db: &mut Connection, dir: &Path, full: bool) -> Result<usiz
             let mut omitted = tx.prepare_cached("SELECT 1 FROM omitted WHERE id=?1")?;
             let mut known_audio = tx.prepare_cached("SELECT has_audio FROM entries WHERE id=?1")?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO entries(id,source,kind,started,ms,body,has_audio,updated)
-                VALUES(?1,'typeless',?2,?3,?4,?5,?6,?3+?4) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
+                "INSERT INTO entries(id,source,kind,started,ms,body,has_audio,meta_json,updated)
+                VALUES(?1,'typeless',?2,?3,?4,?5,?6,?7,?3+?4) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,
                 started=excluded.started,ms=excluded.ms,body=excluded.body,has_audio=excluded.has_audio,
+                meta_json=CASE WHEN excluded.meta_json<>'' THEN excluded.meta_json ELSE entries.meta_json END,
                 updated=CAST(unixepoch('subsec')*1000 AS INTEGER)
-                WHERE (kind,started,ms,body,has_audio)<>(excluded.kind,excluded.started,excluded.ms,excluded.body,excluded.has_audio)",
+                WHERE (kind,started,ms,body,has_audio)<>(excluded.kind,excluded.started,excluded.ms,excluded.body,excluded.has_audio)
+                   OR (excluded.meta_json<>'' AND entries.meta_json<>excluded.meta_json)",
             )?;
             for row in batch {
                 if omitted
@@ -191,7 +238,8 @@ pub(crate) fn import(db: &mut Connection, dir: &Path, full: bool) -> Result<usiz
                     row.started,
                     row.ms,
                     row.body,
-                    has_audio
+                    has_audio,
+                    row.meta_json
                 ])?;
             }
         }

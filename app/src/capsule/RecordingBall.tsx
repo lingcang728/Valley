@@ -2,8 +2,6 @@ import { useEffect, type RefObject } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Mic01Icon } from '@hugeicons/core-free-icons'
-import { GlassButton } from '@/components/liquid-glass'
-
 import { useOverlayDrag } from './useOverlayDrag'
 import { useWave, type Meter } from './useWave'
 
@@ -47,25 +45,48 @@ export function RecordingBall({ id, state, level }: BallProps) {
       document.documentElement.removeEventListener('mouseleave', leave)
     }
   }, [idle, id])
-  return <div className="recording-ball touch-none" data-phase={state} {...handlers}
-    onContextMenu={e => { e.preventDefault(); dismiss() }}>
-    <GlassButton aria-label={label} tabIndex={-1} size="lg" material="tinted" pull={false}
-      className="size-12 !px-0 bg-brand text-white [&_svg]:!size-6"
-      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') activate() }}>
-      <span className="relative grid size-10 place-items-center" aria-hidden>
-        <span className="ball-face ball-ready">
-          <HugeiconsIcon icon={Mic01Icon} />
-        </span>
-        <span className="ball-face ball-signal flex-col">
-          <span ref={meter} className="flex h-6 items-center gap-0.5">
-            {Array.from({ length: 7 }, (_, i) => <span key={i} className="capsule-wave-bar bg-current" />)}
+
+  return (
+    <div
+      className="recording-ball touch-none"
+      data-phase={state}
+      {...handlers}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        dismiss()
+      }}
+    >
+      <button
+        type="button"
+        aria-label={label}
+        tabIndex={-1}
+        className="capsule-ball-btn"
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') activate()
+        }}
+      >
+        <span className="relative grid size-10 place-items-center" aria-hidden>
+          <span className="ball-face ball-ready">
+            <HugeiconsIcon icon={Mic01Icon} size={22} />
+          </span>
+          <span className="ball-face ball-signal flex-col">
+            <span ref={meter} className="flex h-6 items-center gap-0.5">
+              {Array.from({ length: 7 }, (_, i) => (
+                <span key={i} className="capsule-wave-bar bg-current" />
+              ))}
+            </span>
+          </span>
+          <span className="ball-face ball-busy gap-1">
+            {[0, 1, 2].map((i) => (
+              <span
+                key={i}
+                className="capsule-dot size-1.5 rounded-full bg-current"
+                style={{ animationDelay: `${i * 150}ms` }}
+              />
+            ))}
           </span>
         </span>
-        <span className="ball-face ball-busy gap-1">
-          {[0, 1, 2].map(i => <span key={i} className="capsule-dot size-1.5 rounded-full bg-current"
-            style={{ animationDelay: i * 150 + 'ms' }} />)}
-        </span>
-      </span>
-    </GlassButton>
-  </div>
+      </button>
+    </div>
+  )
 }

@@ -4,7 +4,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { CheckmarkCircle02Icon } from '@hugeicons/core-free-icons'
 import { isTauri } from '@/lib/config'
 import catalog from '../../../scripts/models.json'
-import { CardButton, Row, Tag } from './ui'
+import { ActionButton, Row, Tag } from './ui'
 
 type Id = keyof typeof catalog
 type Source = 'huggingface' | 'modelscope'
@@ -29,7 +29,7 @@ interface ModelSnapshot {
   message: string
 }
 
-// 模块级共享状态：在「听写 → 模式」和「设置 → 关于」之间切换时不重复触发校验，下载进度实时同步。
+// 模块级共享状态：展开/收起卡片或切页时不重复触发校验，下载进度实时同步。
 let snap: ModelSnapshot = { error: '', busy: false, installing: false, message: '' }
 const subs = new Set<(s: ModelSnapshot) => void>()
 let pollTimer: ReturnType<typeof setTimeout> | undefined
@@ -60,7 +60,7 @@ async function readStatus(force: boolean) {
   }
 }
 
-function useAsrModel() {
+export function useAsrModel() {
   const [state, setState] = useState<ModelSnapshot>(snap)
 
   useEffect(() => {
@@ -109,7 +109,7 @@ function useAsrModel() {
   return { ...state, check, cancel, setup }
 }
 
-/** 识别模型行：已就绪显示 Cohere Transcribe 2.0 + 绿色勾勾；未下载时直接点「下载」安装引擎与模型。 */
+/** 识别模型行：已就绪显示 Cohere Transcribe 2.0 + 绿色勾勾；未下载时点「下载」自动安装引擎与模型。 */
 export function ModelRow({ label, help }: { label: string; help?: string }) {
   const { status, error, busy, installing, message, check, cancel, setup } = useAsrModel()
   const job = status?.job
@@ -129,9 +129,9 @@ export function ModelRow({ label, help }: { label: string; help?: string }) {
             <span className="text-meta text-ink-2 tabular-nums">
               {gb(job.received)} / {gb(catalog.asr.bytes)}
             </span>
-            <CardButton size="sm" disabled={busy || job.cancelling} onClick={() => void cancel()}>
+            <ActionButton disabled={busy || job.cancelling} onClick={() => void cancel()}>
               取消
-            </CardButton>
+            </ActionButton>
           </>
         ) : installed ? (
           <>
@@ -143,9 +143,9 @@ export function ModelRow({ label, help }: { label: string; help?: string }) {
         ) : status?.blocked && !missingEngine ? (
           <>
             <Tag tone="amber">模型异常</Tag>
-            <CardButton size="sm" disabled={disabled} onClick={check}>
+            <ActionButton disabled={disabled} onClick={check}>
               重新检查
-            </CardButton>
+            </ActionButton>
           </>
         ) : !isTauri() ? (
           <span className="text-body text-ink-2">{catalog.asr.name}</span>
@@ -157,9 +157,9 @@ export function ModelRow({ label, help }: { label: string; help?: string }) {
         ) : (
           <>
             <span className="text-body text-ink-2">{catalog.asr.name}</span>
-            <CardButton size="sm" disabled={disabled} onClick={() => void setup()}>
+            <ActionButton tone="primary" disabled={disabled} onClick={() => void setup()}>
               下载
-            </CardButton>
+            </ActionButton>
           </>
         )}
       </Row>

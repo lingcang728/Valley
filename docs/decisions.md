@@ -26,10 +26,10 @@
 - 指标：`cer_core`（两边去口癖、去标点、数字归一后的字错率）、`term_recall`（参考稿里词典词和 3 字母以上英文词的命中率），与旧的 sim/cov 并列输出。`python -I eval/local_loop.py score` 只读已有 JSONL 重新打分；`asr-bench`（`--model` 换识别模型）走正式版代码（Rust `golden_replay`），`polish-bench` 走 `valley.exe --pipeline` 跑云端整理并记严格护栏原因。2026-12-16 起评测不再在 Python 里仿写切段、规范化、词典和护栏；`cer_core` 的归一是指标的一部分，冻结不追生产。
 - 2026-12-15 基线（满血）：识别原文 cer_core 28.06 / term_recall 81.00；接 DeepSeek 整理 27.92 / 86.68，退回 7。
 
-## 学词与收词（2026-12-21 修订）
+## 学词与收词（2026-12-23 修订）
 
-- **砍掉后台 UIA 盯输入框自动学词**（推翻 2026-12-15「改一次直接生效」决定）：彻底删除 `app/src-tauri/src/learn.rs`（677 行），消除「改一次措辞/局部错配就永久污染全局词典」的误杀风险（如 `评测指标→benchmark`、`一代一代的→Intelligent`、`PTH→BTH`、`FID→爱发电`），已清理 `learned.json` 脏词（备份在 `backup-rethink-20261221`）。
-- **人工确认收词闭环**：在「听写 → 模式 → 历史记录」的双录对照卡右上角点「收词」，自动提取双录差异短片段供点击填入，确认后调 `accept_suggestion` 入词典并支持撤销；词典页保留三卡 Coverflow，可在「待确认」手动添加。
+- **手动改词自动学词 + 胶囊原位撤销（2026-12-23 恢复并加固）**：用户要求恢复 `app/src-tauri/src/learn.rs` 后台 UIA 改词监听（设置 → 模式与模型 → 「手动改词自动记住」可关，默认开），但在写入前增加严苛防脏词护栏：拦截纯中文停用词/单字/纯数字、禁止 ≥ 4 字中文自动映射为单个普通英文词（如 `评测指标→benchmark`、`一代一代的→Intelligent`）、拦截 2～3 字母全大写缩写误杀（如 `FID`、`PTH`）。每次记住新别名时，桌面录音胶囊立即弹出 `「已将 X 改为 Y」` + 一键 **`撤销`** 按钮（悬浮球模式下同样走胶囊提示条展示），用户无需进入二级页面即可原位撤回。
+- **人工确认收词闭环**：在「历史」页双录对照卡右上角点「收词」，通过 Alight `ModalDialog` 弹出基于 LCS 锚点对齐的短差异片段供点击填入（过滤虚词/单字/整句改写噪音，避免 `这个 → 的` 误推荐），确认后调 `accept_suggestion` 入词典并支持撤销；「词典」页将 `learned.json` / `vocab.json` / Typeless 导入三源在界面上统一呈现为单一「我的词库」（不向用户暴露底层来源标签，全部条目统一支持行内编辑别名与删除），有待确认词条时自动挂在顶部，右上角「添加词条」统一走单目标 `ModalDialog`。
 - **松键锁目标交付与剪贴板如实反馈**（2026-12-22 修订）：允许录音中途切窗口，在松键那一刻快照 `release_target`；识别与 DeepSeek 整理结束后再次核对前台窗口，若松键后已切换窗口则拒绝错窗自动粘贴，改为复制并弹提示（≤ 40 字 Toast、> 40 字结果卡）；所有剪贴板复制分支必须校验结果，失败必弹结果卡如实报错，绝不假提示「已复制」。密码框照旧拦截。
 - **历史 `pairs` 视图 B-Tree 范围索引**（2026-12-21 定）：`schema.sql` 为 `entries b` 增加 `b.started` 范围谓词（`PAIRS_VERSION = 4`），实库 588 对配对耗时从 45.3 秒降至 9.4 ms，结果集 100% 逐对等价。
 - **Typeless 在后台跟录**（用户 2026-12-15 定：攒双录历史，以后模型改进有对照依据）：开着「保存听写历史」且本机装了 Typeless 时，两边共用说话键（山谷不注册 RegisterHotKey、钩子不吞说话键，鼠标宏一按两边都录）。Typeless 松键后约 7 秒才出结果（山谷约 2 秒），从山谷松键或取消起 30 秒 + 录音时长 1/10 内吞掉别的程序注入的 Ctrl+V（山谷没出字时放行，见「Typeless 跟录」），吞到一次后只再留 0.8 秒（`typeless::recording_ended`），否则你已经发送它又贴一遍。真人按的 Ctrl+V 和山谷自己的不受影响。不做老师换字。本机 Typeless 历史只读同步到历史页 / 洞察页（`sync_typeless`），不调它的私有接口。
@@ -66,7 +66,7 @@
 ## Typeless 跟录（阶段 5，2026-12-16）
 
 - **代码都在 `app/src-tauri/src/typeless/`**：共用说话键、拦它的粘贴、藏它的录音条（`bar.rs`）、只读导入它的历史和录音（`history.rs`）。别处只调这个模块。
-- **总开关与协同方式**：设置 → 关于 → 「Typeless 协同」三档可选（`config.json` 的 `typeless_mode`：`off` 仅用山谷 / `shadow` 隐藏跟录 / `both` 同时显示，兼容旧布尔字段 `typeless`）。`off` 不共用说话键、不干预界面与粘贴、不自动同步历史（已导入记录留着）；`shadow` 隐藏 Typeless 录音条并拦其晚到粘贴；`both` 共用说话键但保留双方原生录音条与粘贴。个人版默认 `shadow`，公开新装默认 `off`。
+- **总开关与协同方式**：设置 → 系统与关于 → 「Typeless 协同」三档可选（`config.json` 的 `typeless_mode`：`off` 仅用山谷 / `shadow` 隐藏跟录 / `both` 同时显示，兼容旧布尔字段 `typeless`）。`off` 不共用说话键、不干预界面与粘贴、不自动同步历史（已导入记录留着）；`shadow` 隐藏 Typeless 录音条并拦其晚到粘贴；`both` 共用说话键但保留双方原生录音条与粘贴。个人版默认 `shadow`，公开新装默认 `off`。
 - **山谷没出字时让 Typeless 兜底**：识别出错、没听到说话、录音太短这三个出口撤掉拦截（`typeless::allow_paste`），Typeless 那次结果照常上屏。按 × 取消、密码框照旧拦（无输入框/未就绪时山谷已自动复制文字，仍拦 Typeless 防重复上屏）。拦截仍在松键时挂上，不改成成功后才挂（Typeless 有时 1.5 秒就到）。
 - **会话级跟录同步与 WASAPI 录麦状态监测**（2026-12-22 重做）：
   - 删除固定 `30s + 录音/10` 超时强行放回窗口的逻辑，改为 `typeless::bar` 状态机 + WASAPI `IAudioSessionManager2` 实查 `Typeless.exe` 是否持有活跃麦克风捕获会话，精准区分「正在录麦」与「正在云端整理」：
@@ -84,20 +84,26 @@
 
 ## 悬浮球
 
-- 设置 → 听写 → 「晃动鼠标呼出悬浮球」，默认开（`config.shake_ball`）。快速左右或上下大幅晃动鼠标三个来回，球出现在当前屏幕正中央；点球开始录音，再点完成，右键取消。山谷正在处理上一段录音时不呼出。
+- 设置 → 快捷键与悬浮球 → 「晃动鼠标呼出悬浮球」，默认开（`config.shake_ball`）。快速左右或上下大幅晃动鼠标三个来回，球出现在当前屏幕正中央；点球开始录音，再点完成，右键取消。山谷正在处理上一段录音时不呼出。
 - 球和快捷键的录音胶囊都能按住波形拖动。原输入框失去焦点时，结果改成结果条：左侧可拖动，点开看全文。
 - 2026-12-16 按现有代码补记（之前没有条目）。
 
 ## 启动
 
-- **开机自启动，默认开**（用户 2026-12-16 定：重启后山谷没起来）：正式版每次启动把自己（带引号的完整路径）写进 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Valley` 项，登录后只在托盘启动、不弹窗口；设置 → 关于里可以关，关了就删这一项。调试版不写。
+- **开机自启动，默认开**（用户 2026-12-16 定：重启后山谷没起来）：正式版每次启动把自己（带引号的完整路径）写进 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `Valley` 项，登录后只在托盘启动、不弹窗口；设置 → 系统与关于里可以关，关了就删这一项。调试版不写。
 
 ## 历史与花费
 
 - 历史只存文字和诊断，不存音频；双录时播放直接读 Typeless 的录音。
 - 每次整理记 DeepSeek 返回的 token（缓存命中 / 未命中 / 输出），按官网价估算花费写进 `meta_json.deep_usage`。价格表在 `polish.rs deepseek_offpeak_price`，2026-12-15 核对；改价时同步改 `Insights.tsx` 的 `PRICE_DATE`。
-- 洞察页（听写 → 模式卡 → 洞察）只用本机历史库的真实数据：字数、时长、每分钟字数、活跃热力图、近 30 天趋势、DeepSeek 花费。不算“节省时间”（要假设打字速度，属于编造）。
+- 洞察页（默认首页）只用本机历史库的真实数据：字数、时长、每分钟字数、活跃热力图、近 30 天趋势、DeepSeek 花费，以及「转录耗时对比」（2026-12-23 加：山谷取 `meta_json.total_ms`/`asr_ms`/`polish_ms`，Typeless 在隐藏跟录吞粘贴时无锁记录精确 `typeless_paste_ms`，其余历史只读同步 `typeless.db` 的 `updated_at − created_at − duration` 与 `app_version` 作为趋势推算；历史页双录卡片同步展示单条耗时差）。不算“节省时间”（要假设打字速度，属于编造）。
 
-## 组件库
+## 组件库与界面架构（2026-12-23 Bento 视觉与 Alight 0.1.1 升级）
 
-- `app/src/components/liquid-glass/` 原样拷贝自 bilalgursen/liquid-glass，2026-12-10 逐文件核对无本地改动。原库提交号当时没记，下次升级时补上。
+- 全面移除 `app/src/components/liquid-glass/`（20,613 行）与 `@ui-sdk/*`，切换为自研 **`@alightjs/core@0.1.1` + `@alightjs/react@0.1.1`**（[lingcang728/Alight](https://github.com/lingcang728/Alight)）。`0.1.1` 修复 `@alightjs/react` 外部化正则导致重复打包 `@alightjs/core` 实例的问题，并补齐 `SegmentTrack` 快切无来回飞跳、`CardDeck` Coverflow 居中展开零重影无裁切、`GlassMenu` 按住拖选与跟手收起、`revealTheme` 连切即时中断并从新按钮中心扩散。
+- **CSS 层叠分层**：`styles.css` 显式把 `@alightjs/core/styles.css` 与所有自定义组件类收归 `@layer components`，彻底避免未分层规则吞掉 Tailwind v4 工具类（根治胶囊结果卡 `items-stretch` 失效爆框与按钮高低不齐）。
+- **产品心智去脚手架化**：全站改为开阔画布 Bento 分卡组与「晨雾青谷 / 沉稳岩灰（深松青低饱和 `#2c7a5f` / `#57a688`）」双主题材质；`洞察` 中「Typeless 对比实验室」按是否检测到本机安装 Typeless 自动决定默认状态（已装默认展开、未装默认收起，手动切换后记住偏好）；`历史` 默认纯净按日流式滚动（每批 24 条），归因统计/同步/Agent 摘要收敛至「双录实验室」抽屉且不放重复分段条。
+- **词典三源合一免重启热更新**：磁盘保持 `dictionary-v2.json` + `learned.json` + `vocab.json` 原格式不变；新增 `get_vocab` / `save_vocab_entry` / `remove_vocab_entry` / `save_context_groups` / `save_learned_entry` 热重载命令；前端 UI 统一呈现为「我的词库 / 语境提示组 / 已忽略」（隐藏底层来源差异，分批渲染 + 单一按需行内编辑）。
+- **设置页 Coverflow 表面与详情一致**：5 张大卡全部统一 `narrow: true` 居中展开；`系统与关于` 中 `Typeless 协同` / `录音` 改为行内 `SegmentTrack` 并在封面同步展示当前交互状态；`胶囊预览` 封面默认自动轮播 6 态（配 6 段进度条），点开后使用 Liquid Glass（`SegmentTrack variant="glass"`）在假桌面实时预览全部 6 态。
+- **按前台应用自动切换整理风格**：新增 `PolishStyle`（`general` / `agent` / `chat` / `formal` / `faithful`）与 `app_rules` 预设（编程与 Agent / 即时聊天 / 文档与正式写作）；`<style>` 仅在非默认场景下附加于用户消息 `<input>` 之前，固定系统提示与 4 组 few-shot 前缀，保证 DeepSeek Prefix Cache 100% 命中。
+- **桌面胶囊结果卡与改词撤销条**：独立 `.capsule-result-card`，Rust `panel_size` 扩至收起 `(424, 84)` / 展开 `(476, 256)`，支持弹性形变与复制勾勾反馈；改词自动学习提示条动态加宽（320～560 px）承载 `已将 X 改为 Y` 与原位 `撤销` 按钮。

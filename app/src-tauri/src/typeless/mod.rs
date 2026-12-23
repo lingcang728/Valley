@@ -7,7 +7,7 @@
 mod bar;
 pub(crate) mod history;
 
-pub use bar::{active as bar_active, on_change as on_bar};
+pub use bar::{active as bar_active, on_change as on_bar, on_paste_latency};
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -42,6 +42,12 @@ static PASTE_UNTIL: AtomicU64 = AtomicU64::new(0);
 static PASTE_TAIL_UNTIL: AtomicU64 = AtomicU64::new(0);
 static LATEST_ARMED_SESSION: AtomicU64 = AtomicU64::new(0);
 static SEEN_TYPELESS_TAG: AtomicBool = AtomicBool::new(false);
+/// 无锁记录最近一次结束会话的时间戳与历史条目起点，供钩子线程吞到 `0x4C45` 时零分配算出真实上屏耗时，
+/// 交给后台 `bar` 线程落盘到对应山谷条目的 `meta_json.typeless_paste_ms`。
+static LAST_ENDED_AT: AtomicU64 = AtomicU64::new(0);
+static LAST_ENTRY_STARTED: AtomicU64 = AtomicU64::new(0);
+static PENDING_PASTE_STARTED: AtomicU64 = AtomicU64::new(0);
+static PENDING_PASTE_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 判断某个注入键盘事件是否带有 Typeless 粘贴签名（`0x4C45`）。
 #[inline]
@@ -112,6 +118,7 @@ pub(crate) fn session_started(session_id: u64, shared_triggered: bool) {
 /// - `Both` / `Off` / 悬浮球独立录音：不干预。
 pub(crate) fn session_ended(
     session_id: u64,
+    entry_started: i64,
     shared_triggered: bool,
     by: EndedBy,
     toggle: bool,
@@ -123,7 +130,7 @@ pub(crate) fn session_ended(
     }
     if hiding() {
         let ttl = (20_000 + audio_ms / 5).clamp(45_000, 120_000);
-        arm_paste_session(session_id, win::now_ms(), ttl);
+        arm_paste_session(session_id, entry_started, win::now_ms(), ttl);
         bar::on_session_ended(session_id, by, toggle, talk_keys, audio_ms);
     } else {
         clear_paste_guard();
@@ -131,7 +138,7 @@ pub(crate) fn session_ended(
     }
 }
 
-fn arm_paste_session(session_id: u64, now: u64, ttl_ms: u64) {
+fn arm_paste_session(session_id: u64, entry_started: i64, now: u64, ttl_ms: u64) {
     // 若旧窗口已经彻底过期，先归零残留计数再挂载本次，防止未粘贴的空录音把计数永久顶高。
     if now >= PASTE_UNTIL.load(Ordering::Acquire) {
         PASTE_COUNT.store(0, Ordering::Release);
@@ -140,6 +147,8 @@ fn arm_paste_session(session_id: u64, now: u64, ttl_ms: u64) {
     let _ = PASTE_COUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |c| Some((c + 1).min(2)));
     PASTE_UNTIL.fetch_max(now + ttl_ms, Ordering::AcqRel);
     LATEST_ARMED_SESSION.store(session_id, Ordering::Release);
+    LAST_ENDED_AT.store(now, Ordering::Release);
+    LAST_ENTRY_STARTED.store(entry_started.max(0) as u64, Ordering::Release);
 }
 
 fn clear_paste_guard() {
@@ -147,6 +156,17 @@ fn clear_paste_guard() {
     PASTE_UNTIL.store(0, Ordering::Release);
     PASTE_TAIL_UNTIL.store(0, Ordering::Release);
     LATEST_ARMED_SESSION.store(0, Ordering::Release);
+    LAST_ENDED_AT.store(0, Ordering::Release);
+    LAST_ENTRY_STARTED.store(0, Ordering::Release);
+}
+
+/// 供 `bar` 后台线程取出刚观测到的精确 Typeless 上屏耗时（零阻塞交接）。
+pub(super) fn take_pending_paste_ms() -> Option<(i64, u64)> {
+    let started = PENDING_PASTE_STARTED.swap(0, Ordering::AcqRel);
+    if started == 0 {
+        return None;
+    }
+    Some((started as i64, PENDING_PASTE_MS.load(Ordering::Acquire)))
 }
 
 /// 山谷这次没出字（识别出错、没听到说话、录音太短）时调用：只撤掉这一会话的粘贴拦截，
@@ -210,6 +230,18 @@ fn swallow_paste_with_bar(now: u64, down: bool, extra_info: usize, bar_active_re
         let dec = PASTE_COUNT.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
         if let Ok(prev) = dec {
             PASTE_TAIL_UNTIL.store(now + 450, Ordering::Release);
+            // 仅在单槽无重叠时归属到本次历史条目，避免连录重叠张冠李戴。
+            if prev == 1 {
+                let started = LAST_ENTRY_STARTED.swap(0, Ordering::AcqRel);
+                let ended_at = LAST_ENDED_AT.load(Ordering::Acquire);
+                if started != 0 && ended_at != 0 && now >= ended_at {
+                    let elapsed = now - ended_at;
+                    if elapsed <= 120_000 {
+                        PENDING_PASTE_MS.store(elapsed, Ordering::Release);
+                        PENDING_PASTE_STARTED.store(started, Ordering::Release);
+                    }
+                }
+            }
             if prev <= 1 {
                 PASTE_UNTIL.store(0, Ordering::Release);
                 LATEST_ARMED_SESSION.store(0, Ordering::Release);
@@ -233,10 +265,11 @@ mod tests {
     #[test]
     fn paste_guard_identifies_typeless_supports_overlap_and_isolates_allow() {
         reset_test_state();
+        let _ = take_pending_paste_ms();
         let now = 100_000u64;
         // 会话 1（长录音）结束，挂载拦截；连录会话 2 很快结束，两槽并存不互冲。
-        arm_paste_session(1, now, 60_000);
-        arm_paste_session(2, now + 5_000, 45_000);
+        arm_paste_session(1, 10_000, now, 60_000);
+        arm_paste_session(2, 15_000, now + 5_000, 45_000);
 
         // 其他自动化工具（如 AHK 0x484B）的注入 Ctrl+V 绝不误伤。
         assert!(!swallow_paste_with_bar(now + 6_000, true, 0x484B, true));
@@ -245,28 +278,31 @@ mod tests {
         assert!(swallow_paste_with_bar(now + 7_000, true, 0x5450_4C45, true));
         assert!(swallow_paste_with_bar(now + 7_020, false, 0x5450_4C45, true));
         assert_eq!(PASTE_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(take_pending_paste_ms(), None);
 
         // 若会话 2 山谷识别失败，allow_paste_for(2) 精准放行会话 2 的 Typeless 兜底粘贴。
         allow_paste_for(2);
         assert_eq!(PASTE_COUNT.load(Ordering::Acquire), 0);
         assert!(!swallow_paste_with_bar(now + 9_000, true, 0x5450_4C45, true));
 
-        // 已见过 0x4C45 后，无标记（0）的第三方注入 Ctrl+V 也不误伤。
-        arm_paste_session(3, now + 10_000, 45_000);
+        // 已见过 0x4C45 后，无标记（0）的第三方注入 Ctrl+V 也不误伤；单槽命中时记录精确上屏耗时。
+        arm_paste_session(3, 30_000, now + 10_000, 45_000);
         assert!(!swallow_paste_with_bar(now + 11_000, true, 0, true));
-        assert!(swallow_paste_with_bar(now + 11_100, true, 0x4C45, false));
+        assert!(swallow_paste_with_bar(now + 12_350, true, 0x4C45, false));
+        assert_eq!(take_pending_paste_ms(), Some((30_000, 2_350)));
+        assert_eq!(take_pending_paste_ms(), None);
 
         // 悬浮球独立录音（shared_triggered=false）绝不挂载拦截。
         set_mode(TypelessMode::Shadow);
         clear_paste_guard();
         session_started(4, false);
-        session_ended(4, false, EndedBy::UiOrEsc, true, vec![0xA2, 0xA4], 3_000);
+        session_ended(4, 40_000, false, EndedBy::UiOrEsc, true, vec![0xA2, 0xA4], 3_000);
         assert_eq!(PASTE_COUNT.load(Ordering::Acquire), 0);
 
         // Both / Off 模式全停。
         set_mode(TypelessMode::Both);
         assert!(shared() && !hiding());
-        session_ended(5, true, EndedBy::TalkKey, true, vec![0xA2, 0xA4], 3_000);
+        session_ended(5, 50_000, true, EndedBy::TalkKey, true, vec![0xA2, 0xA4], 3_000);
         assert_eq!(PASTE_COUNT.load(Ordering::Acquire), 0);
         set_mode(TypelessMode::Off);
         assert!(!shared() && !hiding());

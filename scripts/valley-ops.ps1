@@ -35,6 +35,7 @@ function Assert-NoHeavyJob {
 function Invoke-Step {
     param([string]$Title, [scriptblock]$Body)
     Write-Host "`n==> $Title" -ForegroundColor Cyan
+    $global:LASTEXITCODE = 0
     & $Body
     if ($LASTEXITCODE -ne 0) {
         throw "步骤失败（退出码 $LASTEXITCODE）：$Title"
@@ -88,10 +89,14 @@ function Get-LnkTarget {
 function Invoke-Ship {
     Assert-NoHeavyJob
 
-    Invoke-Step "1/6 玻璃组件库零改动硬校验" {
-        $st = git -C $RepoRoot status --porcelain -- app/src/components/liquid-glass
-        if ($st) { throw "禁止修改 liquid-glass 组件库：$st" }
-        git -C $RepoRoot diff --exit-code -- app/src/components/liquid-glass
+    Invoke-Step "1/6 Alight 组件库就绪与旧库清理校验" {
+        if (Test-Path (Join-Path $AppDir "src\components\liquid-glass")) {
+            throw "检测到已废弃的 liquid-glass 目录残留，请先清理。"
+        }
+        $pkg = Get-Content (Join-Path $AppDir "package.json") -Raw
+        if ($pkg -notmatch '"@alightjs/react"' -or $pkg -notmatch '"@alightjs/core"') {
+            throw "package.json 缺少 @alightjs/core 或 @alightjs/react 依赖。"
+        }
     }
 
     Invoke-Step "2/6 前端分拣与回归检查 (pnpm check)" {

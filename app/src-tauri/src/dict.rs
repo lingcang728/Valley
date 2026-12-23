@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub use valley_text::dict::{AliasEntry, Dict, LearnedEntry, LearnedStore, Matcher, PreviewPart, Suggestion, Vocab};
+pub use valley_text::dict::{AliasEntry, ContextGroup, Dict, LearnedEntry, LearnedStore, Matcher, PreviewPart, Suggestion, Vocab};
 pub use valley_text::phonetic::{levenshtein_ascii, norm_key, phonetic_skeleton};
 
 // ------------------------------------------------------------------ 全局状态与持久化
@@ -414,6 +414,189 @@ pub fn remove_learned(canonical: &str) -> Result<LearnedStore, String> {
     }
     st.commit_learned(next)?;
     Ok(st.learned.clone())
+}
+
+fn clean_term(raw: &str, label: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().count() > 80 || t.contains(['\n', '\r']) {
+        return Err(format!("请填写 1–80 字的{label}，限一行"));
+    }
+    Ok(t.to_string())
+}
+
+fn clean_aliases(canonical: &str, aliases: Vec<String>) -> Result<Vec<String>, String> {
+    let ck = norm_key(canonical);
+    let mut out = Vec::new();
+    for raw in aliases {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let a = clean_term(t, "别名")?;
+        let ak = norm_key(&a);
+        if ak != ck && !out.iter().any(|x: &String| norm_key(x) == ak) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// 编辑已学词条（标准写法与别名），原子写盘并立刻重建匹配器。
+pub fn save_learned_entry(
+    canonical: &str,
+    aliases: Vec<String>,
+    prev_canonical: Option<&str>,
+) -> Result<LearnedStore, String> {
+    let can = clean_term(canonical, "标准写法")?;
+    let clean = clean_aliases(&can, aliases)?;
+    let ck = norm_key(&can);
+    let pk = prev_canonical.map(norm_key).filter(|k| !k.is_empty());
+    let mut st = cell().write().unwrap();
+    let mut next = st.learned.clone();
+    let target_idx = pk
+        .as_deref()
+        .and_then(|k| next.learned.iter().position(|l| !l.deleted && norm_key(&l.canonical) == k))
+        .or_else(|| next.learned.iter().position(|l| norm_key(&l.canonical) == ck));
+    if let Some(idx) = target_idx {
+        // 若改名成另一条已存在的词条，先合并再把原词条留墓碑。
+        if let Some(dup_idx) = next.learned.iter().position(|l| norm_key(&l.canonical) == ck) {
+            if dup_idx != idx {
+                let mut merged = clean;
+                for a in next.learned[dup_idx].aliases.clone() {
+                    let ak = norm_key(&a);
+                    if ak != ck && !merged.iter().any(|x| norm_key(x) == ak) {
+                        merged.push(a);
+                    }
+                }
+                next.learned[dup_idx].deleted = false;
+                next.learned[dup_idx].aliases = merged;
+                touch(&mut next.learned[dup_idx]);
+                bury(&mut next.learned[idx]);
+                st.commit_learned(next)?;
+                return Ok(st.learned.clone());
+            }
+        }
+        let entry = &mut next.learned[idx];
+        entry.deleted = false;
+        entry.canonical = can;
+        entry.aliases = clean;
+        if entry.id.is_empty() {
+            entry.id = crate::config::new_id();
+        }
+        touch(entry);
+    } else {
+        let mut entry = LearnedEntry {
+            id: crate::config::new_id(),
+            canonical: can,
+            aliases: clean,
+            added: now_iso(),
+            updated: 0,
+            deleted: false,
+            owner: String::new(),
+            device: String::new(),
+        };
+        touch(&mut entry);
+        next.learned.insert(0, entry);
+    }
+    st.commit_learned(next)?;
+    Ok(st.learned.clone())
+}
+
+/// 读取当前生效的 `vocab.json`（含内置别名与中文语境提示组）。
+pub fn get_vocab() -> Result<Vocab, String> {
+    let st = cell().read().unwrap();
+    st.ensure_loaded()?;
+    Ok(st.vocab.clone())
+}
+
+/// 新增或编辑 `vocab.json` 中的一条词条，原子写盘并立刻重建内存匹配器（免重启）。
+pub fn save_vocab_entry(
+    canonical: &str,
+    aliases: Vec<String>,
+    prev_canonical: Option<&str>,
+) -> Result<Vocab, String> {
+    let can = clean_term(canonical, "标准写法")?;
+    let clean = clean_aliases(&can, aliases)?;
+    let ck = norm_key(&can);
+    let pk = prev_canonical.map(norm_key).filter(|k| !k.is_empty());
+    let mut st = cell().write().unwrap();
+    st.ensure_loaded()?;
+    let mut next = st.vocab.clone();
+    let target_idx = pk
+        .as_deref()
+        .and_then(|k| next.entries.iter().position(|e| norm_key(&e.canonical) == k))
+        .or_else(|| next.entries.iter().position(|e| norm_key(&e.canonical) == ck));
+    if let Some(idx) = target_idx {
+        if let Some(dup_idx) = next.entries.iter().position(|e| norm_key(&e.canonical) == ck) {
+            if dup_idx != idx {
+                let mut merged = clean;
+                for a in next.entries[dup_idx].aliases.clone() {
+                    let ak = norm_key(&a);
+                    if ak != ck && !merged.iter().any(|x| norm_key(x) == ak) {
+                        merged.push(a);
+                    }
+                }
+                next.entries[dup_idx].aliases = merged;
+                next.entries.remove(idx);
+            } else {
+                next.entries[idx] = AliasEntry { canonical: can, aliases: clean };
+            }
+        } else {
+            next.entries[idx] = AliasEntry { canonical: can, aliases: clean };
+        }
+    } else {
+        next.entries.insert(0, AliasEntry { canonical: can, aliases: clean });
+    }
+    replace_json("vocab.json", &next)?;
+    st.vocab = next.clone();
+    st.rebuild();
+    Ok(next)
+}
+
+/// 删除 `vocab.json` 中的一条词条，立刻生效（免重启）。
+pub fn remove_vocab_entry(canonical: &str) -> Result<Vocab, String> {
+    let ck = norm_key(canonical);
+    let mut st = cell().write().unwrap();
+    st.ensure_loaded()?;
+    let mut next = st.vocab.clone();
+    next.entries.retain(|e| norm_key(&e.canonical) != ck);
+    replace_json("vocab.json", &next)?;
+    st.vocab = next.clone();
+    st.rebuild();
+    Ok(next)
+}
+
+/// 整份保存 `vocab.json` 的中文语境提示组，原子写盘并立刻生效（免重启）。
+pub fn save_context_groups(groups: Vec<ContextGroup>) -> Result<Vocab, String> {
+    let mut cleaned = Vec::with_capacity(groups.len());
+    let clean_list = |items: Vec<String>| -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in items {
+            let t = raw.trim();
+            if t.is_empty() || t.contains(['\n', '\r']) || t.chars().count() > 80 {
+                continue;
+            }
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    };
+    for g in groups {
+        let triggers = clean_list(g.triggers);
+        let terms = clean_list(g.terms);
+        if !triggers.is_empty() && !terms.is_empty() {
+            cleaned.push(ContextGroup { triggers, terms });
+        }
+    }
+    let mut st = cell().write().unwrap();
+    st.ensure_loaded()?;
+    let mut next = st.vocab.clone();
+    next.context = cleaned;
+    replace_json("vocab.json", &next)?;
+    st.vocab = next.clone();
+    st.rebuild();
+    Ok(next)
 }
 
 #[cfg(test)]

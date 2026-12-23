@@ -67,11 +67,46 @@ pub enum TypelessMode {
     Both,
 }
 
+/// 按前台应用匹配整理风格的规则。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppStyleRule {
+    pub name: String,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub style: valley_text::polish::PolishStyle,
+}
+
+pub fn default_app_rules() -> Vec<AppStyleRule> {
+    use valley_text::polish::PolishStyle;
+    let list = |names: &[&str]| names.iter().map(|s| (*s).to_string()).collect();
+    vec![
+        AppStyleRule {
+            name: "编程与 Agent 指令".into(),
+            apps: list(&["Cursor", "Code", "Windsurf", "WindowsTerminal", "claude", "codex", "idea64"]),
+            style: PolishStyle::Agent,
+        },
+        AppStyleRule {
+            name: "即时聊天".into(),
+            apps: list(&["Weixin", "WeChat", "QQ", "Telegram", "Discord"]),
+            style: PolishStyle::Chat,
+        },
+        AppStyleRule {
+            name: "文档与正式写作".into(),
+            apps: list(&["Obsidian", "Notion", "WINWORD", "Feishu"]),
+            style: PolishStyle::Formal,
+        },
+    ]
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
     pub mode: Mode,
     pub trigger: Trigger,
+    /// 按前台应用自动切换整理风格（不改动 system 前缀，保持缓存命中）。
+    pub app_styles_enabled: bool,
+    pub app_rules: Vec<AppStyleRule>,
     /// 说话键：一组虚拟键码（区分左右），全部按下时触发。
     pub talk_keys: Vec<u32>,
     /// 粘贴上一条。
@@ -81,6 +116,8 @@ pub struct Config {
     pub shake_ball: bool,
     /// 麦克风名字，空 = 系统默认。
     pub mic: String,
+    /// 手动改词自动记住并在胶囊弹出「已将 X 改为 Y」+「撤销」。
+    pub learn: bool,
     pub keep_history: bool,
     /// 开机登录后自动在托盘启动（写当前用户的 Run 注册表项）。
     pub autostart: bool,
@@ -108,11 +145,14 @@ impl Default for Config {
         Self {
             mode: Mode::Deep,
             trigger: Trigger::Toggle,
+            app_styles_enabled: true,
+            app_rules: default_app_rules(),
             talk_keys: vec![VK_LCONTROL, VK_LMENU],
             paste_keys: vec![VK_LCONTROL, VK_RSHIFT, VK_V],
             esc_raw: true,
             shake_ball: true,
             mic: String::new(),
+            learn: true,
             keep_history: true,
             autostart: true,
             typeless: true,
@@ -141,6 +181,31 @@ impl Config {
 
     pub fn typeless_mode(&self) -> TypelessMode {
         self.typeless_mode.unwrap_or(if self.typeless { TypelessMode::Shadow } else { TypelessMode::Off })
+    }
+
+    /// 按前台进程名匹配整理风格预设（不区分大小写，忽略 `.exe` 后缀，严格全名匹配防误伤）。
+    pub fn style_for_app(&self, focus_app: &str) -> valley_text::polish::PolishStyle {
+        use valley_text::polish::PolishStyle;
+        if !self.app_styles_enabled {
+            return PolishStyle::General;
+        }
+        let clean = |s: &str| {
+            let low = s.trim().to_ascii_lowercase();
+            low.strip_suffix(".exe").unwrap_or(&low).to_string()
+        };
+        let norm = clean(focus_app);
+        if norm.is_empty() {
+            return PolishStyle::General;
+        }
+        for rule in &self.app_rules {
+            if rule.apps.iter().any(|a| {
+                let target = clean(a);
+                !target.is_empty() && norm == target
+            }) {
+                return rule.style;
+            }
+        }
+        PolishStyle::General
     }
 
     /// 选区改写的 rewrite_selection 和 pin_relay 字段已删，旧配置里有也会被忽略。旧模式名在 `Mode::from` 里映射。
@@ -174,6 +239,10 @@ pub fn dir() -> PathBuf {
 
 pub fn get() -> Config {
     cell().read().unwrap().clone()
+}
+
+pub fn learning_enabled() -> bool {
+    cell().read().unwrap().learn
 }
 
 /// 把前端发来的部分字段合进当前设置并存盘，返回合并后的设置。身份字段前端改不了。
@@ -306,5 +375,19 @@ mod tests {
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn style_for_app_matches_exact_process_names_case_insensitively() {
+        use valley_text::polish::PolishStyle;
+        let mut c = super::Config::default();
+        assert_eq!(c.style_for_app("Cursor.exe"), PolishStyle::Agent);
+        assert_eq!(c.style_for_app("code"), PolishStyle::Agent);
+        assert_eq!(c.style_for_app("Weixin.exe"), PolishStyle::Chat);
+        assert_eq!(c.style_for_app("OBSIDIAN.EXE"), PolishStyle::Formal);
+        assert_eq!(c.style_for_app("OpenCode.exe"), PolishStyle::General);
+        assert_eq!(c.style_for_app("notepad.exe"), PolishStyle::General);
+        c.app_styles_enabled = false;
+        assert_eq!(c.style_for_app("Cursor.exe"), PolishStyle::General);
     }
 }

@@ -74,7 +74,6 @@ pub enum Key {
 /// 山谷自己发出的按键带这个标记，钩子据此跳过。
 const OURS: usize = 0x5641_4C4C;
 const VK_ESC: u32 = 0x1B;
-#[cfg(test)]
 const VK_ENTER: u32 = 0x0D;
 const VK_LMENU_U32: u32 = 0xA4;
 const VK_RMENU_U32: u32 = 0xA5;
@@ -145,6 +144,8 @@ impl Drop for Busy {
         BUSY.store(false, Ordering::SeqCst);
     }
 }
+/// 最近一次按回车的系统时间（单调毫秒），纠错学习用来判断「发出去了」。
+pub static ENTER_AT: AtomicU32 = AtomicU32::new(0);
 /// 录新快捷键：设置窗口点了「改」之后，下一组按键交给它，不触发任何功能。
 static CAPTURE: Mutex<Option<(Vec<u32>, Sender<Vec<u32>>)>> = Mutex::new(None);
 /// WH_KEYBOARD_LL 最近一次看到任意键盘事件的单调时间（ms）。
@@ -1009,6 +1010,9 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
     }
 
     sync_stale_down(&RAW_DOWN, vk, talk);
+    if vk == VK_ENTER {
+        ENTER_AT.store(now as u32, Ordering::Relaxed);
+    }
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
         if now.saturating_sub(LAST_ESC_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
             LAST_ESC_FIRE_MS.store(now, Ordering::Relaxed);
@@ -1345,6 +1349,9 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     set_bit(&SWALLOWED, vk, false);
     sync_stale_down(&DOWN, vk, talk);
 
+    if vk == VK_ENTER {
+        ENTER_AT.store(now as u32, Ordering::Relaxed);
+    }
     if vk == VK_ESC && BUSY.load(Ordering::Relaxed) {
         if now.saturating_sub(LAST_ESC_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
             LAST_ESC_FIRE_MS.store(now, Ordering::Relaxed);
@@ -1957,7 +1964,58 @@ pub fn classify(el: &IUIAutomationElement) -> (Focus, String) {
     }
 }
 
+#[windows::core::implement(IUIAutomationEventHandler)]
+struct TextChanged(std::sync::mpsc::SyncSender<()>);
+
+impl IUIAutomationEventHandler_Impl for TextChanged_Impl {
+    fn HandleAutomationEvent(
+        &self,
+        _: windows_core::Ref<'_, IUIAutomationElement>,
+        _: UIA_EVENT_ID,
+    ) -> windows_core::Result<()> {
+        let _ = self.0.try_send(());
+        Ok(())
+    }
+}
+
+pub struct TextEvents<'a> {
+    uia: &'a Uia,
+    element: &'a IUIAutomationElement,
+    handler: IUIAutomationEventHandler,
+    rx: std::sync::mpsc::Receiver<()>,
+}
+
+impl TextEvents<'_> {
+    /// 等文字变化事件，最多 140 ms。返回这段时间里是否真来了事件（判断组字要用）。
+    pub fn wait(&self) -> bool {
+        self.rx.recv_timeout(Duration::from_millis(140)).is_ok()
+    }
+}
+
+impl Drop for TextEvents<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.uia.0.RemoveAutomationEventHandler(UIA_Text_TextChangedEventId, self.element, &self.handler);
+        }
+    }
+}
+
 impl Uia {
+    pub fn text_events<'a>(&'a self, el: &'a IUIAutomationElement) -> TextEvents<'a> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handler: IUIAutomationEventHandler = TextChanged(tx).into();
+        unsafe {
+            let _ = self.0.AddAutomationEventHandler(
+                UIA_Text_TextChangedEventId,
+                el,
+                TreeScope_Element,
+                None,
+                &handler,
+            );
+        }
+        TextEvents { uia: self, element: el, handler, rx }
+    }
+
     pub fn field_id(&self) -> Option<Vec<i32>> {
         let el = self.focused()?;
         field_id(&el)
@@ -1969,6 +2027,67 @@ pub fn field_id(el: &IUIAutomationElement) -> Option<Vec<i32>> {
         if el.CurrentIsPassword().ok()?.as_bool() { return None; }
         let id = runtime_id(el.GetRuntimeId().ok()?);
         (!id.is_empty()).then_some(id)
+    }
+}
+
+/// 输入法组字范围里的文字（读不到算空）。
+pub fn composition_text(el: &IUIAutomationElement) -> String {
+    unsafe {
+        el.GetCurrentPatternAs::<IUIAutomationTextEditPattern>(UIA_TextEditPatternId)
+            .and_then(|pattern| pattern.GetActiveComposition())
+            .and_then(|range| range.GetText(64))
+            .map(|text| text.to_string())
+            .unwrap_or_default()
+    }
+}
+
+pub enum EditWindow {
+    Local(IUIAutomationTextRange),
+    Editor,
+    Value,
+}
+
+impl EditWindow {
+    pub fn near_caret(el: &IUIAutomationElement, length: usize) -> Option<Self> {
+        unsafe {
+            let pattern = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+            let caret = el
+                .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+                .ok()
+                .and_then(|p| {
+                    let mut active = windows_core::BOOL::default();
+                    let range = p.GetCaretRange(&mut active).ok()?;
+                    active.as_bool().then_some(range)
+                })
+                .or_else(|| pattern.GetSelection().ok()?.GetElement(0).ok())?;
+            caret.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(length as i32 + 160)).ok()?;
+            caret.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 160).ok()?;
+            Some(Self::Local(caret))
+        }
+    }
+
+    pub fn read(&self, el: &IUIAutomationElement, limit: usize) -> Option<String> {
+        unsafe {
+            if el.CurrentIsPassword().ok()?.as_bool() { return None; }
+            let value = match self {
+                Self::Local(range) => range.GetText(limit as i32 + 1).ok()?,
+                Self::Editor => {
+                    if el.CurrentControlType().ok()? != UIA_EditControlTypeId { return None; }
+                    el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        .ok()?
+                        .DocumentRange()
+                        .ok()?
+                        .GetText(limit as i32 + 1)
+                        .ok()?
+                }
+                Self::Value => el
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .ok()?
+                    .CurrentValue()
+                    .ok()?,
+            };
+            (value.len() <= limit).then(|| value.to_string())
+        }
     }
 }
 

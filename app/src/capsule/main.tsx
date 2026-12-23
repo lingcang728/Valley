@@ -5,11 +5,11 @@ import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { GlassButton, setGlassTempo } from '@/components/liquid-glass'
 import { RecordingBall } from './RecordingBall'
 import { CapsuleView, type CapsuleState } from './CapsuleView'
 
-setGlassTempo('quick')
+// 透明胶囊窗口固定浅色视觉变量
+document.documentElement.dataset.theme = 'light'
 
 interface CapsulePayload {
   state: CapsuleState | 'ball'
@@ -26,7 +26,6 @@ interface CapsulePayload {
 function CapsuleApp() {
   const [payload, setPayload] = useState<CapsulePayload>({ state: 'hidden', text: '', note: '' })
   const [typeless, setTypeless] = useState(false)
-  // 电平直接写进 Ref，只有波纹条订阅采样。
   const levelRef = useRef({ value: 0, at: -Infinity })
 
   useEffect(() => {
@@ -56,13 +55,18 @@ function CapsuleApp() {
     return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} level={levelRef} />
   }
   if (payload.state === 'ball') return null
-  if (payload.floating && (payload.state === 'error' || payload.state === 'toast')) {
-    return <div className="floating-note">
-      <GlassButton size="sm" pull={false} className="max-w-[calc(100vw-24px)] text-hint text-ink"
-        onClick={() => void invoke('capsule_close', { id: payload.generation })}>
-        <span className="truncate">{payload.text}</span>
-      </GlassButton>
-    </div>
+  if (payload.floating && (payload.state === 'error' || (payload.state === 'toast' && !payload.note.startsWith('undo\x1f')))) {
+    return (
+      <div className="floating-note">
+        <button
+          type="button"
+          className="capsule-pill-light max-w-[calc(100vw-24px)] cursor-pointer text-hint font-medium text-ink"
+          onClick={() => void invoke('capsule_close', { id: payload.generation })}
+        >
+          <span className="truncate">{payload.text}</span>
+        </button>
+      </div>
+    )
   }
   return (
     <CapsuleView

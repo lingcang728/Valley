@@ -3,32 +3,29 @@
 先读完这一页再动手。这里每一条都来自真实翻车：2026-12-10 之前有执行方改错了一大片，用户很生气。
 现行的已定决定记在 `docs/decisions.md`，本文只管「怎么干活」。（旧的 `plan.md` 已过时，用户 2026-12-15 删除，不要恢复。）和 `docs/decisions.md` 冲突时，以用户在对话里最新说的为准，然后把两份文档改一致。
 
-## 1. 组件：只许用玻璃组件库，一个字都不许改
+## 1. 组件：统一用自研 Alight 组件库（2026-12-23 切换）
 
-- 界面控件**只能**用 `app/src/components/liquid-glass/`，它是 [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass) 原样拷进来的（MIT）。
-- **不许改这个目录里的任何文件**：不改源码、不改样式、不改默认值、不“顺手修 bug”、不删没用到的文件。2026-12-10 已逐个文件和 GitHub 原库核对过，没有本地改动。
-- 要升级：从原库整个目录重新拷一遍覆盖，不挑着拷单个文件。升级后核对一遍，在 `docs/decisions.md` 记下日期和原库提交号。
-- 只能通过 props 和 `className` 用它。按钮用 `GlassButton`，切换用 `GlassTabs`，开关用 `controls/Switch`，菜单用 `glass-menu`，问号说明用 `glass-popover`，卡片浮层用 `GlassCard`，胶囊用 `GlassButtonGroup`。
-- **不许**自己另写一套按钮、开关、下拉、分段控件、弹窗，也不许引入别的 UI 库（shadcn、MUI、Radix 直用、Headless UI 等）。组件库缺的东西先问用户。
-- 面板（`.card`）、行（`Row`）、标签（`Tag`）是普通元素，在 `app/src/pages/ui.tsx`。玻璃只给控件和浮在上层的东西，普通卡片不加模糊。
-- 图标只用已经装好的 `@hugeicons/core-free-icons`（组件库自己也用它）。不用 emoji 当图标。
+- 界面交互控件统一使用自研的 **`@alightjs/core@0.1.1` + `@alightjs/react@0.1.1`**（[lingcang728/Alight](https://github.com/lingcang728/Alight)，2026-12-23 替代原 2 万行 WebGL `liquid-glass` 与 `@ui-sdk/*`）。
+- 切换器用 `SegmentTrack`（支持按住拖动，快切零回弹飞跳），开关用 `GlassSwitch`（支持点按和拖动），问号说明用 `GlassPopover`（从按钮原位形变长出、下拉抓手或 Esc 原路缩回），下拉菜单用 `GlassMenu`（支持按住拖选释放），弹窗用 `ModalDialog`（「从哪来回哪去」折返飞行），数字变化用 `RollingNumber`，设置页左右翻滚大卡片用 `@alightjs/react/experimental` 的 `CardDeck`（仅 Coverflow，隐藏 Wallet 纵向卡叠，居中展开零重影），换主题用 `revealTheme`（连切即时中断并从新目标按钮中心起圆），应用启动挂载 `installMotionInterrupt()` 与 `installGlassTips()`。
+- **不许**引入别的重型 UI 库（shadcn、MUI、Radix 直用、Headless UI 等）；组件库缺的薄容器（如 `Row`、`Tag`、`TextInput`、`ActionButton`、`Toast`）收在 `app/src/pages/ui.tsx` 与 `app/src/components/Toast.tsx`，样式消费 `--al-*` 与 `@theme` token。
+- 图标统一用已装好的 `@hugeicons/core-free-icons`，通过 `app/src/components/AlightIcons.tsx` 注入 Alight `IconProvider`。不用 emoji 当图标。
 
-## 2. 界面规矩（用户 2026-12-10 定，2026-12-11 修订）
+## 2. 界面规矩（2026-12-23 Bento 视觉与核心升级定稿）
 
-- **顶部导航，三项**：听写 / 词典 / 设置，放在顶栏正中的 `GlassTabs` 里（照 ZeppBridge 的悬浮顶栏）。不要改回左侧侧栏，不要加第四项；新内容进页面里，不占导航位。
-  - 听写 = 模式、快捷键、麦克风（含 Relay 和轻声测试）。模式卡右上角进二级页「洞察」和「历史记录」（返回键回卡叠，不占导航位）。
-  - 词典 = 待确认（手动添加 + 历史导入待分拣，一张卡，已移除后台自动学词开关）、词条（含收到的、已忽略）、试一句。历史页双录对照支持一键「收词」。
-  - 设置 = 胶囊预览、关于。
-  - 听写（3 张卡）与词典（3 张卡）是等高垂直居中的卡叠（`app/src/pages/deck.tsx` + `app/src/lib/coverflow.ts`，照搬 ZeppBridge 设置页的 coverflow）：所有卡统一高度、顶底齐平，正中一张正对人，左右紧邻侧转 46°、100% 不透明加同色调遮罩暗化，超过 ±1 格在过首尾接缝前平滑淡隐避免瞬移与露脚；左右拖（卡上除按钮、开关、输入框等控件外任意处横向拖超过 6px 即可翻卡，纵向拖交给列表滚动）/ 滚轮 / ← → / 点侧卡 / 底下玻璃胶囊的箭头翻，首尾相接。**不展开**：所有真玻璃控件常驻挂载，不在翻卡起止时卸载切换静态壳，翻卡零闪烁；换页用 View Transition 只对内容区做约 150ms 淡变（等新页可见玻璃画完再淡出旧页，顶栏实时滑动、不闪白屏）；没有开场动画；翻卡胶囊固定在窗口底部；卡片标题左边不放圆形小图标；卡上文字默认禁选（仅输入框与「试一句」结果可选）。
-  - **设置页（2 张卡：胶囊预览、关于）不用卡叠**：直接等高并排居中两列展示（窄屏自动纵向排布），不倾斜、不需要底部翻卡胶囊。
-  - 顶栏左边只有「山谷」两个字（原生标题栏已经有图标，不再放大图标），右边是浅色 / 深色 / 跟随系统三个图标。
-- **深色模式与换主题**：深色模式是中性石墨灰（背景约 `#161718`、卡片约 `#1f2022`、行/输入框/空状态块约 `#27292b`，山谷绿仅用于强调处），侧卡保持不透明加同色调遮罩暗化；换主题整屏 200ms 同步淡变（等玻璃重采样完成后再淡变，系统主题变化同步生效）。
-- **不铺小字**。行下面不写灰色说明。确实要解释的，放进行右边的问号（`Help`，直接挂在标题旁、不用 portal，不闪烁，点开是玻璃浮层）。左下角那种“本地运行 · 未联网”状态字已删，不要加回来。
-- **固定开启、用户改不了的开关不要展示**（以前“交付”里那几个灰掉的开关就是反例）。
-- **胶囊**：左边深色 ×、右边白色 ✓ 是定稿，不要动。中间从左往右由深色渐变到白色（底层渐变 + `GlassButtonGroup material="clear"` 折射，不改组件库），波形颜色随底色由浅到深。**胶囊下面不显示实时文字**（Cohere 不支持流式，分段出来的半句话会误导），不要加回来。胶囊里不加发光、描边光环。
-- **悬浮球**：快速左右或上下大幅晃动鼠标三个来回呼出（设置 → 听写里可关，默认开），球出现在当前屏幕正中央；点球开始录音，再点完成，右键取消；球和键盘胶囊都能按住拖动；山谷正在处理上一段录音时不呼出。细节见 `docs/decisions.md`「悬浮球」。
-- 颜色、字号只用 `app/src/styles.css` 里 `@theme` 的 token，页面里不写裸色值（设置页那块假桌面背景是唯一例外）。字号最小 13px，正文 15px。
-- 参考：ZeppBridge 的 `docs/development/ui-guidelines.zh-CN.md`（顶栏、一种卡片材质、胶囊选项、说明进 aria/问号），Open Design 的 `G:\Opendesign\craft\anti-ai-slop.md`（不用默认靛紫、不编造数字、不写占位文案）。
+- **CSS 层叠纪律（强制）**：`app/src/styles.css` 显式声明 `@layer theme, base, components, utilities;`，`@import '@alightjs/core/styles.css' layer(components);` 与所有自定义组件样式（`.card` / `.well` / `.list` / `.valley-*` / `.capsule-*`）全部置于 `@layer components` 内，确保 Tailwind `@layer utilities` 始终优先级更高，禁止未分层规则吞掉工具类。
+- **开阔画布 + Bento 独立分卡**：顶部居中悬浮四项玻璃导航 `洞察` / `历史` / `词典` / `设置`（`SegmentTrack variant="glass"`），滚动时内容卡片自然从顶栏毛玻璃背后穿过；全站统一采用「开阔画布 + Bento 独立分卡组」，不再用单张 1060px 大白板套娃。
+  - **洞察（默认首页）**：4 张独立核心指标卡（`StatCard` + `display-num` `RollingNumber`）+ 年度活跃热力图独立卡 + 近 30 天字数 / DeepSeek 花费双栏 Bento 卡；「Typeless 对比实验室」检测到本机安装 Typeless 时默认展开、未安装时默认收起（手动切换后持久化 `valley.insights.labOpen.v3`）。
+  - **历史**：单行工具栏（搜索 + **双录实验室**开关）+ **按日分组 Bento 卡片** + `IntersectionObserver` 流式无限滚动（每批 24 条）；双录统计条内置单一可拖动 `SegmentTrack`（`双录` ↔ `需关注`），其余归因统计、同步 Typeless 与复制给 Agent 收进「双录实验室」抽屉；展开详情精简为原文/整理稿、精简摘要与底层元信息三层。
+  - **词典**：三源合一免重启热更新工作台——界面统一为 `我的词库`（隐藏 `learned.json` / `vocab.json` / Typeless 导入来源标签，全部条目统一支持行内增删别名与删除，48 条分批加载 + 单一按需编辑器）、`语境提示组`（可视化热改 `vocab.json` `context` 段）、`已忽略`；「待确认」仅在有待办时浮在顶部。
+  - **设置**：保留 3D 左右翻滚大卡片（`CardDeck` `defaultLayout="cover"`，`flightHost={() => document.body}`，全部 5 卡统一 `narrow: true` 居中展开，移除旧 `data-deck-preopen` 补丁），**隐藏 Wallet 纵向卡叠**（`.al-deck-unbox { display: none; }`），覆盖 5 张大卡（`模式与模型`、`快捷键与悬浮球`、`麦克风`、`胶囊预览`、`系统与关于`）；表面摘要与点开内容一致，`胶囊预览` 封面自动 6 态轮播（含 6 段进度条），展开后使用 `SegmentTrack variant="glass"` 切换预览。
+  - 顶栏左边是山谷图标 + 「山谷」字标，右边是浅色 / 深色 / 跟随系统三档 `SegmentTrack iconOnly`。切页舞台禁止全屏 `filter: blur()` 动画并保留已访问页面挂载以消除切页卡顿。
+- **双主题配色（「晨雾青谷 & 沉稳岩灰」）**：浅色为温润青瓷绿 `#2c8a68`（画布 `#f3f6f4`，不过艳不发沉，图表悬停保持蓝/绿主色不发黑）；深色为沉稳哑光岩灰三层（`#171a1c` → `#1e2226` → `#262b30` + 深松青绿低饱和强调 `--al-accent: #2c7a5f` / `--al-cap-ink: #57a688`），**深色主按钮与选中态统一采用深松青绿低饱和样式（禁止刺眼荧光薄荷绿）**；历史与词典条目采用立体 `.item-card`（禁止非整数 `scale` 防止文字模糊、无刺眼绿框），`GlassMenu` 下拉菜单使用高透真磨砂 `backdrop-filter: blur(30px)` 并保持选中项左对齐高亮。
+- **统一 6 阶字号与按钮等高**：Tailwind `--text-*` 与 Alight `--al-fs-*` 严格同步（`13 / 13.5 / 15 / 15.5 / 18 / 26px`），最小 13px，正文 15px；按钮统一走 `ActionButton`（`.valley-btn`），`sm` 严格 `32px`、`md` 严格 `36px`。
+- **不铺小字**。行下面不写灰色说明；需要解释的进右侧问号（`Help` → Alight `GlassPopover`）。
+- **固定开启、用户改不了的开关不要展示**。
+- **胶囊与结果卡**：录音胶囊左边深色 ×、右边纯白 ✓ 是定稿，不要动。中间从左往右由深石墨经雾银渐变到纯白（OKLAB 渐变，零 WebGL，无实时文字、无外发光）；「整理中」左端深石墨承接 ×、右端纯白承接 ✓、中间宽阔亮雾白让 `••• 整理中` 严格居中，左右按钮全程 100% 不透明不发灰不变透镜；拖动胶囊时 `overlay_move` 保持 Typeless 跟录小圆点宽度（`316px`）。无输入框 / 切窗时的结果卡使用简短文案（`窗口已切换 · 已复制` 等）及一体化 28px 扁平三按钮（`展开` / `复制` / `×`）。手动改词自动学词触发时，胶囊弹出 `已将 X 改为 Y` 与一键 `撤销` 按钮。
+- **悬浮球**：快速左右或上下大幅晃动鼠标三个来回呼出（设置 → 快捷键与悬浮球里可关，默认开），球出现在当前屏幕正中央；点球开始录音，再点完成，右键取消；球和键盘胶囊都能按住拖动；山谷正在处理上一段录音时不呼出。细节见 `docs/decisions.md`「悬浮球」。
+- 颜色、字号只用 `app/src/styles.css` 里 `@theme` 与 `--al-*` token，页面里不写裸色值（设置页「胶囊预览」假桌面背景是唯一例外）。
 
 ## 3. 改之前先看，改之后要验
 
@@ -45,7 +42,7 @@
 | `docs/decisions.md` | 现行已定决定（短）：模式分工、ASR、学词、评测指标 | 改了就要和代码一致 |
 | `AGENTS.md` | 本文 | 用户同意后改 |
 | `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例） | 正常开发 |
-| `app/src/components/liquid-glass/` | 玻璃组件库原样拷贝 | **不许改** |
+| `app/src/components/` | `AlightIcons.tsx`（Alight 图标桥）与 `Toast.tsx`（轻量通知）；原 `liquid-glass/` 已于 2026-12-23 删除改用 `@alightjs/core` + `@alightjs/react` | 正常开发 |
 | `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；新的写歪写法加到数据目录的 `vocab.json`（`%APPDATA%\local.valley.voice\`，重启山谷生效）；同目录的 `seed-aliases.json` 只是新装时的默认值 |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
 | `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/corpus/` 是本人语料和 bench_ls200（2026-12-15 从 `G:\ValleyCorpus` 搬来，不进 git），`eval/results/` 是结果 | 脚本可改，数据不删 |

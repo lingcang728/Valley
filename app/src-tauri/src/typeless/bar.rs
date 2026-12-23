@@ -52,10 +52,15 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 最近一次观测到 Typeless `Status` 窗口处于撑开状态的时间（`win::now_ms`）。
 static LAST_BUSY_MS: AtomicU64 = AtomicU64::new(0);
 static SINK: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
+static PASTE_SINK: OnceLock<Box<dyn Fn(i64, u64) + Send + Sync>> = OnceLock::new();
 static STATE: Mutex<WatchMachine> = Mutex::new(WatchMachine::new());
 
 pub fn on_change(f: impl Fn(bool) + Send + Sync + 'static) {
     let _ = SINK.set(Box::new(f));
+}
+
+pub fn on_paste_latency(f: impl Fn(i64, u64) + Send + Sync + 'static) {
+    let _ = PASTE_SINK.set(Box::new(f));
 }
 
 pub fn active() -> bool {
@@ -415,6 +420,11 @@ fn watch() {
     let mut cached_mic: Option<bool> = None;
 
     loop {
+        if let Some((started, paste_ms)) = super::take_pending_paste_ms() {
+            if let Some(f) = PASTE_SINK.get() {
+                f(started, paste_ms);
+            }
+        }
         let now = win::now_ms();
         let mut state = if hwnd != 0 { probe(hwnd) } else { None };
         if state.is_none() {

@@ -1,65 +1,57 @@
-// 页面共用的卡片框架、行、标签、问号与玻璃控件封装。
-// 玻璃只用在控件和浮层上，卡片本体是普通元素。
-// 所有玻璃控件始终保持挂载，不在翻卡起止时切换静态壳与真玻璃，彻底消除翻卡时的问号、开关与按钮闪烁。
-import { createContext, Fragment, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+// 山谷 Valley 共用页面基元：基于 @alightjs/react 与 @alightjs/core。
+import { forwardRef, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode } from 'react'
 import { HugeiconsIcon } from '@hugeicons/react'
-import { Cancel01Icon, HelpCircleIcon } from '@hugeicons/core-free-icons'
-import { GlassButton, GlassTabs, type GlassButtonProps, type GlassTabsProps } from '@/components/liquid-glass'
-import { GlassPopover, GlassPopoverClose, GlassPopoverContent, GlassPopoverTitle, GlassPopoverTrigger } from '@/components/liquid-glass/glass-popover'
-import { Switch } from '@/components/liquid-glass/controls/Switch'
-import { usePopup } from '@/lib/popup'
-import { useResolvedTheme } from '@/lib/theme'
+import { ArrowDown01Icon, Cancel01Icon } from '@hugeicons/core-free-icons'
+import { GlassMenu, GlassPopover, GlassSwitch, RollingNumber, type GlassPopoverHandle } from '@alightjs/react'
 
-/** 卡叠内每张卡是否位于正中（仅用于开关麦克风采音等副效果，不再卸载控件）。 */
-export interface CardContextValue {
-  centered: boolean
-}
-export const CardContext = createContext<CardContextValue>({ centered: true })
-export const useCardState = () => useContext(CardContext)
-
-/** 按当前主题从 --color-brand token 读取山谷品牌绿（Switch 只接受色值，不接受 CSS 变量）。 */
-export function useBrandColor(): string {
-  const theme = useResolvedTheme()
-  return useMemo(() => {
-    if (typeof document === 'undefined') return ''
-    return getComputedStyle(document.documentElement).getPropertyValue('--color-brand').trim()
-  }, [theme])
-}
-
-/** 一张卡的完整内容：标题、问号、右上角状态/控件直接挂在标题栏里，下面是撑满剩余高度的正文区。 */
-export function Card({
+/** Bento 分卡容器：开阔画布上的独立圆角卡片，支持标题、副标、问号与右侧操作槽。 */
+export function BentoCard({
   title,
+  subtitle,
   help,
-  aside,
-  children,
+  actions,
   className = '',
+  bodyClassName = '',
+  index = 0,
+  children,
 }: {
-  title: string
+  title?: ReactNode
+  subtitle?: ReactNode
   help?: ReactNode
-  aside?: ReactNode
-  children: ReactNode
+  actions?: ReactNode
   className?: string
+  bodyClassName?: string
+  index?: number
+  children: ReactNode
 }) {
   return (
-    <>
-      <header data-cover-head className="cover-head">
-        <h2 data-glass-skip="" className="text-[19px] font-semibold tracking-tight">{title}</h2>
-        {help && <Help title={title}>{help}</Help>}
-        {aside && <div className="ml-auto flex items-center gap-2 text-hint text-muted">{aside}</div>}
-      </header>
-      <div data-cover-body className={`cover-body ${className}`}>
-        <section className="flex min-h-full flex-col pt-3 pb-2">{children}</section>
-      </div>
-    </>
+    <section
+      className={`card stagger-in px-5 py-5 lg:px-6 ${className}`}
+      style={{ '--i': index } as React.CSSProperties}
+    >
+      {(title || actions) && (
+        <header className="mb-4 flex flex-wrap items-center gap-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              {title && <h3 className="text-section font-semibold text-ink">{title}</h3>}
+              {help && <Help title={typeof title === 'string' ? title : undefined}>{help}</Help>}
+            </div>
+            {subtitle && <p className="mt-0.5 text-meta text-muted">{subtitle}</p>}
+          </div>
+          {actions && <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+        </header>
+      )}
+      <div className={bodyClassName}>{children}</div>
+    </section>
   )
 }
 
-/** 标签在左，值或控件在右。需要解释的放进右边的问号里，不在下面铺小字。 */
+/** 标签在左，值或控件在右。需要解释的放进标题旁问号（Alight GlassPopover 原位形变），不在下面铺小字。 */
 export function Row({ label, help, children }: { label: ReactNode; help?: ReactNode; children?: ReactNode }) {
   return (
     <div className="flex min-h-14 items-center justify-between gap-6 border-t border-line py-2.5 first-of-type:border-t-0">
       <div className="flex min-w-0 items-center gap-2 text-label font-medium text-ink">
-        <span data-glass-skip="" className="min-w-0 truncate">{label}</span>
+        <span className="min-w-0 truncate">{label}</span>
         {help && <Help title={typeof label === 'string' ? label : undefined}>{help}</Help>}
       </div>
       <div className="flex shrink-0 items-center gap-2">{children}</div>
@@ -67,95 +59,227 @@ export function Row({ label, help, children }: { label: ReactNode; help?: ReactN
   )
 }
 
-/** 问号：常驻真实 GlassPopover，和标题一起渲染，位置固定，翻卡不卸载、不重建、不闪烁。 */
+/** 问号说明：使用 Alight GlassPopover，从按钮原位长出、下拉抓手或 Esc 原路缩回。 */
 export function Help({ title, children }: { title?: string; children: ReactNode }) {
-  const popup = usePopup()
+  const [open, setOpen] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popRef = useRef<GlassPopoverHandle | null>(null)
+  const titleId = useId()
+  const markdown = typeof children === 'string' ? children : undefined
+
+  useEffect(() => {
+    if (!open) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      e.preventDefault()
+      e.stopPropagation()
+      void popRef.current?.close()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [open])
+
   return (
-    <GlassPopover {...popup}>
-      <GlassPopoverTrigger
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="valley-help-btn"
         aria-label={title ? `${title}的说明` : '说明'}
-        className="glass-fallback help-anchor !size-7 !px-0 !text-[13px] !font-semibold text-muted"
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
       >
         ?
-      </GlassPopoverTrigger>
-      <GlassPopoverContent over="edge" side="bottom" align="center" collisionPadding={20} className="w-[22rem] max-w-[calc(100vw-2.5rem)] rounded-[22px] px-5 pt-3.5 pb-5">
-        <div className="mb-1 flex items-center gap-3">
-          {title ? (
-            <GlassPopoverTitle className="help-title !m-0 min-w-0 flex-1">
-              <span className="help-mark">
-                <HugeiconsIcon icon={HelpCircleIcon} size={16} />
-              </span>
-              {title}
-            </GlassPopoverTitle>
-          ) : (
-            <span className="flex-1" />
-          )}
-          <GlassPopoverClose aria-label="关闭" className="!size-8 !px-0">
-            <HugeiconsIcon icon={Cancel01Icon} />
-          </GlassPopoverClose>
-        </div>
-        <div className="help-scroll">
-          {typeof children === 'string' ? <Prose text={children} /> : <div className="prose-help">{children}</div>}
-        </div>
-      </GlassPopoverContent>
-    </GlassPopover>
+      </button>
+      {open && (
+        <GlassPopover
+          ref={popRef}
+          anchor={triggerRef.current}
+          labelledby={title ? titleId : undefined}
+          title={title}
+          icon="help"
+          width={360}
+          markdown={markdown}
+          onClose={() => setOpen(false)}
+        >
+          {markdown ? undefined : <div className="text-hint leading-relaxed text-ink-2">{children}</div>}
+        </GlassPopover>
+      )}
+    </>
   )
 }
 
-/** 卡片内按钮：常驻真实 GlassButton，不再翻卡卸载重建。 */
-export function CardButton({ size = 'sm', className = '', ...rest }: GlassButtonProps) {
-  return <GlassButton size={size} className={`glass-fallback ${className}`} {...rest} />
+export interface ActionButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  tone?: 'default' | 'primary' | 'danger' | 'quiet'
+  size?: 'sm' | 'md'
+  icon?: ReactNode
+  iconOnly?: boolean
 }
 
-/** 按生效主题重建 GlassTabs，确保 GlassLens 始终用新主题的文字色与胶囊色重测，杜绝深切浅出现白字白底。 */
-export function CardTabs<T extends string>(props: GlassTabsProps<T>) {
-  const theme = useResolvedTheme()
-  return <GlassTabs key={theme} {...props} />
-}
+/** 统一等高按钮基元：sm=32px、md=36px，彻底消除 primary/danger/default 混排高度不一致。 */
+export const ActionButton = forwardRef<HTMLButtonElement, ActionButtonProps>(function ActionButton(
+  { tone = 'default', size = 'sm', icon, iconOnly = false, className = '', children, type = 'button', ...rest },
+  ref,
+) {
+  const toneClass =
+    tone === 'primary'
+      ? 'valley-btn-primary'
+      : tone === 'danger'
+        ? 'valley-btn-danger'
+        : tone === 'quiet'
+          ? 'valley-btn-quiet'
+          : 'valley-btn-default'
+  const sizeClass = size === 'md' ? 'valley-btn-md' : 'valley-btn-sm'
+  const iconClass = iconOnly ? 'valley-btn-icon' : ''
+  const svgTint = tone === 'default' && !iconOnly ? 'text-brand' : ''
 
-/** 卡片内开关：常驻真实液态玻璃 Switch，不再翻卡卸载导致画布空白闪烁。 */
-export function CardSwitch({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
-  const brand = useBrandColor()
-  return <Switch label="" color={brand} checked={checked} onChange={onChange} />
-}
-
-/** 一小段 Markdown：空行分段，「- 」开头是列表，「#### 」是小标题，行内 **加粗** 和 `代码`。只认这几样，够问号用。 */
-export function Prose({ text }: { text: string }) {
-  const blocks = text.trim().split(/\n\s*\n/)
   return (
-    <div className="prose-help">
-      {blocks.map((b, i) => {
-        let lines = b.split('\n').map((l) => l.trim())
-        const head = lines[0].startsWith('#### ') ? lines[0].slice(5) : null
-        if (head !== null) lines = lines.slice(1)
-        const body = !lines.length ? null : lines.every((l) => l.startsWith('- ')) ? (
-          <ul>
-            {lines.map((l, j) => (
-              <li key={j}>{inline(l.slice(2))}</li>
-            ))}
-          </ul>
-        ) : (
-          <p>{inline(lines.join(''))}</p>
-        )
-        return (
-          <Fragment key={i}>
-            {head !== null && <h4>{inline(head)}</h4>}
-            {body}
-          </Fragment>
-        )
-      })}
+    <button
+      ref={ref}
+      type={type}
+      className={`valley-btn ${toneClass} ${sizeClass} ${iconClass} ${className}`}
+      {...rest}
+    >
+      {icon && <span className={`inline-flex shrink-0 items-center [&_svg]:size-4 ${svgTint}`}>{icon}</span>}
+      {children}
+    </button>
+  )
+})
+
+export interface SelectOption {
+  value: string
+  label: string
+  menuLabel?: string
+}
+
+/** 下拉选择器：基于 Alight GlassMenu（支持点击选择，也支持按住按钮往下拖到目标项松手即选）。 */
+export function SelectMenu({
+  value,
+  options,
+  onChange,
+  label,
+  display,
+  icon,
+  width = 240,
+  className = '',
+}: {
+  value: string
+  options: readonly SelectOption[]
+  onChange: (value: string) => void
+  label: string
+  display?: string
+  icon?: ReactNode
+  width?: number
+  className?: string
+}) {
+  const [open, setOpen] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const openedByDownRef = useRef(false)
+  const current = options.find((o) => o.value === value)
+  const text = display ?? current?.label ?? ''
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || open) return
+          openedByDownRef.current = true
+          setOpen(true)
+        }}
+        onClick={() => {
+          if (openedByDownRef.current) {
+            openedByDownRef.current = false
+            return
+          }
+          setOpen((v) => !v)
+        }}
+        className={`valley-btn valley-btn-default valley-btn-sm max-w-64 ${className}`}
+      >
+        {icon && <span className="inline-flex shrink-0 items-center text-brand [&_svg]:size-4">{icon}</span>}
+        <span className="min-w-0 truncate">{text}</span>
+        <HugeiconsIcon icon={ArrowDown01Icon} size={15} className="shrink-0 text-muted" />
+      </button>
+      <GlassMenu
+        open={open}
+        anchor={triggerRef.current}
+        label={label}
+        width={width}
+        items={options.map((o) => ({
+          key: o.value,
+          label: o.menuLabel ?? o.label,
+          icon: o.value === value ? 'check' : undefined,
+        }))}
+        onSelect={(key) => onChange(key)}
+        onClose={() => {
+          openedByDownRef.current = false
+          setOpen(false)
+        }}
+      />
+    </>
+  )
+}
+
+export interface TextInputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'size' | 'onChange'> {
+  value: string
+  onValueChange: (value: string) => void
+  size?: 'sm' | 'md'
+  start?: ReactNode
+  clearLabel?: string
+  inputClassName?: string
+}
+
+/** 凹槽输入框：基于 Alight .al-inset 材质，带可选前导图标与一键清空。 */
+export const TextInput = forwardRef<HTMLInputElement, TextInputProps>(function TextInput(
+  { value, onValueChange, size = 'md', start, clearLabel = '清空', className = '', inputClassName = '', ...rest },
+  ref,
+) {
+  const height = size === 'sm' ? 'h-8 text-hint' : 'h-10 text-body'
+  return (
+    <div className={`al-inset relative flex items-center gap-2 px-3 focus-within:ring-2 focus-within:ring-[var(--al-focus)] ${height} ${className}`}>
+      {start && <span className="inline-flex shrink-0 items-center text-muted [&_svg]:size-4">{start}</span>}
+      <input
+        ref={ref}
+        value={value}
+        onChange={(e) => onValueChange(e.target.value)}
+        className={`min-w-0 flex-1 bg-transparent text-ink outline-none placeholder:text-faint ${inputClassName}`}
+        {...rest}
+      />
+      {value && (
+        <button
+          type="button"
+          aria-label={clearLabel}
+          onClick={() => onValueChange('')}
+          className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-faint transition-colors hover:bg-ink/8 hover:text-ink"
+        >
+          <HugeiconsIcon icon={Cancel01Icon} size={13} />
+        </button>
+      )}
     </div>
   )
-}
+})
 
-function inline(s: string): ReactNode {
-  return s.split(/(\*\*[^*]+\*\*|`[^`]+`)/).map((part, i) =>
-    part.startsWith('**') ? <strong key={i}>{part.slice(2, -2)}</strong> : part.startsWith('`') ? <code key={i}>{part.slice(1, -1)}</code> : <Fragment key={i}>{part}</Fragment>,
-  )
+/** 开关：基于 Alight GlassSwitch（支持点按与按住左右拖动）。 */
+export function CardSwitch({
+  checked,
+  onChange,
+  ariaLabel,
+  disabled,
+}: {
+  checked: boolean
+  onChange: (v: boolean) => void
+  ariaLabel?: string
+  disabled?: boolean
+}) {
+  return <GlassSwitch checked={checked} onChange={onChange} ariaLabel={ariaLabel} disabled={disabled} />
 }
 
 const TONES = {
-  neutral: 'bg-ink/[0.06] text-ink-2',
+  neutral: 'bg-ink/[0.065] text-ink-2',
   green: 'bg-brand-soft text-brand-strong',
   amber: 'bg-amber-500/15 text-amber-900 dark:text-amber-200',
   blue: 'bg-sky-600/10 text-sky-800 dark:bg-sky-400/15 dark:text-sky-200',
@@ -164,21 +288,68 @@ const TONES = {
 export type Tone = keyof typeof TONES
 
 export function Tag({ children, tone = 'neutral' }: { children: ReactNode; tone?: Tone }) {
-  return <span className={`inline-flex h-7 items-center rounded-full px-3 text-meta font-medium whitespace-nowrap ${TONES[tone]}`}>{children}</span>
+  return <span className={`inline-flex h-6 items-center rounded-full px-2.5 text-meta font-medium whitespace-nowrap ${TONES[tone]}`}>{children}</span>
 }
 
-export function Stat({ label, value, tone }: { label: ReactNode; value: ReactNode; tone?: 'brand' }) {
+/** 凹槽轻量统计块（卡片内部使用） */
+export function Stat({
+  label,
+  value,
+  tone,
+  roll = false,
+}: {
+  label: ReactNode
+  value: ReactNode
+  tone?: 'brand'
+  roll?: boolean
+}) {
   return (
     <div className="well px-4 py-3">
       <div className="text-meta text-muted">{label}</div>
-      <div className={`mt-0.5 text-[22px] font-semibold tracking-tight tabular-nums ${tone === 'brand' ? 'text-brand-strong' : ''}`}>{value}</div>
+      <div className={`display-num mt-0.5 text-[22px] font-semibold ${tone === 'brand' ? 'text-brand-strong' : 'text-ink'}`}>
+        {roll && typeof value === 'string' ? <RollingNumber value={value} /> : value}
+      </div>
     </div>
   )
 }
 
-/** 空状态：居中撑满卡片剩余区，让短内容卡片与同组卡片高度齐平时观感舒展自然。 */
+/** 独立 Bento 大指标卡（洞察首页顶排使用） */
+export function StatCard({
+  label,
+  value,
+  meta,
+  tone,
+  roll = false,
+  index = 0,
+}: {
+  label: ReactNode
+  value: ReactNode
+  meta?: ReactNode
+  tone?: 'brand'
+  roll?: boolean
+  index?: number
+}) {
+  return (
+    <div
+      className={`card stagger-in flex flex-col justify-between px-5 py-4 ${
+        tone === 'brand'
+          ? 'bg-[radial-gradient(240px_120px_at_0%_0%,rgb(69_160_122_/_0.14),transparent_72%),var(--mat-card)]'
+          : ''
+      }`}
+      style={{ '--i': index } as React.CSSProperties}
+    >
+      <div className="text-meta font-medium text-muted">{label}</div>
+      <div className={`display-num mt-1.5 text-display font-semibold ${tone === 'brand' ? 'text-brand-strong' : 'text-ink'}`}>
+        {roll && typeof value === 'string' ? <RollingNumber value={value} /> : value}
+      </div>
+      {meta && <div className="mt-1.5 text-meta text-faint">{meta}</div>}
+    </div>
+  )
+}
+
+/** 空状态块 */
 export function Empty({ children, className = '' }: { children: ReactNode; className?: string }) {
-  return <div className={`well flex flex-1 min-h-28 items-center justify-center px-4 py-6 text-center text-body text-muted ${className}`}>{children}</div>
+  return <div className={`well flex min-h-28 flex-1 items-center justify-center px-5 py-6 text-center text-body text-muted ${className}`}>{children}</div>
 }
 
 /** 设置存在 localStorage，键名带 valley. 前缀。 */
@@ -192,7 +363,11 @@ export function useStored<T>(key: string, initial: T) {
     }
   })
   useEffect(() => {
-    localStorage.setItem(`valley.${key}`, JSON.stringify(v))
+    try {
+      localStorage.setItem(`valley.${key}`, JSON.stringify(v))
+    } catch {
+      // ignore storage errors
+    }
   }, [key, v])
   return [v, setV] as const
 }

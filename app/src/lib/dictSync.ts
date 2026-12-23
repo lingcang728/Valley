@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { toast } from '@/components/liquid-glass/glass-toast'
+import { toast } from '@/components/Toast'
 import { invoke } from '@tauri-apps/api/core'
 import source from '@/data/typeless-dictionary.json'
 import { triage } from '@/lib/triage'

@@ -1,22 +1,13 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { useOverlayDrag } from './useOverlayDrag'
-import { useWave, type Meter } from './useWave'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Cancel01Icon, Copy01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
-import {
-  GlassButton,
-  GlassButtonGroup,
-  GlassButtonGroupItem,
-  GlassButtonGroupText,
-  GlassCard,
-  followGlass,
-} from '@/components/liquid-glass'
+import { useOverlayDrag } from './useOverlayDrag'
+import { useWave, type Meter } from './useWave'
 
-// 胶囊：三段分开的液态玻璃——左深色 ×（取消）、右纯白 ✓（完成/复制）、
-// 中段在录音态用全宽 0%→100% OKLAB 感知均匀液态过渡桥接左深右白，处理/提示态平滑切为居中雾白玻璃。
-// 波形用 21 根纯 GPU scaleY 合成条，按原生采样节奏更新，零布局回流、零 React 逐帧重渲染。
-// 胶囊下不显示实时文字（AGENTS.md §2 已定），无发光、无描边光环。
+// 录音胶囊（定稿外观，零 WebGL）：
+// 左深石墨 ×（取消）、右纯白 ✓（完成/复制）、中段全宽 OKLAB 深→白渐变桥接左深右白，
+// 处理/提示态切为居中雾白玻璃；波形 21 根 GPU scaleY 合成条，无实时文字、无外发光。
 
 export type CapsuleState = 'hidden' | 'listening' | 'working' | 'toast' | 'error' | 'card'
 
@@ -28,11 +19,15 @@ export interface CapsuleViewProps {
   level?: number
   /** 隐藏时停止波纹订阅和定时器。 */
   active?: boolean
-  /** Typeless 也在录或在整理：左边画一个小球（它自己的录音条被山谷藏起来了）。 */
+  /** 是否运行波形动画（默认 true；封面侧卡可设为 false 保持可见但静止省电）。 */
+  animate?: boolean
+  /** Typeless 也在录或在整理：左边画一个小黑球（它自己的录音条被山谷藏起来了）。 */
   typeless?: boolean
+  /** 假桌面预览模式（不调用原生 panel_resize / copy）。 */
+  preview?: boolean
   /** 报错文案 / 提示文案 / 结果卡片正文。 */
   text?: string
-  /** 处理中的副文案（如「自然整理中」）/ 结果卡片底部提示。 */
+  /** 处理中的副文案（如「整理中」）/ 结果卡片顶部状态。 */
   note?: string
   onCancel?: () => void
   onDone?: () => void
@@ -44,12 +39,6 @@ export interface CapsuleViewProps {
 
 const BARS = 21
 
-/**
- * 波形每根竖条颜色：沿全宽 OKLAB 渐变精准保持高对比。
- * - 左段深石墨玻璃：明亮霜白（#f4f8f6）
- * - 中段低饱和雾银：切入高彩度翠绿（chroma 对比让正中绝不发灰隐身）
- * - 右段珠光白玻璃：沉稳深山谷绿（#184e3a）
- */
 function waveBarColor(index: number): string {
   const t = index / (BARS - 1)
   if (t <= 0.36) return 'var(--color-capsule-wave-light)'
@@ -68,7 +57,9 @@ export function CapsuleView({
   levelRef,
   level,
   active = true,
+  animate = true,
   typeless = false,
+  preview = false,
   text = '',
   note = '',
   onCancel,
@@ -78,34 +69,71 @@ export function CapsuleView({
   generation = 0,
   dragId = 0,
 }: CapsuleViewProps) {
-  const root = useRef<HTMLDivElement>(null)
   const { handlers } = useOverlayDrag(dragId, false)
+  const midRef = useRef<HTMLSpanElement | null>(null)
+  const prevStateRef = useRef<CapsuleState>(state)
   const visible = state !== 'hidden' && active
   const renderState: Exclude<CapsuleState, 'hidden'> = state === 'hidden' ? 'listening' : state
 
+  // 高频态切换弹性微缩放（listening ↔ working ↔ error）
   useLayoutEffect(() => {
-    if (visible && root.current) followGlass(root.current)
-  }, [renderState, visible, typeless])
+    const prev = prevStateRef.current
+    prevStateRef.current = state
+    if (!visible || prev === state || prev === 'hidden' || renderState === 'card' || renderState === 'toast') return
+    const el = midRef.current
+    if (!el || typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    for (const a of el.getAnimations()) a.cancel()
+    el.animate(
+      [
+        { transform: 'scale(0.97)' },
+        { transform: 'scale(1.012)', offset: 0.65 },
+        { transform: 'scale(1)' },
+      ],
+      { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+    )
+  }, [state, visible, renderState])
 
   if (renderState === 'card') {
-    return <ResultPanel key={generation} id={generation} text={text} note={note} onClose={onClose} onCopy={onCopy} />
+    return (
+      <ResultPanel
+        key={generation}
+        id={generation}
+        text={text}
+        note={note}
+        preview={preview}
+        onClose={onClose}
+        onCopy={onCopy}
+      />
+    )
   }
 
   if (renderState === 'toast') {
-    const body = (
-      <span className="flex items-center gap-2 px-1.5 text-[14.5px] font-medium whitespace-nowrap text-ink">
-        <HugeiconsIcon icon={Tick02Icon} className="text-valley" />
-        {text}
-      </span>
-    )
+    // 改词学词提示带一键撤销：note 形如 "undo\x1f错词\x1f正词"（lib.rs::show_learned_toast）。
+    const [tag, wrong, right] = note.split('\x1f')
+    const hasUndo = tag === 'undo' && Boolean(wrong) && Boolean(right)
     return (
-      <div
-        ref={root}
-        className={`transition-opacity duration-150 ${visible ? 'rise-in opacity-100' : 'pointer-events-none opacity-0'}`}
-      >
-        <GlassButtonGroup aria-label="山谷提示" size="lg">
-          <GlassButtonGroupText>{body}</GlassButtonGroupText>
-        </GlassButtonGroup>
+      <div className={`transition-opacity duration-150 ${visible ? 'rise-in opacity-100' : 'pointer-events-none opacity-0'}`}>
+        <div role="status" aria-label="山谷提示" className="capsule-pill-light gap-2.5 pr-2">
+          <span className="flex items-center gap-2 text-hint font-medium whitespace-nowrap text-ink">
+            <HugeiconsIcon icon={Tick02Icon} size={16} className="shrink-0 text-valley" />
+            {text}
+          </span>
+          {hasUndo && (
+            <button
+              type="button"
+              aria-label="撤销本次学词"
+              className="capsule-act-subtle font-semibold text-brand-strong"
+              onClick={() => {
+                if (preview) return
+                void invoke('undo_learned', { wrong, right })
+                  .catch(() => {})
+                  .finally(() => { void invoke('capsule_close', { id: generation }) })
+              }}
+            >
+              撤销
+            </button>
+          )}
+        </div>
       </div>
     )
   }
@@ -116,62 +144,58 @@ export function CapsuleView({
   const compact = isListening || renderState === 'working'
   const withTypeless = typeless && compact
 
-  const faceNode = (
-    <span className={`flex items-center justify-center overflow-hidden ${compact ? 'w-[136px]' : 'max-w-[300px] px-2'}`}>
-      <Face
-        state={renderState}
-        levelRef={levelRef}
-        level={level}
-        running={visible && isListening}
-        text={text}
-        note={note}
-        nothing={nothing}
-      />
-    </span>
-  )
-
   return (
     <div
-      ref={root}
       className={`flex items-center gap-1.5 transition-opacity duration-150 ${visible ? 'opacity-100' : 'pointer-events-none opacity-0'}`}
     >
-      {/* 左边小球 = Typeless 也在录；右边留同宽的空位，胶囊仍在窗口正中。 */}
+      {/* 左边小球 = Typeless 也在录；右边留同宽空位，胶囊保持窗口正中。 */}
       {withTypeless && (
-        <GlassButtonGroup aria-label="Typeless 也在录" size="sm" className="rise-in bg-neutral-900/85 text-white">
-          <GlassButtonGroupText className="!w-7 !px-0 !opacity-100">
-            <span aria-hidden className="capsule-dot size-1.5 rounded-full bg-current" />
-          </GlassButtonGroupText>
-        </GlassButtonGroup>
-      )}
-      <GlassButtonGroup aria-label="录音胶囊" size="sm" className="!gap-1.5">
-        <GlassButtonGroup size="sm" className="bg-neutral-900/85 text-white">
-          <GlassButtonGroupItem aria-label="取消" className="!w-7 !px-0" onClick={onCancel}>
-            <HugeiconsIcon icon={Cancel01Icon} />
-          </GlassButtonGroupItem>
-        </GlassButtonGroup>
-        {/* 底层全宽液态渐变胶囊 + 顶层 material="clear" 真液态玻璃折射（不动组件库）。 */}
-        <span {...handlers} className={`relative inline-flex shrink-0 touch-none items-center rounded-full ${dragId ? 'cursor-grab active:cursor-grabbing' : ''}`}>
-          <span
-            aria-hidden
-            className={`pointer-events-none absolute inset-[1px] rounded-full ${isListening ? 'capsule-mid-bg' : 'capsule-mid-bg-soft'}`}
-          />
-          <GlassButtonGroup size="sm" material="clear" tint={isListening ? 0.06 : 0.1} className="pointer-events-none text-ink">
-            <GlassButtonGroupText className="!px-2 !opacity-100">{faceNode}</GlassButtonGroupText>
-          </GlassButtonGroup>
+        <span aria-label="Typeless 也在录" className="capsule-btn-dark rise-in pointer-events-none">
+          <span aria-hidden className="capsule-dot size-1.5 rounded-full bg-current" />
         </span>
-        <GlassButtonGroup size="sm" className="bg-white text-ink">
-          {showCopy ? (
-            <GlassButtonGroupItem aria-label="复制" className="!w-7 !px-0" onClick={onCopy}>
-              <HugeiconsIcon icon={Copy01Icon} />
-            </GlassButtonGroupItem>
-          ) : (
-            <GlassButtonGroupItem aria-label="完成" className="!w-7 !px-0" disabled={!isListening} onClick={onDone}>
-              <HugeiconsIcon icon={Tick02Icon} />
-            </GlassButtonGroupItem>
-          )}
-        </GlassButtonGroup>
-      </GlassButtonGroup>
-      {withTypeless && <span aria-hidden className="w-8 shrink-0" />}
+      )}
+
+      <div role="group" aria-label="录音胶囊" className="flex items-center gap-1.5">
+        <button type="button" aria-label="取消" className="capsule-btn-dark" onClick={onCancel}>
+          <HugeiconsIcon icon={Cancel01Icon} size={14} />
+        </button>
+
+        <span
+          ref={midRef}
+          {...handlers}
+          className={`inline-flex h-[30px] shrink-0 touch-none items-center justify-center rounded-full px-2.5 ${
+            isListening
+              ? 'capsule-mid-bg'
+              : renderState === 'working'
+                ? 'capsule-mid-bg capsule-mid-bg-working'
+                : 'capsule-mid-bg-soft'
+          } ${dragId ? 'cursor-grab active:cursor-grabbing' : ''}`}
+        >
+          <span className={`flex items-center justify-center overflow-hidden ${compact ? 'w-[136px]' : 'max-w-[300px] px-1.5'}`}>
+            <Face
+              state={renderState}
+              levelRef={levelRef}
+              level={level}
+              running={visible && animate && isListening}
+              text={text}
+              note={note}
+              nothing={nothing}
+            />
+          </span>
+        </span>
+
+        {showCopy ? (
+          <button type="button" aria-label="复制" className="capsule-btn-light" onClick={onCopy}>
+            <HugeiconsIcon icon={Copy01Icon} size={14} />
+          </button>
+        ) : (
+          <button type="button" aria-label="完成" className="capsule-btn-light" disabled={!isListening} onClick={onDone}>
+            <HugeiconsIcon icon={Tick02Icon} size={15} />
+          </button>
+        )}
+      </div>
+
+      {withTypeless && <span aria-hidden className="w-[30px] shrink-0" />}
     </div>
   )
 }
@@ -193,34 +217,35 @@ function Face({
   note: string
   nothing: boolean
 }) {
-  if (state === 'listening') return <>
-    {/* 文字占实际字宽，剩余宽度给波形。三字「仅记录」比两字「改写」多占一格。 */}
-    {note && <span className="mr-1.5 shrink-0 text-meta font-semibold whitespace-nowrap text-white">{note}</span>}
-    <Wave rewrite={!!note} levelRef={levelRef} level={level} running={running} />
-  </>
-  if (state === 'working') {
+  if (state === 'listening') {
     return (
-      <span key="dots" className="flex h-6 items-center justify-center gap-1.5">
-        <span className="flex items-center gap-1">
+      <>
+        {note && <span className="mr-1.5 shrink-0 text-meta font-semibold whitespace-nowrap text-white">{note}</span>}
+        <Wave rewrite={!!note} levelRef={levelRef} level={level} running={running} />
+      </>
+    )
+  }
+  if (state === 'working') {
+    // 居中排布呼吸点与「整理中」，背景左右承接黑×白✓，中间留宽亮雾白保证高对比度与视觉居中。
+    return (
+      <span key="dots" className="flex h-6 w-full items-center justify-center gap-2">
+        <span className="flex items-center gap-1" aria-hidden>
           {[0, 1, 2].map((i) => (
             <span
               key={i}
-              className="capsule-dot size-1 rounded-full"
-              style={{
-                background: 'var(--color-capsule-wave-deep)',
-                animationDelay: `${i * 150}ms`,
-              }}
+              className="capsule-dot size-1.5 rounded-full bg-brand"
+              style={{ animationDelay: `${i * 160}ms` }}
             />
           ))}
         </span>
-        {note && <span className="truncate text-meta font-semibold text-ink">{note}</span>}
+        {note && <span className="truncate text-meta font-semibold tracking-tight text-[#16221e]">{note}</span>}
       </span>
     )
   }
   if (nothing) {
-    return <span key="nothing" className="rise-in text-[14.5px] font-medium whitespace-nowrap text-ink">没有听到说话</span>
+    return <span key="nothing" className="rise-in text-hint font-medium whitespace-nowrap text-ink">没有听到说话</span>
   }
-  return <span key="error" className="truncate text-meta font-medium text-danger">{text || '写不进去，点右边复制'}</span>
+  return <span key="error" className="rise-in truncate text-meta font-medium text-danger">{text || '写不进去，点右边复制'}</span>
 }
 
 const TAPERS = Array.from({ length: BARS }, (_, i) => Math.sin(((i + 0.5) / BARS) * Math.PI) ** 0.55)
@@ -231,35 +256,155 @@ function Wave({ rewrite, levelRef, level, running }: { rewrite: boolean; levelRe
   return (
     <span ref={root} className="flex h-5 min-w-0 items-center gap-[3px]" aria-hidden>
       {(rewrite ? COLORS.slice(2, -2) : COLORS).map((color, i) => (
-        <span key={i} className="capsule-wave-bar"
-          style={{ background: color, opacity: 0.78 + 0.22 * TAPERS[rewrite ? i + 2 : i] }} />
+        <span
+          key={i}
+          className="capsule-wave-bar"
+          style={{ background: color, opacity: 0.78 + 0.22 * TAPERS[rewrite ? i + 2 : i] }}
+        />
       ))}
     </span>
   )
 }
 
-function ResultPanel({ id, text, note, onClose, onCopy }: Pick<CapsuleViewProps, 'text' | 'note' | 'onClose' | 'onCopy'> & { id: number }) {
+/**
+ * 结果卡（无输入框 / 切窗 / 剪贴板失败时的安全交付形态）：
+ * 独立 .capsule-result-card 避免与单行 Toast 样式冲突；
+ * 收起态 392px（窗口 424×84），展开态 444px（窗口 476×256），四周充足阴影留白绝不裁切；
+ * 三枚操作按钮严格 28px 等高，展开/收起带顺滑弹性形变。
+ */
+function ResultPanel({
+  id,
+  text = '',
+  note = '',
+  preview = false,
+  onClose,
+  onCopy,
+}: Pick<CapsuleViewProps, 'text' | 'note' | 'preview' | 'onClose' | 'onCopy'> & { id: number }) {
   const [expanded, setExpanded] = useState(false)
-  const { handlers } = useOverlayDrag(id, expanded)
+  const [copied, setCopied] = useState(false)
+  const cardRef = useRef<HTMLDivElement | null>(null)
+  const prevExpandedRef = useRef(false)
+  const copyTimerRef = useRef<number | undefined>(undefined)
+  const { handlers } = useOverlayDrag(preview ? 0 : id, expanded)
+
+  useEffect(() => () => { window.clearTimeout(copyTimerRef.current) }, [])
+
+  // 收起 ↔ 展开的弹性形变
+  useLayoutEffect(() => {
+    const prev = prevExpandedRef.current
+    prevExpandedRef.current = expanded
+    if (prev === expanded) return
+    const el = cardRef.current
+    if (!el || (typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches)) return
+    for (const a of el.getAnimations()) a.cancel()
+    el.animate(
+      expanded
+        ? [
+            { transform: 'scale(0.95, 0.88)', opacity: 0.86 },
+            { transform: 'scale(1.01, 1.01)', opacity: 1, offset: 0.68 },
+            { transform: 'scale(1, 1)', opacity: 1 },
+          ]
+        : [
+            { transform: 'scale(1.02, 1.04)', opacity: 0.9 },
+            { transform: 'scale(1, 1)', opacity: 1 },
+          ],
+      { duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+    )
+  }, [expanded])
+
   const toggle = async () => {
-    await invoke('panel_resize', { id, expanded: !expanded })
-    setExpanded(!expanded)
+    const next = !expanded
+    if (!preview) {
+      await invoke('panel_resize', { id, expanded: next })
+    }
+    setExpanded(next)
   }
+
+  const handleCopy = () => {
+    if (preview) {
+      void navigator.clipboard?.writeText(text).catch(() => {})
+    }
+    setCopied(true)
+    window.clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 850)
+    onCopy?.()
+  }
+
+  const charCount = text.length
+
   return (
-    <div className="result-panel" onMouseDown={e => { if (!(e.target as Element).closest('p')) e.preventDefault() }}>
-      <GlassCard className={expanded ? 'w-[420px] rounded-[24px] p-4' : 'w-[296px] rounded-full p-2'}>
-        <div className="flex items-center gap-1">
-          <span {...handlers} className="flex h-9 min-w-0 flex-1 cursor-grab touch-none items-center pl-2 active:cursor-grabbing">
-            <span className="truncate text-meta text-ink">{note || '听写结果'}</span>
+    <div
+      data-theme="light"
+      className="result-panel flex items-center justify-center p-3"
+      onMouseDown={(e) => { if (!(e.target as Element).closest('p')) e.preventDefault() }}
+    >
+      <div
+        ref={cardRef}
+        className={`capsule-result-card rise-in transition-[width,border-radius,padding] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          expanded
+            ? 'w-[444px] rounded-[24px] px-4 py-3.5'
+            : 'w-[392px] rounded-full px-2 py-1.5'
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            {...handlers}
+            className={`flex h-7 min-w-0 flex-1 items-center gap-2 pl-2.5 ${
+              preview ? '' : 'cursor-grab touch-none active:cursor-grabbing'
+            }`}
+          >
+            <span className="size-1.5 shrink-0 rounded-full bg-brand" aria-hidden />
+            <span className="truncate text-meta font-semibold text-[#16221e]">{note || '听写结果'}</span>
           </span>
-          <GlassButton size="sm" pull={false} className="!px-3" onClick={toggle}>{expanded ? '收起' : '展开'}</GlassButton>
-          <GlassButton size="sm" pull={false} material="tinted" className="bg-ink !px-3 text-white" onClick={onCopy}>复制</GlassButton>
-          <GlassButton aria-label="关闭" size="sm" pull={false} className="size-8 !px-0" onClick={onClose}>
-            <HugeiconsIcon icon={Cancel01Icon} />
-          </GlassButton>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              className="capsule-act-subtle"
+              onClick={() => void toggle()}
+            >
+              {expanded ? '收起' : '展开'}
+            </button>
+            <button
+              type="button"
+              className="capsule-act-primary"
+              onClick={handleCopy}
+            >
+              {copied ? (
+                <>
+                  <HugeiconsIcon icon={Tick02Icon} size={13} />
+                  已复制
+                </>
+              ) : (
+                <>
+                  <HugeiconsIcon icon={Copy01Icon} size={13} />
+                  复制
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label="关闭"
+              className="capsule-act-close"
+              onClick={onClose}
+            >
+              <HugeiconsIcon icon={Cancel01Icon} size={14} />
+            </button>
+          </div>
         </div>
-        {expanded && <p className="mt-2 h-[120px] overflow-y-auto px-2 text-body whitespace-pre-wrap text-ink select-text [overflow-wrap:anywhere]">{text}</p>}
-      </GlassCard>
+
+        {expanded && (
+          <div className="rise-in mt-2.5 flex flex-col gap-2 border-t border-line pt-2.5">
+            <p className="select-text max-h-[136px] min-h-[72px] overflow-y-auto px-1 text-body leading-relaxed whitespace-pre-wrap text-ink [overflow-wrap:anywhere]">
+              {text}
+            </p>
+            <div className="flex items-center justify-between px-1 text-meta text-muted tabular-nums">
+              <span>共 {charCount} 字</span>
+              <span>可直接 Ctrl+V 粘贴</span>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
