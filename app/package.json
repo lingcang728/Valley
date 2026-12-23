@@ -9,8 +9,8 @@
     "check": "node --experimental-strip-types scripts/selfcheck.ts"
   },
   "dependencies": {
-    "@alightjs/core": "link:../../Alight/packages/core",
-    "@alightjs/react": "link:../../Alight/packages/react",
+    "@alightjs/core": "^0.1.1",
+    "@alightjs/react": "^0.1.1",
     "@hugeicons/core-free-icons": "^4.4.0",
     "@hugeicons/react": "^1.1.10",
     "@tauri-apps/api": "^2.13.0",
