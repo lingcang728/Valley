@@ -29,6 +29,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 unicode-normalization = "0.1"
 pinyin = "0.10"
 valley-text = { path = "valley-text" }
+valley-store = { path = "valley-store" }
 getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]

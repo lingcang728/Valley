@@ -14,47 +14,21 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + S
 static SYNC_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static SAVE_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-/// schema.sql 里的视图用 IF NOT EXISTS，旧库不会自动换新定义：版本号落后就先删掉视图再建。
-const PAIRS_VERSION: i64 = 4;
-
+/// schema.sql 里的视图与共享建表逻辑位于 `valley-store`。
 fn open(path: &Path) -> Result<Connection> {
-    let db = Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < PAIRS_VERSION {
-        db.execute_batch("DROP VIEW IF EXISTS pairs;")?;
-    }
-    db.execute_batch(include_str!("history/schema.sql"))?;
-    if version < PAIRS_VERSION {
-        db.execute_batch(&format!("PRAGMA user_version={PAIRS_VERSION};"))?;
-    }
-    let columns: Vec<String> = db
-        .prepare("PRAGMA table_info(entries)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<_>>()?;
-    // 同步字段：updated 是修改时间（毫秒），owner / device 是所属人和来源设备。
-    for (name, ddl) in [
-        ("meta_json", "meta_json TEXT NOT NULL DEFAULT ''"),
-        ("updated", "updated INTEGER NOT NULL DEFAULT 0"),
-        ("owner", "owner TEXT NOT NULL DEFAULT ''"),
-        ("device", "device TEXT NOT NULL DEFAULT ''"),
-    ] {
-        if !columns.iter().any(|c| c == name) {
-            db.execute(&format!("ALTER TABLE entries ADD COLUMN {ddl}"), [])?;
-            if name == "updated" {
-                db.execute("UPDATE entries SET updated=started+ms WHERE updated=0", [])?;
-            }
-        }
-    }
     let (owner, device) = config::identity();
-    if !device.is_empty() {
-        db.execute("UPDATE entries SET owner=?1, device=?2 WHERE source='valley' AND device=''", [&owner, &device])?;
-    }
-    Ok(db)
+    valley_store::history::open(path, &owner, &device, true)
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+pub(crate) fn enqueue_outbox(rows: &[valley_store::words::DirtyRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    if let Ok(db) = database() {
+        for r in rows {
+            let _ = valley_store::history::enqueue_outbox(&db, r.tbl, &r.id, r.updated);
+        }
+    }
 }
 
 fn database() -> Result<Connection> {
@@ -190,24 +164,22 @@ fn insert(db: &mut Connection, mut item: Dictation) -> Result<()> {
     if let Some(paste_ms) = take_pending_typeless_ms(item.started) {
         item.meta_json = inject_meta_u64(&item.meta_json, "typeless_paste_ms", paste_ms);
     }
-    let id = format!("v-{}", item.started);
     let (owner, device) = config::identity();
-    db.execute(
-        "INSERT OR REPLACE INTO entries(id,source,kind,started,ms,raw,draft,body,has_audio,meta_json,updated,owner,device)
-        VALUES(?1,'valley',?2,?3,?4,?5,?6,?7,0,?8,?9,?10,?11)",
-        params![
-            id,
-            item.mode,
-            item.started,
-            item.ms.max(1),
-            item.raw,
-            item.draft,
-            item.text,
-            item.meta_json,
-            now_ms(),
-            owner,
-            device
-        ],
+    valley_store::history::insert_entry(
+        db,
+        &valley_store::history::NewEntry {
+            source: "valley".into(),
+            kind: item.mode,
+            started: item.started,
+            ms: item.ms,
+            raw: item.raw,
+            draft: item.draft,
+            body: item.text,
+            meta_json: item.meta_json,
+        },
+        &owner,
+        &device,
+        true,
     )?;
     Ok(())
 }
@@ -504,8 +476,10 @@ fn list_paged(db: &Connection, filter: &str, query: &str, page: u32, limit: usiz
     let limit = limit.clamp(1, 100);
     let clause = match filter {
         "pairs" | "issues" => "t.id IS NOT NULL",
-        "valley" => "e.source='valley'",
-        "standalone" => "e.source='valley' AND t.id IS NULL",
+        "valley" => "e.source IN ('valley','phone')",
+        "desktop" => "e.source='valley'",
+        "phone" => "e.source='phone'",
+        "standalone" => "e.source IN ('valley','phone') AND t.id IS NULL",
         "all" => "1",
         "typeless" => "e.source='typeless'",
         _ => return Err("未知的历史分类".into()),
@@ -651,50 +625,11 @@ fn agent_brief(db: &Connection, limit: usize) -> Result<String> {
     Ok(md)
 }
 
-/// 洞察页的按天汇总（本地日期）。花费只来自山谷自己记下的 deep_usage。
-#[derive(Debug, Serialize, PartialEq)]
-pub struct DayStat {
-    pub day: String,
-    pub source: String,
-    pub count: i64,
-    pub chars: i64,
-    pub ms: i64,
-    pub api_calls: i64,
-    pub prompt: i64,
-    pub hit: i64,
-    pub completion: i64,
-    pub cost: f64,
-}
+/// 洞察页的按天汇总（本地日期）。`valley` 与 `phone` 的 `deep_usage` 均计入花费。
+pub use valley_store::history::DayStat;
 
 fn insights(db: &Connection) -> Result<Vec<DayStat>> {
-    let mut stmt = db.prepare(
-        "WITH x AS (
-           SELECT source, date(started/1000,'unixepoch','localtime') AS d, length(body) AS n, ms,
-                  json_extract(CASE WHEN source='valley' AND json_valid(meta_json) THEN meta_json END,
-                               '$.deep_usage') AS u
-           FROM entries WHERE body<>'')
-         SELECT d, source, count(*), sum(n), sum(ms), count(u),
-                sum(coalesce(json_extract(u,'$.prompt'),0)), sum(coalesce(json_extract(u,'$.hit'),0)),
-                sum(coalesce(json_extract(u,'$.completion'),0)), sum(coalesce(json_extract(u,'$.cost_yuan'),0.0))
-         FROM x GROUP BY d, source ORDER BY d",
-    )?;
-    let days = stmt
-        .query_map([], |r| {
-            Ok(DayStat {
-                day: r.get(0)?,
-                source: r.get(1)?,
-                count: r.get(2)?,
-                chars: r.get(3)?,
-                ms: r.get(4)?,
-                api_calls: r.get(5)?,
-                prompt: r.get(6)?,
-                hit: r.get(7)?,
-                completion: r.get(8)?,
-                cost: r.get(9)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(days)
+    valley_store::history::insights(db)
 }
 
 #[tauri::command]
@@ -1037,17 +972,7 @@ pub async fn history_download(app: AppHandle, id: String) -> std::result::Result
 
 fn remove(db: &mut Connection, id: &str) -> Result<()> {
     let (owner, device) = config::identity();
-    let tx = db.transaction()?;
-    tx.execute(
-        "INSERT OR IGNORE INTO omitted SELECT id FROM entries WHERE id=?1 AND source='typeless'",
-        [id],
-    )?;
-    tx.execute(
-        "INSERT OR REPLACE INTO tombstones SELECT id,?2,?3,?4 FROM entries WHERE id=?1 AND source='valley'",
-        params![id, now_ms(), owner, device],
-    )?;
-    tx.execute("DELETE FROM entries WHERE id=?1", [id])?;
-    tx.commit()?;
+    valley_store::history::delete_entry(db, id, &owner, &device, true)?;
     Ok(())
 }
 

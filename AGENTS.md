@@ -16,7 +16,7 @@
 - **开阔画布 + Bento 独立分卡**：顶部居中悬浮四项玻璃导航 `洞察` / `历史` / `词典` / `设置`（`SegmentTrack variant="glass"`），滚动时内容卡片自然从顶栏毛玻璃背后穿过；全站统一采用「开阔画布 + Bento 独立分卡组」，不再用单张 1060px 大白板套娃。
   - **洞察（默认首页）**：4 张独立核心指标卡（`StatCard` + `display-num` `RollingNumber`）+ 年度活跃热力图独立卡 + 近 30 天字数 / DeepSeek 花费双栏 Bento 卡；「Typeless 对比实验室」检测到本机安装 Typeless 时默认展开、未安装时默认收起（手动切换后持久化 `valley.insights.labOpen.v3`）。
   - **历史**：单行工具栏（搜索 + **双录实验室**开关）+ **按日分组 Bento 卡片** + `IntersectionObserver` 流式无限滚动（每批 24 条）；双录统计条内置单一可拖动 `SegmentTrack`（`双录` ↔ `需关注`），其余归因统计、同步 Typeless 与复制给 Agent 收进「双录实验室」抽屉；展开详情精简为原文/整理稿、精简摘要与底层元信息三层。
-  - **词典**：三源合一免重启热更新工作台——界面统一为 `我的词库`（隐藏 `learned.json` / `vocab.json` / Typeless 导入来源标签，全部条目统一支持行内增删别名与删除，48 条分批加载 + 单一按需编辑器）、`语境提示组`（可视化热改 `vocab.json` `context` 段）、`已忽略`；「待确认」仅在有待办时浮在顶部。
+  - **词典**：单一 `words.json` 免重启热更新工作台——界面统一为 `我的词库`（全部条目统一支持行内增删别名、改名与真删除，48 条分批加载 + 单一按需编辑器）、`语境提示组`（可视化热改）、`已忽略`；「待确认」仅在有待办时浮在顶部。
   - **设置**：保留 3D 左右翻滚大卡片（`CardDeck` `defaultLayout="cover"`，`flightHost={() => document.body}`，全部 5 卡统一 `narrow: true` 居中展开，移除旧 `data-deck-preopen` 补丁），**隐藏 Wallet 纵向卡叠**（`.al-deck-unbox { display: none; }`），覆盖 5 张大卡（`模式与模型`、`快捷键与悬浮球`、`麦克风`、`胶囊预览`、`系统与关于`）；表面摘要与点开内容一致，`胶囊预览` 封面自动 6 态轮播（含 6 段进度条），展开后使用 `SegmentTrack variant="glass"` 切换预览。
   - 顶栏左边是山谷图标 + 「山谷」字标，右边是浅色 / 深色 / 跟随系统三档 `SegmentTrack iconOnly`。切页舞台禁止全屏 `filter: blur()` 动画并保留已访问页面挂载以消除切页卡顿。
 - **双主题配色（「晨雾青谷 & 沉稳岩灰」）**：浅色为温润青瓷绿 `#2c8a68`（画布 `#f3f6f4`，不过艳不发沉，图表悬停保持蓝/绿主色不发黑）；深色为沉稳哑光岩灰三层（`#171a1c` → `#1e2226` → `#262b30` + 深松青绿低饱和强调 `--al-accent: #2c7a5f` / `--al-cap-ink: #57a688`），**深色主按钮与选中态统一采用深松青绿低饱和样式（禁止刺眼荧光薄荷绿）**；历史与词典条目采用立体 `.item-card`（禁止非整数 `scale` 防止文字模糊、无刺眼绿框），`GlassMenu` 下拉菜单使用高透真磨砂 `backdrop-filter: blur(30px)` 并保持选中项左对齐高亮。
@@ -41,9 +41,11 @@
 | --- | --- | --- |
 | `docs/decisions.md` | 现行已定决定（短）：模式分工、ASR、学词、评测指标 | 改了就要和代码一致 |
 | `AGENTS.md` | 本文 | 用户同意后改 |
-| `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例） | 正常开发 |
+| `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例）；`src-tauri/valley-store/` 是跨端共享数据层（`history.sqlite3`、统计查询、`words.json` 与云同步，不依赖 Tauri / Windows / 全局单例） | 正常开发 |
+| `android/` | 安卓端原生 View 应用与 Rust JNI 核心（`android/core/`），复用 `valley-text` 与 `valley-store`，本地跑 Cohere Transcribe 2.0 | 正常开发 |
+| `sync/` | Cloudflare Worker + D1 云同步后端（`valley.lingcang.page`），私人令牌认证，提供 `/health` 与 `/sync` | 正常开发 |
 | `app/src/components/` | `AlightIcons.tsx`（Alight 图标桥）与 `Toast.tsx`（轻量通知）；原 `liquid-glass/` 已于 2026-12-23 删除改用 `@alightjs/core` + `@alightjs/react` | 正常开发 |
-| `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；新的写歪写法加到数据目录的 `vocab.json`（`%APPDATA%\local.valley.voice\`，重启山谷生效）；同目录的 `seed-aliases.json` 只是新装时的默认值 |
+| `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；生效词典在数据目录的 `words.json`（`%APPDATA%\local.valley.voice\`，改后免重启热生效）；同目录的 `seed-aliases.json` 只是新装时的默认值 |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
 | `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/corpus/` 是本人语料和 bench_ls200（2026-12-15 从 `G:\ValleyCorpus` 搬来，不进 git），`eval/results/` 是结果 | 脚本可改，数据不删 |
 | `icons/` | 品牌图标 PNG（深色、浅色、多尺寸）。程序实际用的在 `app/public/` 和 `app/src-tauri/icons/` | 换图标时三处一起换 |
@@ -64,7 +66,7 @@ cd app
 pnpm dev                     # 网页预览 http://localhost:5178（没有麦克风、没有全局热键）
 pnpm build                   # 类型检查 + 打包前端
 pnpm check                   # 词典分拣和别名替换的回归检查
-cd src-tauri && cargo test --release --lib -p valley -p valley-text   # Rust 单测（文本规则、拼音提示、熔断、分段；两个包都要测）
+cd src-tauri && cargo test --release --lib -p valley -p valley-text -p valley-store   # Rust 单测（桌面核心、文字处理、共享存储三个包都要测）
 python -I ../../eval/golden.py check   # 黄金回放：18 条忠实成品逐字比对（重活，会加载识别模型）
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 ship   # 串行门禁 + 出正式版 + 三处 SHA-256 核对 + 重启验证
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 audit-dict   # 词典脏词体检

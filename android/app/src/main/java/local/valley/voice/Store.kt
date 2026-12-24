@@ -7,6 +7,7 @@ import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -31,6 +32,40 @@ class Store(context: Context) {
     var onlyWhileTyping: Boolean
         get() = prefs.getBoolean("only_typing", true)
         set(v) = prefs.edit().putBoolean("only_typing", v).apply()
+
+    /** 这台手机的持久化设备编号（同步用，首次生成后不变）。 */
+    val deviceId: String
+        get() {
+            val cur = prefs.getString("device_id", null)
+            if (!cur.isNullOrBlank()) return cur
+            val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString("device_id", hex).apply()
+            return hex
+        }
+
+    var notesMigrated: Boolean
+        get() = prefs.getBoolean("notes_migrated", false)
+        set(v) = prefs.edit().putBoolean("notes_migrated", v).apply()
+
+    /** 每次写入或删除历史时加一，通知界面刷新。 */
+    var historyRevision: Long
+        get() = prefs.getLong("history_rev", 0L)
+        set(v) = prefs.edit().putLong("history_rev", v).apply()
+
+    fun bumpHistory() {
+        historyRevision = historyRevision + 1L
+    }
+
+    var wordsRevision: Long
+        get() = prefs.getLong("words_rev", 0L)
+        set(v) = prefs.edit().putLong("words_rev", v).apply()
+
+    fun bumpWords() {
+        wordsRevision = wordsRevision + 1L
+    }
+
+    fun rawNotesJson(): String = prefs.getString("notes", "[]") ?: "[]"
 
     var ballRight: Boolean
         get() = prefs.getBoolean("ball_right", true)

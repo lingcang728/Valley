@@ -12,13 +12,20 @@ CREATE INDEX IF NOT EXISTS timeline ON entries(started DESC,id DESC);
 CREATE INDEX IF NOT EXISTS by_source ON entries(source,started);
 CREATE TABLE IF NOT EXISTS omitted(id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS origin(account TEXT PRIMARY KEY);
--- 删掉的山谷记录只留编号、删除时间和来源（同步时告诉另一台设备），正文不留。
+-- 删掉的山谷记录（电脑 valley / 手机 phone）只留编号、删除时间和来源，正文不留。
 CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, updated INTEGER NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL);
--- Both endpoints must have exactly one candidate. Do not guess between adjacent utterances.
--- 两边按键起止差会随时长变大（89 秒的一段实测起点差 2.9 秒）；2026-12-15 起 Typeless 记的时间整体晚 1.0～3.4 秒，
--- 容差放到 5 秒 + 时长的 2%，时长差 min(3.5 秒, 1 秒 + 20%)。容差宽了相邻两段会同时落进来，所以两边都取起点最近的，
--- 且最近的要比第二近的至少近 1.5 秒才配（MARGIN），不在相邻两段之间猜。
--- 改了这个视图就把 history.rs 的 PAIRS_VERSION 加一，旧库才会重建。
+-- 跨设备云同步待上传队列与状态元信息（tbl: history / word / context / suggestion）。
+CREATE TABLE IF NOT EXISTS sync_outbox(
+  tbl TEXT NOT NULL,
+  id TEXT NOT NULL,
+  updated INTEGER NOT NULL,
+  PRIMARY KEY (tbl, id)
+);
+CREATE TABLE IF NOT EXISTS sync_meta(
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- 桌面端双录配对视图：仅配对 source='valley'（电脑记录）与 source='typeless'，不混入 source='phone'。
 CREATE VIEW IF NOT EXISTS pairs AS
 SELECT v,t FROM (
   SELECT v,t,gap,

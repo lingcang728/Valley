@@ -36,7 +36,7 @@ interface Verdict {
 
 interface Entry {
   id: string
-  source: 'valley' | 'typeless'
+  source: 'valley' | 'phone' | 'typeless'
   kind: string
   started: number
   ms: number
@@ -291,7 +291,9 @@ function EntryRow({
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-hint font-semibold text-brand-strong">{imported ? 'Typeless' : '山谷'}</span>
+            <span className="text-hint font-semibold text-brand-strong">
+              {imported ? 'Typeless' : e.source === 'phone' ? '手机' : '电脑'}
+            </span>
             <span className="text-meta text-muted">{kinds[e.kind] ?? e.kind}</span>
             {appName && styleLabel && <Tag tone="green">{appName} · {styleLabel}</Tag>}
             {!styleLabel && appName && showLab && <Tag>{appName}</Tag>}
@@ -479,7 +481,9 @@ function EntryRow({
                 )}
                 {confirmDelete ? (
                   <>
-                    <span className="text-hint text-ink-2">从山谷删除这条记录？</span>
+                    <span className="text-hint text-ink-2">
+                      {imported ? '从山谷删除这条导入记录？' : '会从所有设备删除这条记录？'}
+                    </span>
                     <ActionButton onClick={onCancelDelete}>取消</ActionButton>
                     <ActionButton tone="danger" onClick={onConfirmDelete}>确认删除</ActionButton>
                   </>

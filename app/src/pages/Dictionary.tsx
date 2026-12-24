@@ -1,5 +1,4 @@
-// 词典：统一「我的词库 / 语境提示组 / 已忽略」免重启热更新工作台。
-// 底层仍透明持久化至 learned.json + vocab.json + dictionary-v2.json，界面不暴露底层存储分源，所有生效词条均可一致编辑与删除。
+// 词典：统一 `words.json` 免重启热更新工作台（我的词库 / 语境提示组 / 已忽略）。
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -16,54 +15,57 @@ import {
 import { ModalDialog, SegmentTrack, type SegmentItem } from '@alightjs/react'
 import { toast } from '@/components/Toast'
 import { isTauri } from '@/lib/config'
-import { dictionaryItems, updateDecisions, useDecisions, type AliasEntry, type DictionaryDecisions } from '@/lib/dictSync'
-import { type TriageItem } from '@/lib/triage'
 import { ActionButton, Empty, Help, Tag, TextInput } from './ui'
 
 type DictTab = 'mine' | 'context' | 'ignored'
-type StorageSource = 'learned' | 'vocab' | 'import'
+type WordState = 'active' | 'review' | 'ignored'
 
-interface Suggestion {
+interface WordEntry {
+  id: string
+  canonical: string
+  aliases: string[]
+  state: WordState
+  updated: number
+  deleted: boolean
+  device: string
+}
+
+interface SyncContextGroup {
+  id: string
+  triggers: string[]
+  terms: string[]
+  updated: number
+  deleted: boolean
+  device: string
+}
+
+interface SyncSuggestion {
+  id: string
   wrong: string
   right: string
   count: number
   last: string
   app: string
-}
-interface LearnedEntry {
-  canonical: string
-  aliases: string[]
-  added: string
-  deleted?: boolean
-}
-interface LearnedStore {
-  suggestions: Suggestion[]
-  learned: LearnedEntry[]
-}
-interface ContextGroup {
-  triggers: string[]
-  terms: string[]
-}
-interface VocabFile {
-  entries: AliasEntry[]
-  context: ContextGroup[]
+  updated: number
+  deleted: boolean
+  device: string
 }
 
-interface UnifiedRow {
-  id: string
-  source: StorageSource
-  canonical: string
-  aliases: string[]
-  item?: TriageItem
+interface WordsFile {
+  version: number
+  words: WordEntry[]
+  contexts: SyncContextGroup[]
+  suggestions: SyncSuggestion[]
 }
 
+const EMPTY_WORDS: WordsFile = { version: 1, words: [], contexts: [], suggestions: [] }
 const VISIBLE_STEP = 48
 
 const DICT_HELP = `#### 我的词库（免重启热生效）
-所有生效专名与误听别名集中在这里，支持行内增删别名或改名，保存后立刻生效，无需重启。
+所有生效专名与误听别名统一存在 \`words.json\` 中，支持行内增删别名、改名与删除，保存后立刻生效并同步到其他设备。
 
 #### 语境提示组
-当口述里出现左侧任意触发词（如「认测 / 转落」），自动把右侧目标词放入云端 \`<terms>\` 提示，精准补足中文同音误听。`
+当口述里出现左侧任意触发词（如「认测 / 转落」），自动把右侧目标词放入云端 \`<terms>\` 提示，补足中文同音误听。`
 
 const splitList = (raw: string): string[] => {
   const seen = new Set<string>()
@@ -80,100 +82,105 @@ const splitList = (raw: string): string[] => {
   return out
 }
 
-const mergeUnique = (lists: string[][], canonical: string): string[] => {
-  const ck = canonical.trim().toLowerCase()
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const list of lists) {
-    for (const raw of list) {
-      const t = raw.trim()
-      const k = t.toLowerCase()
-      if (!t || k === ck || seen.has(k)) continue
-      seen.add(k)
-      out.push(t)
-    }
-  }
-  return out
-}
-
 export function DictionaryPage() {
-  const decisions = useDecisions()
-  return decisions ? <DictionaryContent d={decisions} /> : (
-    <div role="status" className="bento-stage flex min-h-48 items-center justify-center text-body text-muted">
-      正在读取词典…
-    </div>
-  )
-}
-
-function DictionaryContent({ d }: { d: DictionaryDecisions }) {
-  const [store, setStore] = useState<LearnedStore>({ suggestions: [], learned: [] })
-  const [vocab, setVocab] = useState<VocabFile>({ entries: [], context: [] })
+  const [data, setData] = useState<WordsFile | null>(null)
+  const [error, setError] = useState('')
   const [tab, setTab] = useState<DictTab>('mine')
   const [query, setQuery] = useState('')
   const [visibleLimit, setVisibleLimit] = useState(VISIBLE_STEP)
   const [pendingOpen, setPendingOpen] = useState(true)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
-  const [ctxEdit, setCtxEdit] = useState<{ index: number | 'new'; origin: HTMLElement | null } | null>(null)
+  const [ctxEdit, setCtxEdit] = useState<{ group: SyncContextGroup | null; origin: HTMLElement | null } | null>(null)
   const addBtnRef = useRef<HTMLButtonElement | null>(null)
   const ctxBtnRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
-    if (!isTauri()) return
-    void invoke<LearnedStore>('get_learned').then(setStore).catch(() => {})
-    void invoke<VocabFile>('get_vocab').then(setVocab).catch(() => {})
-    const unLearned = listen<LearnedStore>('learned-updated', ({ payload }) => setStore(payload))
-    const unVocab = listen<VocabFile>('vocab-updated', ({ payload }) => setVocab(payload))
-    return () => {
-      void unLearned.then(f => f())
-      void unVocab.then(f => f())
+    if (!isTauri()) {
+      setData(EMPTY_WORDS)
+      return
     }
+    void invoke<WordsFile>('get_words')
+      .then((res) => {
+        setData(res)
+        setError('')
+      })
+      .catch((e) => {
+        setData(EMPTY_WORDS)
+        setError(String(e))
+      })
+    const off = listen<WordsFile>('words-updated', ({ payload }) => setData(payload))
+    return () => { void off.then((f) => f()) }
   }, [])
 
-  // 搜索或切换页签时重置展示上限，保持列表轻量顺滑
   useEffect(() => {
     setVisibleLimit(VISIBLE_STEP)
   }, [tab, query])
 
-  const items = useMemo(() => dictionaryItems(d.canonical), [d.canonical])
+  const file = data ?? EMPTY_WORDS
 
-  const decide = (list: TriageItem[], value: boolean | undefined) => {
-    if (!list.length) return
-    const previous = new Map(list.map((it) => [it.id, d.accept[it.id]]))
-    void updateDecisions((current) => {
-      const accept = { ...current.accept }
-      for (const it of list) {
-        if (value === undefined) delete accept[it.id]
-        else accept[it.id] = value
-      }
-      return { ...current, accept }
-    }).then((saved) => {
-      if (!saved) return
-      const label = value === undefined ? '已退回待确认' : value ? '已收入' : '已忽略'
-      toast(`${label} ${list.length} 条`, {
-        id: 'review-decision',
-        action: {
-          label: '撤销',
-          onAction: () => void updateDecisions((current) => {
-            const accept = { ...current.accept }
-            for (const [id, before] of previous) {
-              if (accept[id] !== value) continue
-              if (before === undefined) delete accept[id]
-              else accept[id] = before
-            }
-            return { ...current, accept }
-          }),
-        },
-      })
-    })
-  }
+  const { mineRows, reviewWords, ignoredRows, liveContexts, liveSuggestions } = useMemo(() => {
+    const mine: WordEntry[] = []
+    const review: WordEntry[] = []
+    const ignored: WordEntry[] = []
+    for (const w of file.words) {
+      if (w.deleted) continue
+      if (w.state === 'active') mine.push(w)
+      else if (w.state === 'review') review.push(w)
+      else ignored.push(w)
+    }
+    return {
+      mineRows: mine,
+      reviewWords: review,
+      ignoredRows: ignored,
+      liveContexts: file.contexts.filter((c) => !c.deleted),
+      liveSuggestions: file.suggestions.filter((s) => !s.deleted),
+    }
+  }, [file])
 
-  const callLearned = async (cmd: string, args: Record<string, unknown>, done?: string, undo?: () => void) => {
+  const pendingCount = liveSuggestions.length + reviewWords.length
+
+  const tabItems = useMemo<SegmentItem<DictTab>[]>(
+    () => [
+      { value: 'mine', label: `我的词库 ${mineRows.length}`, short: `词库 ${mineRows.length}` },
+      { value: 'context', label: `语境提示组 ${liveContexts.length}`, short: `语境 ${liveContexts.length}` },
+      { value: 'ignored', label: `已忽略 ${ignoredRows.length}`, short: `忽略 ${ignoredRows.length}` },
+    ],
+    [mineRows.length, liveContexts.length, ignoredRows.length],
+  )
+
+  const needle = query.trim().toLowerCase()
+  const shownMine = useMemo(() => {
+    if (!needle) return mineRows
+    return mineRows.filter(
+      (r) => r.canonical.toLowerCase().includes(needle) || r.aliases.some((a) => a.toLowerCase().includes(needle)),
+    )
+  }, [mineRows, needle])
+
+  const shownContext = useMemo(() => {
+    if (!needle) return liveContexts
+    return liveContexts.filter(
+      (g) =>
+        g.triggers.some((t) => t.toLowerCase().includes(needle)) ||
+        g.terms.some((t) => t.toLowerCase().includes(needle)),
+    )
+  }, [liveContexts, needle])
+
+  const shownIgnored = useMemo(() => {
+    if (!needle) return ignoredRows
+    return ignoredRows.filter(
+      (r) => r.canonical.toLowerCase().includes(needle) || r.aliases.some((a) => a.toLowerCase().includes(needle)),
+    )
+  }, [ignoredRows, needle])
+
+  const visibleMine = shownMine.slice(0, visibleLimit)
+
+  const callWords = async (cmd: string, args: Record<string, unknown>, done?: string, undo?: () => void) => {
     if (!isTauri()) return null
     try {
-      const next = await invoke<LearnedStore>(cmd, args)
-      setStore(next)
-      if (done) toast(done, { id: 'learn-decision', ...(undo ? { action: { label: '撤销', onAction: undo } } : {}) })
+      const next = await invoke<WordsFile>(cmd, args)
+      setData(next)
+      if (done) toast(done, { id: 'words-op', ...(undo ? { action: { label: '撤销', onAction: undo } } : {}) })
       return next
     } catch (e) {
       toast(String(e))
@@ -182,152 +189,45 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
   }
 
   const acceptTerm = (wrong: string, right: string) =>
-    callLearned('accept_suggestion', { wrong, right }, `已收入 ${right}`, wrong ? () => void callLearned('undo_learned', { wrong, right }) : undefined)
-
-  const review = useMemo(() => items.filter((it) => it.pile === 'review' && !(it.id in d.accept)), [items, d.accept])
-  const pendingCount = store.suggestions.length + review.length
-
-  // 统一合并为「我的词库」：同名去重并合入别名，界面不再割裂成三套来源
-  const { mineRows, ignoredRows } = useMemo(() => {
-    const mine: UnifiedRow[] = []
-    const byKey = new Map<string, number>()
-    const ignored: UnifiedRow[] = []
-
-    const pushOrMerge = (row: UnifiedRow) => {
-      const key = row.canonical.trim().toLowerCase()
-      const idx = byKey.get(key)
-      if (idx === undefined) {
-        byKey.set(key, mine.length)
-        mine.push(row)
-      } else {
-        const cur = mine[idx]!
-        cur.aliases = mergeUnique([cur.aliases, row.aliases], cur.canonical)
-        if (!cur.item && row.item) cur.item = row.item
-      }
-    }
-
-    for (const l of store.learned) {
-      if (!l.deleted) {
-        pushOrMerge({ id: `learned:${l.canonical}`, source: 'learned', canonical: l.canonical, aliases: l.aliases })
-      }
-    }
-    for (const v of vocab.entries) {
-      pushOrMerge({ id: `vocab:${v.canonical}`, source: 'vocab', canonical: v.canonical, aliases: v.aliases })
-    }
-    for (const it of items) {
-      if (it.pile !== 'review' || d.accept[it.id] === true) {
-        pushOrMerge({ id: it.id, source: 'import', canonical: it.canonical, aliases: it.aliases, item: it })
-      } else if (d.accept[it.id] === false) {
-        ignored.push({ id: it.id, source: 'import', canonical: it.canonical, aliases: it.aliases, item: it })
-      }
-    }
-    return { mineRows: mine, ignoredRows: ignored }
-  }, [store.learned, vocab.entries, items, d.accept])
-
-  const tabItems = useMemo<SegmentItem<DictTab>[]>(
-    () => [
-      { value: 'mine', label: `我的词库 ${mineRows.length}`, short: `词库 ${mineRows.length}` },
-      { value: 'context', label: `语境提示组 ${vocab.context.length}`, short: `语境 ${vocab.context.length}` },
-      { value: 'ignored', label: `已忽略 ${ignoredRows.length}`, short: `忽略 ${ignoredRows.length}` },
-    ],
-    [mineRows.length, vocab.context.length, ignoredRows.length],
-  )
-
-  const needle = query.trim().toLowerCase()
-  const shownMine = useMemo(() => {
-    if (!needle) return mineRows
-    return mineRows.filter(
-      r => r.canonical.toLowerCase().includes(needle) || r.aliases.some(a => a.toLowerCase().includes(needle)),
+    callWords(
+      'accept_suggestion',
+      { wrong, right },
+      `已收入 ${right}`,
+      wrong ? () => void callWords('undo_learned', { wrong, right }) : undefined,
     )
-  }, [mineRows, needle])
 
-  const shownContext = useMemo(() => {
-    if (!needle) return vocab.context.map((g, idx) => ({ g, idx }))
-    return vocab.context
-      .map((g, idx) => ({ g, idx }))
-      .filter(({ g }) =>
-        g.triggers.some(t => t.toLowerCase().includes(needle)) ||
-        g.terms.some(t => t.toLowerCase().includes(needle)),
-      )
-  }, [vocab.context, needle])
-
-  const shownIgnored = useMemo(() => {
-    if (!needle) return ignoredRows
-    return ignoredRows.filter(
-      r => r.canonical.toLowerCase().includes(needle) || r.aliases.some(a => a.toLowerCase().includes(needle)),
+  const saveRow = async (row: WordEntry, canonical: string, aliases: string[]) => {
+    const res = await callWords(
+      'save_word',
+      { canonical, aliases, state: 'active', prevId: row.id },
+      `已保存并热生效：${canonical}`,
     )
-  }, [ignoredRows, needle])
-
-  const visibleMine = shownMine.slice(0, visibleLimit)
-
-  const saveRow = async (row: UnifiedRow, canonical: string, aliases: string[]) => {
-    try {
-      if (row.source === 'vocab') {
-        const next = await invoke<VocabFile>('save_vocab_entry', {
-          canonical,
-          aliases,
-          prevCanonical: row.canonical,
-        })
-        setVocab(next)
-      } else {
-        // 已学词条或导入词条统一写入 learned 热更新层；若原导入词条改名则同步更新标准词映射
-        const next = await invoke<LearnedStore>('save_learned_entry', {
-          canonical,
-          aliases,
-          prevCanonical: row.source === 'learned' ? row.canonical : undefined,
-        })
-        setStore(next)
-        if (row.item && canonical !== row.canonical) {
-          void updateDecisions((x) => ({ ...x, canonical: { ...x.canonical, [row.item!.id]: canonical } }))
-        }
-      }
-      toast(`已保存并热生效：${canonical}`)
-      setEditingId(null)
-    } catch (e) {
-      toast(String(e))
-    }
+    if (res) setEditingId(null)
   }
 
-  const removeRow = async (row: UnifiedRow) => {
-    try {
-      if (row.source === 'vocab') {
-        const next = await invoke<VocabFile>('remove_vocab_entry', { canonical: row.canonical })
-        setVocab(next)
-        toast(`已移除 ${row.canonical}`)
-      } else if (row.source === 'learned') {
-        await callLearned('remove_learned', { canonical: row.canonical }, `已移除 ${row.canonical}`)
-      } else if (row.item) {
-        decide([row.item], false)
-      }
-      if (editingId === row.id) setEditingId(null)
-    } catch (e) {
-      toast(String(e))
-    }
+  const removeRow = async (row: WordEntry) => {
+    const res = await callWords(
+      'delete_word',
+      { id: row.id },
+      `已删除 ${row.canonical}（会从所有设备删除）`,
+      () => void callWords('save_word', { canonical: row.canonical, aliases: row.aliases, state: row.state }),
+    )
+    if (res && editingId === row.id) setEditingId(null)
   }
 
-  const saveContextGroup = async (index: number | 'new', nextGroup: ContextGroup) => {
-    const groups = [...vocab.context]
-    if (index === 'new') groups.unshift(nextGroup)
-    else groups[index] = nextGroup
-    try {
-      const next = await invoke<VocabFile>('save_context_groups', { groups })
-      setVocab(next)
-      setCtxEdit(null)
-      toast('语境提示组已热生效')
-    } catch (e) {
-      toast(String(e))
+  const setReviewBatch = async (list: WordEntry[], state: WordState) => {
+    for (const w of list) {
+      await callWords('set_word_state', { id: w.id, state })
     }
+    toast(`${state === 'active' ? '已收入' : '已忽略'} ${list.length} 条`)
   }
 
-  const removeContextGroup = async (index: number) => {
-    const groups = vocab.context.filter((_, i) => i !== index)
-    try {
-      const next = await invoke<VocabFile>('save_context_groups', { groups })
-      setVocab(next)
-      toast('已删除语境提示组')
-    } catch (e) {
-      toast(String(e))
-    }
+  if (data === null) {
+    return (
+      <div role="status" className="bento-stage flex min-h-48 items-center justify-center text-body text-muted">
+        正在读取词典…
+      </div>
+    )
   }
 
   return (
@@ -351,7 +251,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
               ref={ctxBtnRef}
               tone="primary"
               icon={<HugeiconsIcon icon={Add01Icon} />}
-              onClick={(e) => setCtxEdit({ index: 'new', origin: e.currentTarget })}
+              onClick={(e) => setCtxEdit({ group: null, origin: e.currentTarget })}
             >
               新增提示组
             </ActionButton>
@@ -368,23 +268,29 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
         </div>
       </header>
 
+      {error && (
+        <div role="alert" className="card px-5 py-3.5 text-hint text-danger">
+          {error}
+        </div>
+      )}
+
       {/* 待确认横幅：有待办时自动浮现，清空后完全收起 */}
       {pendingCount > 0 && (
         <section className="card stagger-in px-5 py-3.5 lg:px-6">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-label font-semibold text-ink">待确认</span>
             <Tag tone="amber">{pendingCount} 条</Tag>
-            {review.length > 0 && pendingOpen && (
+            {reviewWords.length > 0 && pendingOpen && (
               <div className="ml-1 flex items-center gap-2">
-                <ActionButton onClick={() => decide(review, false)}>全部忽略</ActionButton>
-                <ActionButton tone="primary" onClick={() => decide(review, true)}>全部收入</ActionButton>
+                <ActionButton onClick={() => void setReviewBatch(reviewWords, 'ignored')}>全部忽略</ActionButton>
+                <ActionButton tone="primary" onClick={() => void setReviewBatch(reviewWords, 'active')}>全部收入</ActionButton>
               </div>
             )}
             <ActionButton
               tone="quiet"
               className="ml-auto"
               icon={<HugeiconsIcon icon={pendingOpen ? ArrowUp01Icon : ArrowDown01Icon} />}
-              onClick={() => setPendingOpen(v => !v)}
+              onClick={() => setPendingOpen((v) => !v)}
             >
               {pendingOpen ? '收起' : '展开处理'}
             </ActionButton>
@@ -392,8 +298,8 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
 
           {pendingOpen && (
             <ul className="rise-in mt-3 max-h-60 space-y-2 overflow-y-auto py-0.5 pr-1">
-              {store.suggestions.map((s) => (
-                <li key={`s:${s.wrong}->${s.right}`} className="item-card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+              {liveSuggestions.map((s) => (
+                <li key={s.id} className="item-card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
                   <div className="flex min-w-0 flex-wrap items-center gap-2 text-body">
                     <span className="text-muted line-through">{s.wrong}</span>
                     <span className="text-faint">→</span>
@@ -401,7 +307,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
                     <Tag tone="amber">改过 {s.count} 次</Tag>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <ActionButton onClick={() => void callLearned('dismiss_suggestion', { wrong: s.wrong, right: s.right }, `已忽略 ${s.wrong} → ${s.right}`)}>
+                    <ActionButton onClick={() => void callWords('dismiss_suggestion', { wrong: s.wrong, right: s.right }, `已忽略 ${s.wrong} → ${s.right}`)}>
                       忽略
                     </ActionButton>
                     <ActionButton tone="primary" onClick={() => void acceptTerm(s.wrong, s.right)}>
@@ -410,19 +316,15 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
                   </div>
                 </li>
               ))}
-              {review.map((it) => (
-                <li key={it.id} className="item-card flex items-center justify-between gap-3 px-4 py-2.5">
-                  <div className="min-w-0 flex-1">
-                    <span className="truncate text-body font-semibold text-ink" title={it.reasons.join('；') || it.canonical}>
-                      {it.canonical}
-                    </span>
-                    {it.reasons.length > 0 && (
-                      <span className="ml-2 text-meta text-muted">{it.reasons[0]}</span>
-                    )}
+              {reviewWords.map((w) => (
+                <li key={w.id} className="item-card flex items-center justify-between gap-3 px-4 py-2.5">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <span className="truncate text-body font-semibold text-ink">{w.canonical}</span>
+                    {w.aliases.map((a) => <Tag key={a}>{a}</Tag>)}
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <ActionButton onClick={() => decide([it], false)}>忽略</ActionButton>
-                    <ActionButton tone="primary" onClick={() => decide([it], true)}>收入</ActionButton>
+                    <ActionButton onClick={() => void callWords('set_word_state', { id: w.id, state: 'ignored' }, `已忽略 ${w.canonical}`)}>忽略</ActionButton>
+                    <ActionButton tone="primary" onClick={() => void callWords('set_word_state', { id: w.id, state: 'active' }, `已收入 ${w.canonical}`)}>收入</ActionButton>
                   </div>
                 </li>
               ))}
@@ -443,7 +345,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
         />
       </div>
 
-      {/* 视角 1：我的词库（统一词条操作，按需挂载单个编辑器、分批渲染，彻底零卡顿） */}
+      {/* 视角 1：我的词库 */}
       {tab === 'mine' && (
         !shownMine.length ? (
           <div className="card p-6">
@@ -452,9 +354,8 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
         ) : (
           <div className="space-y-3">
             <ul className="space-y-2.5">
-              {visibleMine.map(row => {
+              {visibleMine.map((row) => {
                 const isEditing = editingId === row.id
-                const v = row.item?.version
                 return (
                   <li
                     key={row.id}
@@ -463,13 +364,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
                         <span className="text-label font-semibold text-ink">{row.canonical}</span>
-                        {v && (
-                          <Tag tone="blue">
-                            {[v.series.join(' '), v.version.join(' '), v.tier.join(' ')].filter(Boolean).join(' · ')}
-                          </Tag>
-                        )}
-                        {/* 编辑展开时隐藏顶行只读别名，避免同一组别名在上下重复出现两遍 */}
-                        {!isEditing && row.aliases.map(a => <Tag key={a}>{a}</Tag>)}
+                        {!isEditing && row.aliases.map((a) => <Tag key={a}>{a}</Tag>)}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1.5">
@@ -482,8 +377,8 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
                         </ActionButton>
                         <ActionButton
                           iconOnly
-                          aria-label={`移除 ${row.canonical}`}
-                          title={`移除 ${row.canonical}`}
+                          aria-label={`删除 ${row.canonical}`}
+                          title={`删除 ${row.canonical}（会从所有设备删除）`}
                           icon={<HugeiconsIcon icon={Delete02Icon} />}
                           onClick={() => void removeRow(row)}
                         />
@@ -507,7 +402,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
 
             {shownMine.length > visibleMine.length && (
               <div className="flex justify-center py-2">
-                <ActionButton tone="quiet" onClick={() => setVisibleLimit(n => n + VISIBLE_STEP)}>
+                <ActionButton tone="quiet" onClick={() => setVisibleLimit((n) => n + VISIBLE_STEP)}>
                   显示更多（已显示 {visibleMine.length} / {shownMine.length} 条）
                 </ActionButton>
               </div>
@@ -516,7 +411,7 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
         )
       )}
 
-      {/* 视角 2：语境提示组（vocab.json context 可视化免重启编辑） */}
+      {/* 视角 2：语境提示组 */}
       {tab === 'context' && (
         <div className="space-y-2.5">
           {!shownContext.length ? (
@@ -524,30 +419,31 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
               <Empty>{needle ? '没有匹配的语境提示组' : '暂无语境提示组，点右上角「新增提示组」创建'}</Empty>
             </div>
           ) : (
-            shownContext.map(({ g, idx }, gi) => (
+            shownContext.map((g, gi) => (
               <section
-                key={idx}
+                key={g.id}
                 className="item-card stagger-in flex flex-wrap items-center justify-between gap-4 px-5 py-4 lg:px-6"
                 style={{ '--i': Math.min(gi, 6) } as React.CSSProperties}
               >
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-3">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mr-1 text-meta text-muted">触发</span>
-                    {g.triggers.map(t => <Tag key={t}>{t}</Tag>)}
+                    {g.triggers.map((t) => <Tag key={t}>{t}</Tag>)}
                   </div>
                   <HugeiconsIcon icon={ArrowRight01Icon} size={15} className="shrink-0 text-faint" />
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="mr-1 text-meta text-muted">提示</span>
-                    {g.terms.map(t => <Tag key={t} tone="green">{t}</Tag>)}
+                    {g.terms.map((t) => <Tag key={t} tone="green">{t}</Tag>)}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
-                  <ActionButton onClick={(e) => setCtxEdit({ index: idx, origin: e.currentTarget })}>编辑</ActionButton>
+                  <ActionButton onClick={(e) => setCtxEdit({ group: g, origin: e.currentTarget })}>编辑</ActionButton>
                   <ActionButton
                     iconOnly
                     aria-label="删除提示组"
+                    title="删除提示组（会从所有设备删除）"
                     icon={<HugeiconsIcon icon={Delete02Icon} />}
-                    onClick={() => void removeContextGroup(idx)}
+                    onClick={() => void callWords('delete_context_group', { id: g.id }, '已删除语境提示组')}
                   />
                 </div>
               </section>
@@ -564,15 +460,23 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
           </div>
         ) : (
           <ul className="space-y-2.5">
-            {shownIgnored.map(row => (
+            {shownIgnored.map((row) => (
               <li key={row.id} className="item-card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 lg:px-6">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <span className="text-label font-medium text-muted">{row.canonical}</span>
-                  {row.aliases.map(a => <Tag key={a}>{a}</Tag>)}
+                  {row.aliases.map((a) => <Tag key={a}>{a}</Tag>)}
                 </div>
-                {row.item && (
-                  <ActionButton tone="primary" onClick={() => decide([row.item!], true)}>恢复收入</ActionButton>
-                )}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <ActionButton tone="primary" onClick={() => void callWords('set_word_state', { id: row.id, state: 'active' }, `已恢复收入 ${row.canonical}`)}>
+                    恢复收入
+                  </ActionButton>
+                  <ActionButton
+                    iconOnly
+                    aria-label={`删除 ${row.canonical}`}
+                    icon={<HugeiconsIcon icon={Delete02Icon} />}
+                    onClick={() => void removeRow(row)}
+                  />
+                </div>
               </li>
             ))}
           </ul>
@@ -583,14 +487,8 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
         <AddTermDialog
           origin={addBtnRef.current}
           onSubmit={async (canonical, aliases) => {
-            try {
-              const next = await invoke<LearnedStore>('save_learned_entry', { canonical, aliases })
-              setStore(next)
-              toast(`已收入我的词库并热生效：${canonical}`)
-              setAddOpen(false)
-            } catch (e) {
-              toast(String(e))
-            }
+            const res = await callWords('save_word', { canonical, aliases, state: 'active' }, `已收入我的词库并热生效：${canonical}`)
+            if (res) setAddOpen(false)
           }}
           onClose={() => setAddOpen(false)}
         />
@@ -599,8 +497,15 @@ function DictionaryContent({ d }: { d: DictionaryDecisions }) {
       {ctxEdit && (
         <ContextGroupDialog
           origin={ctxEdit.origin}
-          initial={ctxEdit.index === 'new' ? { triggers: [], terms: [] } : vocab.context[ctxEdit.index]}
-          onSubmit={(g) => void saveContextGroup(ctxEdit.index, g)}
+          initial={ctxEdit.group ? { triggers: ctxEdit.group.triggers, terms: ctxEdit.group.terms } : { triggers: [], terms: [] }}
+          onSubmit={async ({ triggers, terms }) => {
+            const res = await callWords(
+              'save_context_group',
+              { id: ctxEdit.group?.id ?? null, triggers, terms },
+              '语境提示组已热生效',
+            )
+            if (res) setCtxEdit(null)
+          }}
           onClose={() => setCtxEdit(null)}
         />
       )}
@@ -626,8 +531,8 @@ function InlineTermEditor({
   const addDraft = () => {
     const extra = splitList(draftAlias)
     if (!extra.length) return
-    setAliases(prev => {
-      const seen = new Set(prev.map(x => x.toLowerCase()))
+    setAliases((prev) => {
+      const seen = new Set(prev.map((x) => x.toLowerCase()))
       const next = [...prev]
       for (const a of extra) {
         if (!seen.has(a.toLowerCase()) && a.toLowerCase() !== canonical.trim().toLowerCase()) {
@@ -646,7 +551,7 @@ function InlineTermEditor({
     const extra = splitList(draftAlias)
     const merged = [...aliases]
     for (const a of extra) {
-      if (!merged.some(x => x.toLowerCase() === a.toLowerCase()) && a.toLowerCase() !== c.toLowerCase()) {
+      if (!merged.some((x) => x.toLowerCase() === a.toLowerCase()) && a.toLowerCase() !== c.toLowerCase()) {
         merged.push(a)
       }
     }
@@ -692,14 +597,14 @@ function InlineTermEditor({
       <div className="flex flex-wrap items-center justify-between gap-3 pt-0.5">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
           {aliases.length === 0 && <span className="text-meta text-faint">暂无别名（仅作为标准词召回）</span>}
-          {aliases.map(a => (
+          {aliases.map((a) => (
             <span key={a} className="chip-pop inline-flex h-7 items-center gap-1 rounded-full bg-ink/[0.065] px-2.5 text-meta font-medium text-ink-2 ring-1 ring-line">
               {a}
               <button
                 type="button"
                 aria-label={`移除别名 ${a}`}
                 className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-faint transition-colors hover:bg-ink/10 hover:text-ink"
-                onClick={() => setAliases(prev => prev.filter(x => x !== a))}
+                onClick={() => setAliases((prev) => prev.filter((x) => x !== a))}
               >
                 <HugeiconsIcon icon={Cancel01Icon} size={11} />
               </button>
@@ -808,8 +713,8 @@ function ContextGroupDialog({
   onClose,
 }: {
   origin: HTMLElement | null
-  initial: ContextGroup
-  onSubmit: (group: ContextGroup) => void
+  initial: { triggers: string[]; terms: string[] }
+  onSubmit: (group: { triggers: string[]; terms: string[] }) => void
   onClose: () => void
 }) {
   const [triggersText, setTriggersText] = useState(initial.triggers.join('、'))
@@ -853,9 +758,9 @@ function ContextGroupDialog({
 
         {(triggers.length > 0 || terms.length > 0) && (
           <div className="well flex flex-wrap items-center gap-1.5 px-3.5 py-2.5 text-meta">
-            {triggers.slice(0, 6).map(t => <Tag key={`tr-${t}`}>{t}</Tag>)}
+            {triggers.slice(0, 6).map((t) => <Tag key={`tr-${t}`}>{t}</Tag>)}
             {triggers.length > 0 && terms.length > 0 && <HugeiconsIcon icon={ArrowRight01Icon} size={13} className="text-faint" />}
-            {terms.slice(0, 6).map(t => <Tag key={`tm-${t}`} tone="green">{t}</Tag>)}
+            {terms.slice(0, 6).map((t) => <Tag key={`tm-${t}`} tone="green">{t}</Tag>)}
           </div>
         )}
 

@@ -1,19 +1,9 @@
-// 词典分拣、双录收词、配置并发和波形的回归检查：pnpm check（别名替换在 Rust 单测里）
+// 双录收词、配置并发和波形的回归检查：pnpm check（统一词典 words.json 与别名替换在 Rust 单测里）
 import { WaveEnvelope, WaveHistory } from '../src/capsule/wave.ts'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { triage } from '../src/lib/triage.ts'
 import { learnCandidates } from '../src/lib/diff.ts'
 
-const d = JSON.parse(readFileSync(new URL('../src/data/typeless-dictionary.json', import.meta.url), 'utf8'))
-const r = triage(d.entries.map((e: { term: string }) => e.term))
-let fail = 0
-// 别名替换的回归用例在 Rust：dict.rs alias_matches_selfcheck_cases。
-const expect = { distinct: 234, review: r.counts.review }
-console.log(`\n分拣：原始 ${r.total}，归一后 ${r.distinct}（期望 ${expect.distinct}），`, r.counts)
-if (r.distinct !== expect.distinct) fail++
-assert.equal(r.counts.review, 58)
-console.log('PASS 58 条分拣与 234 条去重基线')
+const fail = 0
 
 // 双录差异一键收词候选：同音误听、中英混排取短片段；相同文本和无意义标点不给候选。
 assert.deepEqual(learnCandidates('重要是无钱字，要写得非常刻苦迷信', '照样是 5000 字，要写得非常刻骨铭心'), [

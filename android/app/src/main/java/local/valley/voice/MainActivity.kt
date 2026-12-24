@@ -27,9 +27,11 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.concurrent.thread
 
 /** 唯一的一页：没准备好时告诉你还差什么，准备好了就是试一句、几个开关、最近说过的话。 */
 class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListener {
@@ -199,40 +201,59 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
     }
 
     private fun showRecent() {
-        recent.removeAllViews()
-        val notes = store.notes()
-        if (notes.isEmpty()) return
-        recent.addView(row().apply {
-            addView(label("最近", 18f, R.color.ink, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(label("清空", 15f, R.color.muted).apply {
-                gravity = Gravity.CENTER
-                minHeight = px(44)
-                minWidth = px(52)
-                setOnClickListener {
-                    AlertDialog.Builder(this@MainActivity).setMessage("清空最近说过的话？").setPositiveButton("清空") { _, _ -> store.clearNotes() }.setNegativeButton("取消", null).show()
+        thread(name = "valley-recent") {
+            Core.ensureStoreSync(this)
+            val json = runCatching { JSONObject(Core.listHistory("all", "", 0, 20)) }.getOrNull()
+            val arr = json?.optJSONArray("items")
+            val items = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        add(Triple(o.optString("id"), o.optString("body"), o.optLong("started")))
+                    }
                 }
-            })
-        })
-        val today = SimpleDateFormat("yyyyMMdd", Locale.CHINA)
-        notes.take(20).forEach { note ->
-            val pattern = if (today.format(Date(note.at)) == today.format(Date())) "HH:mm" else "M月d日 HH:mm"
-            val time = SimpleDateFormat(pattern, Locale.CHINA).format(Date(note.at))
-            recent.addView(card().apply {
-                background = ripple(R.color.card)
-                setPadding(px(18), px(14), px(18), px(14))
-                addView(label(note.text, 16f, R.color.ink).apply {
-                    maxLines = 4
-                    ellipsize = TextUtils.TruncateAt.END
-                    setLineSpacing(0f, 1.2f)
+            }
+            runOnUiThread {
+                recent.removeAllViews()
+                if (items.isEmpty()) return@runOnUiThread
+                recent.addView(row().apply {
+                    addView(label("最近", 18f, R.color.ink, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 })
-                val stamp = label(time, 13f, R.color.muted).apply { setPadding(0, px(6), 0, 0) }
-                addView(stamp)
-                setOnClickListener {
-                    getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("山谷", note.text))
-                    stamp.text = "已复制"
-                    stamp.postDelayed({ stamp.text = time }, 1200)
+                val today = SimpleDateFormat("yyyyMMdd", Locale.CHINA)
+                items.forEach { (id, text, at) ->
+                    val pattern = if (today.format(Date(at)) == today.format(Date())) "HH:mm" else "M月d日 HH:mm"
+                    val time = SimpleDateFormat(pattern, Locale.CHINA).format(Date(at))
+                    recent.addView(card().apply {
+                        background = ripple(R.color.card)
+                        setPadding(px(18), px(14), px(18), px(14))
+                        addView(label(text, 16f, R.color.ink).apply {
+                            maxLines = 4
+                            ellipsize = TextUtils.TruncateAt.END
+                            setLineSpacing(0f, 1.2f)
+                        })
+                        val stamp = label(time, 13f, R.color.muted).apply { setPadding(0, px(6), 0, 0) }
+                        addView(stamp)
+                        setOnClickListener {
+                            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("山谷", text))
+                            stamp.text = "已复制"
+                            stamp.postDelayed({ stamp.text = time }, 1200)
+                        }
+                        setOnLongClickListener {
+                            AlertDialog.Builder(this@MainActivity)
+                                .setMessage("会从所有设备删除这条记录？")
+                                .setPositiveButton("删除") { _, _ ->
+                                    thread(name = "valley-del") {
+                                        Core.deleteHistory(id)
+                                        store.bumpHistory()
+                                    }
+                                }
+                                .setNegativeButton("取消", null)
+                                .show()
+                            true
+                        }
+                    }, wide(top = 8))
                 }
-            }, wide(top = 8))
+            }
         }
     }
 

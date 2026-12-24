@@ -3,7 +3,6 @@ import { lessMotion, type ThemeOrigin } from '@alightjs/core'
 import { IconProvider, SegmentTrack, type SegmentItem } from '@alightjs/react'
 import { AlightIcon } from '@/components/AlightIcons'
 import { ToastHost } from '@/components/Toast'
-import { syncStoredDictionaryToBackend } from '@/lib/dictSync'
 import { useTheme, type ThemeChoice } from '@/lib/theme'
 import { InsightsPage } from '@/pages/Insights'
 import { History } from '@/pages/History'
@@ -149,11 +148,6 @@ export function App() {
   const [page, setPage] = useState<Page>(fromHash)
   const [theme, setTheme] = useTheme()
   const themeWrapRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    // 窗口打开时把已确认的词典同步给后端（后端自己也存盘，这里只是兜底）。
-    syncStoredDictionaryToBackend()
-  }, [])
 
   const go = (next: Page) => {
     if (next === page) return

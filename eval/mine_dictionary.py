@@ -20,6 +20,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ["APPDATA"]) / "local.valley.voice"
 DB = DATA / "history.sqlite3"
+WORDS = DATA / "words.json"
 DICT_V2 = DATA / "dictionary-v2.json"
 LEARNED = DATA / "learned.json"
 SEED = ROOT / "app" / "src" / "data" / "seed-aliases.json"
@@ -96,6 +97,18 @@ def norm_key(s: str) -> str:
 
 def load_known_terms() -> set[str]:
     known: set[str] = set()
+    if WORDS.is_file():
+        data = json.loads(WORDS.read_text(encoding="utf-8"))
+        for e in data.get("words") or []:
+            if e.get("deleted"):
+                continue
+            c = e.get("canonical", "").strip()
+            if c:
+                known.add(norm_key(c))
+            for a in e.get("aliases") or []:
+                if a.strip():
+                    known.add(norm_key(a))
+        return known
     for p in (DICT_V2, LEARNED, SEED):
         if not p.is_file():
             continue

@@ -11,7 +11,7 @@ import { ActionButton, BentoCard, Empty, Help, Stat, StatCard, Tag } from './ui'
 
 interface DayStat {
   day: string
-  source: 'valley' | 'typeless'
+  source: 'valley' | 'phone' | 'typeless'
   count: number
   chars: number
   ms: number
@@ -155,8 +155,28 @@ export function InsightsPage() {
     return () => { live = false }
   }, [revision])
 
-  const days = useMemo(() => new Map((data ?? []).filter(d => d.source === source).map(d => [d.day, d])), [data, source])
-  const valley = useMemo(() => (data ?? []).filter(d => d.source === 'valley'), [data])
+  const days = useMemo(() => {
+    const map = new Map<string, DayStat>()
+    for (const d of data ?? []) {
+      const match = source === 'typeless' ? d.source === 'typeless' : (d.source === 'valley' || d.source === 'phone')
+      if (!match) continue
+      const prev = map.get(d.day)
+      if (!prev) {
+        map.set(d.day, { ...d, source: source === 'typeless' ? 'typeless' : 'valley' })
+      } else {
+        prev.count += d.count
+        prev.chars += d.chars
+        prev.ms += d.ms
+        prev.api_calls += d.api_calls
+        prev.prompt += d.prompt
+        prev.hit += d.hit
+        prev.completion += d.completion
+        prev.cost += d.cost
+      }
+    }
+    return map
+  }, [data, source])
+  const valley = useMemo(() => (data ?? []).filter(d => d.source === 'valley' || d.source === 'phone'), [data])
   const hasTypelessData = useMemo(() => (data ?? []).some(d => d.source === 'typeless' && d.count > 0), [data])
 
   const totals = useMemo(() => {

@@ -25,7 +25,7 @@ TAURI = ROOT / "app" / "src-tauri"
 LS_DIR = ROOT / "eval" / "corpus" / "bench_ls200"
 GOLD = ROOT / "eval" / "corpus" / "golden"
 DATA = Path(os.environ["APPDATA"]) / "local.valley.voice"
-DICT_FILES = ["dictionary-v2.json", "learned.json", "vocab.json"]
+DICT_FILES = ["words.json", "dictionary-v2.json", "learned.json", "vocab.json"]
 
 # (档, 是否含英文词, 时长档) → 条数。时长超过 35 秒的才会切段，所以长句多挑几条。
 PLAN = [

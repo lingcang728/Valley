@@ -48,6 +48,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private var message: View? = null
 
     private var phase = Phase.IDLE
+    private var recordingStartedAt = 0L
     private var lastNote = ""
     private var lastDictError = ""
     private var probeReceiver: BroadcastReceiver? = null
@@ -63,6 +64,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         mic = Mic(this)
         screen = ScreenReader(this)
         store.onChange(this, true)
+        thread(name = "valley-store-init") { Core.ensureStoreSync(this@BallService) }
         if (BuildConfig.DEBUG) {
             val r = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
@@ -211,6 +213,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             screen.start()
         }
         phase = Phase.RECORDING
+        recordingStartedAt = System.currentTimeMillis()
         keepScreenOn(true)
         ball?.show(BallView.State.LISTENING)
     }
@@ -228,8 +231,10 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         val silenced = mic.silenced
         ball?.show(BallView.State.WORKING)
         val target = target()
+        val startedAt = if (recordingStartedAt > 0L) recordingStartedAt else System.currentTimeMillis()
+        val deepMode = store.deep
         val how = JSONObject()
-            .put("deep", store.deep)
+            .put("deep", deepMode)
             .put("base", "https://api.deepseek.com")
             .put("model", "deepseek-flash")
             .put("key", store.apiKey)
@@ -239,16 +244,16 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             screen.stopAndAwait(ScreenReader.STOP_WAIT_MS)
             val out = Outcome(Core.finish(how.toString()))
             Core.logDebugOutcome(this@BallService, target.app, out)
+            if (out.error.isEmpty() && out.text.isNotBlank()) {
+                Core.saveOutcomeToHistory(this@BallService, startedAt, target.app, deepMode, out)
+            }
             Log.i(TAG, "${out.timing} chars=${out.text.length} error=${out.error}")
             main.post {
                 close()
                 when {
                     out.error.isNotEmpty() -> say(out.error)
                     out.text.isBlank() -> say(if (silenced) "麦克风被别的应用占着" else "没听到说话")
-                    else -> {
-                        store.addNote(out.text)
-                        deliver(out, target)
-                    }
+                    else -> deliver(out, target)
                 }
             }
         }

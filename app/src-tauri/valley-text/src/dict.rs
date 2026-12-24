@@ -55,6 +55,80 @@ pub struct LearnedStore {
     pub learned: Vec<LearnedEntry>,
 }
 
+// ------------------------------------------------------------------ 统一词典 words.json
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum WordState {
+    #[default]
+    Active,
+    Review,
+    Ignored,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WordEntry {
+    pub id: String,
+    pub canonical: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub state: WordState,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub device: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SyncContextGroup {
+    pub id: String,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+    #[serde(default)]
+    pub terms: Vec<String>,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub device: String,
+}
+
+fn default_count() -> u32 {
+    1
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SyncSuggestion {
+    pub id: String,
+    pub wrong: String,
+    pub right: String,
+    #[serde(default = "default_count")]
+    pub count: u32,
+    #[serde(default)]
+    pub last: String,
+    #[serde(default)]
+    pub app: String,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub device: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WordsFile {
+    pub version: u32,
+    pub words: Vec<WordEntry>,
+    pub contexts: Vec<SyncContextGroup>,
+    pub suggestions: Vec<SyncSuggestion>,
+}
+
 // ------------------------------------------------------------------ 匹配器
 
 #[derive(Clone, Debug)]
@@ -622,8 +696,64 @@ impl Dict {
         Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
     }
 
-    /// 从数据目录读 `dictionary-v2.json`、`learned.json` 和 `vocab.json`；前两个不存在当空，`vocab.json` 不存在用程序自带的默认值。
+    /// 从统一词典 `WordsFile`（`words.json`）构建匹配器与召回索引。
+    pub fn from_words(file: &WordsFile) -> Self {
+        let active: Vec<AliasEntry> = file
+            .words
+            .iter()
+            .filter(|w| !w.deleted && w.state == WordState::Active)
+            .map(|w| AliasEntry {
+                canonical: w.canonical.clone(),
+                aliases: w.aliases.clone(),
+            })
+            .collect();
+        let suggestions: Vec<Suggestion> = file
+            .suggestions
+            .iter()
+            .filter(|s| !s.deleted)
+            .map(|s| Suggestion {
+                wrong: s.wrong.clone(),
+                right: s.right.clone(),
+                count: s.count,
+                last: s.last.clone(),
+                app: s.app.clone(),
+            })
+            .collect();
+        let context: Vec<ContextGroup> = file
+            .contexts
+            .iter()
+            .filter(|c| !c.deleted)
+            .map(|c| ContextGroup {
+                triggers: c.triggers.clone(),
+                terms: c.terms.clone(),
+            })
+            .collect();
+        Self {
+            matcher: Matcher::build(&active),
+            suggestions,
+            context,
+        }
+    }
+
+    /// 从数据目录读词典：优先读统一格式 `words.json`；不存在时回退读取旧三文件（兼容黄金回放快照与未迁移目录）。
     pub fn load(dir: &Path) -> Result<Self, String> {
+        let read = |name: &str| -> Result<Option<Vec<u8>>, String> {
+            match std::fs::read(dir.join(name)) {
+                Ok(data) => Ok(Some(data)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("{name} 读取失败：{e}")),
+            }
+        };
+        if let Some(data) = read("words.json")? {
+            let file: WordsFile = serde_json::from_slice(&data)
+                .map_err(|e| format!("words.json 格式异常：{e}"))?;
+            return Ok(Self::from_words(&file));
+        }
+        Self::load_legacy(dir)
+    }
+
+    /// 从旧三文件 `dictionary-v2.json`、`learned.json` 和 `vocab.json` 加载词典。
+    pub fn load_legacy(dir: &Path) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct DictionaryFile { entries: Vec<AliasEntry> }
         let read = |name: &str| -> Result<Option<Vec<u8>>, String> {

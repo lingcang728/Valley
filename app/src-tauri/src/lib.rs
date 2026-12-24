@@ -257,10 +257,10 @@ fn show_learned_toast(app: &AppHandle, near: isize, note: learn::Note) {
 }
 
 #[tauri::command]
-fn undo_learned(app: AppHandle, wrong: String, right: String) -> Result<(), String> {
-    let store = dict::undo_correction(&wrong, &right)?;
-    let _ = app.emit("learned-updated", store);
-    Ok(())
+fn undo_learned(app: AppHandle, wrong: String, right: String) -> Result<dict::WordsFile, String> {
+    let words = dict::undo_correction(&wrong, &right)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
 }
 
 fn open_clipboard_retry() -> Result<arboard::Clipboard, &'static str> {
@@ -1550,83 +1550,77 @@ fn preview_dictionary(text: String) -> Vec<dict::PreviewPart> {
 }
 
 #[tauri::command]
-fn get_decisions() -> Result<Option<dict::Decisions>, String> {
-    dict::get_decisions()
+fn get_words() -> Result<dict::WordsFile, String> {
+    dict::get_words()
 }
 
 #[tauri::command]
-async fn set_dictionary(entries: Vec<dict::AliasEntry>, decisions: dict::Decisions) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || dict::set_dictionary(entries, decisions))
-        .await.map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn get_learned() -> dict::LearnedStore {
-    dict::get_learned()
-}
-
-#[tauri::command]
-fn accept_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dict::LearnedStore, String> {
-    let store = dict::accept_suggestion(&wrong, &right)?;
-    let _ = app.emit("learned-updated", store.clone());
-    Ok(store)
-}
-
-#[tauri::command]
-fn dismiss_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dict::LearnedStore, String> {
-    let store = dict::dismiss_suggestion(&wrong, &right)?;
-    let _ = app.emit("learned-updated", store.clone());
-    Ok(store)
-}
-
-#[tauri::command]
-fn remove_learned(app: AppHandle, canonical: String) -> Result<dict::LearnedStore, String> {
-    let store = dict::remove_learned(&canonical)?;
-    let _ = app.emit("learned-updated", store.clone());
-    Ok(store)
-}
-
-#[tauri::command]
-fn save_learned_entry(
+fn save_word(
     app: AppHandle,
     canonical: String,
     aliases: Vec<String>,
-    prev_canonical: Option<String>,
-) -> Result<dict::LearnedStore, String> {
-    let store = dict::save_learned_entry(&canonical, aliases, prev_canonical.as_deref())?;
-    let _ = app.emit("learned-updated", store.clone());
-    Ok(store)
+    state: Option<dict::WordState>,
+    prev_id: Option<String>,
+) -> Result<dict::WordsFile, String> {
+    let words = dict::save_word(
+        &canonical,
+        aliases,
+        state.unwrap_or(dict::WordState::Active),
+        prev_id.as_deref(),
+    )?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
 }
 
 #[tauri::command]
-fn get_vocab() -> Result<dict::Vocab, String> {
-    dict::get_vocab()
-}
-
-#[tauri::command]
-fn save_vocab_entry(
+fn set_word_state(
     app: AppHandle,
-    canonical: String,
-    aliases: Vec<String>,
-    prev_canonical: Option<String>,
-) -> Result<dict::Vocab, String> {
-    let vocab = dict::save_vocab_entry(&canonical, aliases, prev_canonical.as_deref())?;
-    let _ = app.emit("vocab-updated", vocab.clone());
-    Ok(vocab)
+    id: String,
+    state: dict::WordState,
+) -> Result<dict::WordsFile, String> {
+    let words = dict::set_word_state(&id, state)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
 }
 
 #[tauri::command]
-fn remove_vocab_entry(app: AppHandle, canonical: String) -> Result<dict::Vocab, String> {
-    let vocab = dict::remove_vocab_entry(&canonical)?;
-    let _ = app.emit("vocab-updated", vocab.clone());
-    Ok(vocab)
+fn delete_word(app: AppHandle, id: String) -> Result<dict::WordsFile, String> {
+    let words = dict::delete_word(&id)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
 }
 
 #[tauri::command]
-fn save_context_groups(app: AppHandle, groups: Vec<dict::ContextGroup>) -> Result<dict::Vocab, String> {
-    let vocab = dict::save_context_groups(groups)?;
-    let _ = app.emit("vocab-updated", vocab.clone());
-    Ok(vocab)
+fn accept_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dict::WordsFile, String> {
+    let words = dict::accept_suggestion(&wrong, &right)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
+fn dismiss_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dict::WordsFile, String> {
+    let words = dict::dismiss_suggestion(&wrong, &right)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
+fn save_context_group(
+    app: AppHandle,
+    id: Option<String>,
+    triggers: Vec<String>,
+    terms: Vec<String>,
+) -> Result<dict::WordsFile, String> {
+    let words = dict::save_context_group(id.as_deref(), triggers, terms)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
+fn delete_context_group(app: AppHandle, id: String) -> Result<dict::WordsFile, String> {
+    let words = dict::delete_context_group(&id)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
 }
 
 #[tauri::command]
@@ -1724,23 +1718,20 @@ pub fn run() {
             capture_hotkey,
             cancel_capture,
             test_polish_api,
-            get_decisions,
             models::model_status,
             models::download_model,
             models::cancel_model_download,
             models::install_engine,
             preview_dictionary,
-            set_dictionary,
-            get_learned,
+            get_words,
+            save_word,
+            set_word_state,
+            delete_word,
             accept_suggestion,
             dismiss_suggestion,
-            remove_learned,
-            save_learned_entry,
             undo_learned,
-            get_vocab,
-            save_vocab_entry,
-            remove_vocab_entry,
-            save_context_groups,
+            save_context_group,
+            delete_context_group,
             capsule_copy,
             capsule_close,
             capsule_cancel,

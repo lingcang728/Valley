@@ -128,7 +128,9 @@ pub fn start_watch(
                     }
                 }
                 if !notes.is_empty() {
-                    let _ = app.emit("learned-updated", crate::dict::get_learned());
+                    if let Ok(words) = crate::dict::get_words() {
+                        let _ = app.emit("words-updated", words);
+                    }
                     if notes.len() == 1 { on_note(notes.remove(0)); }
                     else { on_note(Note::plain(format!("已记录 {} 处更正", notes.len()))); }
                 }

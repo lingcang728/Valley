@@ -14,6 +14,7 @@ object Core {
         System.loadLibrary("valley_android")
     }
 
+    external fun initStore(dataDir: String, legacyDictDir: String, owner: String, device: String): String
     external fun load(model: String): String
     external fun unload()
     external fun loadDict(dir: String): String
@@ -24,9 +25,29 @@ object Core {
     external fun cancel()
     external fun finish(how: String): String
 
+    // 共享历史与洞察 JNI
+    external fun migrateNotes(notesJson: String): String
+    external fun saveHistory(started: Long, ms: Long, kind: String, raw: String, draft: String, body: String, metaJson: String): String
+    external fun listHistory(scope: String, query: String, offset: Int, limit: Int): String
+    external fun deleteHistory(id: String): String
+    external fun insightsSummary(scope: String): String
+
+    // 统一词典 words.json JNI
+    external fun getWords(): String
+    external fun saveWord(canonical: String, aliasesJson: String, state: String, prevId: String): String
+    external fun setWordState(id: String, state: String): String
+    external fun deleteWord(id: String): String
+    external fun acceptSuggestion(wrong: String, right: String): String
+    external fun dismissSuggestion(wrong: String, right: String): String
+    external fun undoCorrection(wrong: String, right: String): String
+    external fun saveContextGroup(id: String, triggersJson: String, termsJson: String): String
+    external fun deleteContextGroup(id: String): String
+
     private val background = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val release = Runnable { background.execute { unload() } }
+    private val storeLock = Any()
+    @Volatile private var storeReady = false
 
     @Volatile var dictError: String = ""
         private set
@@ -36,13 +57,41 @@ object Core {
 
     fun dictDir(context: Context): File = context.getExternalFilesDir("dict")!!
 
-    /** 开口那一刻就装模型（约 3 秒），和说话同时进行；用完 10 分钟没再用就让出 1.5 GB 内存。 */
+    fun storeDir(context: Context): File = File(context.filesDir, "store")
+
+    /** 同步初始化共享存储（`words.json` + `history.sqlite3`），并一次性把旧版「最近 50 条」迁进 SQLite。 */
+    fun ensureStoreSync(context: Context): String {
+        if (storeReady) return dictError
+        synchronized(storeLock) {
+            if (storeReady) return dictError
+            val store = Store(context)
+            val err = initStore(
+                storeDir(context).path,
+                dictDir(context).path,
+                "local",
+                store.deviceId,
+            )
+            dictError = err
+            if (err.isEmpty()) {
+                storeReady = true
+                if (!store.notesMigrated) {
+                    val res = runCatching { JSONObject(migrateNotes(store.rawNotesJson())) }.getOrNull()
+                    if (res != null && res.optString("error").isEmpty()) {
+                        store.notesMigrated = true
+                        store.bumpHistory()
+                    }
+                }
+            }
+            return err
+        }
+    }
+
+    /** 开口那一刻就初始化词典并装模型（约 3 秒），和说话同时进行；用完 10 分钟没再用就让出 1.5 GB 内存。 */
     fun warm(context: Context, onDictError: ((String) -> Unit)? = null) {
         main.removeCallbacks(release)
         val model = model(context) ?: return
         background.execute {
-            val err = loadDict(dictDir(context).path)
-            dictError = err
+            val err = ensureStoreSync(context)
             if (err.isNotEmpty() && onDictError != null) {
                 main.post { onDictError(err) }
             }
@@ -53,6 +102,44 @@ object Core {
     fun rest() {
         main.removeCallbacks(release)
         main.postDelayed(release, 10 * 60_000L)
+    }
+
+    fun saveOutcomeToHistory(context: Context, startedMs: Long, app: String?, deep: Boolean, out: Outcome): Boolean {
+        ensureStoreSync(context)
+        val meta = JSONObject()
+            .put("focus_app", app.orEmpty())
+            .put("polish_style", out.style)
+            .put("pieces", out.pieces)
+            .put("segments_count", out.segments)
+            .put("screen_chars", out.screenChars)
+            .put("screen_ms", out.screenMs)
+            .put("screen_reads", out.screenReads)
+            .put("gain_db", out.gainDb.toDouble())
+            .put("asr_ms", out.asrMs)
+            .put("asr_wait_ms", out.asrWaitMs)
+            .put("polish_ms", out.polishMs)
+            .put("total_ms", out.asrWaitMs + out.polishMs)
+            .put("guard_reasons", out.guardReasons)
+        if (out.usage != null) {
+            meta.put("deep_usage", out.usage)
+        }
+        val kind = if (deep) "deep" else "faithful"
+        val res = runCatching {
+            JSONObject(
+                saveHistory(
+                    startedMs,
+                    out.audioMs.coerceAtLeast(1L),
+                    kind,
+                    out.raw,
+                    out.faithful,
+                    out.text,
+                    meta.toString(),
+                )
+            )
+        }.getOrNull()
+        val ok = res != null && res.optString("error").isEmpty()
+        if (ok) Store(context).bumpHistory()
+        return ok
     }
 
     /** 调试包记录一次口述的过程指标（不含任何屏幕原文），供准确率排查。 */
@@ -99,6 +186,8 @@ class Outcome(json: String) {
     val style: String = o.optString("style")
     val polished: Boolean = o.optBoolean("polished")
     val note: String = o.optString("note")
+    val guardReasons: JSONArray = o.optJSONArray("guard_reasons") ?: JSONArray()
+    val usage: JSONObject? = o.optJSONObject("usage")
     val audioMs: Long = o.optLong("audio_ms")
     val asrMs: Long = o.optLong("asr_ms")
     val asrWaitMs: Long = o.optLong("asr_wait_ms")

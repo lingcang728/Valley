@@ -18,7 +18,7 @@
 - 手机整理风格与桌面一致：`com.openai.chatgpt`、`ai.x.grok`、`com.google.android.apps.bard` / `com.google.android.googlequicksearchbox`、`com.deepseek.chat`、`com.larus.doubaom` 走指令风格（`agent`），微信 / QQ / Telegram / 钉钉 / 飞书走聊天风格（`chat`），其余走默认风格。
 - 悬浮球默认只在键盘弹出时出现（用户定），开关在主界面。
 - 模型首次打开自动下载（用户定），和桌面 `scripts/models.json` 同一个文件、同一个校验值；交给系统下载服务，默认只走 Wi-Fi，校验过才启用。
-- 不做设备配对、不做跨设备同步。界面用原生 View，不用 Compose 和 WebView。
+- 不做设备配对，做单人私人令牌跨设备云同步（阶段三）。界面用原生 View，不用 Compose 和 WebView。
 - 构建：`scripts/build-android.ps1 -Install`。
 
 ## 识别与整理
@@ -68,17 +68,12 @@
 - **错音记忆停读并删除**（用户 2026-12-16 定）：后端不再读 `mistake-memory.json`，数据目录里的文件已备份后删除。整理时的 `<terms>` 仍带学词待确认建议（`learned.suggestions`）里在原文命中的「错→对」（`dict::candidates_for`）。
 - 个人用词表同音提示（`eval/vocab_hints.py`，第①层）2026-12-15 在 bench_ls200 实测无净收益（cer_core 27.27→27.86，好 14 条坏 13 条），不上线。
 
-## 用词数据与历史字段（阶段 4，2026-12-16；2026-12-21 移除移动端/跨设备同步）
+## 用词数据与历史字段（阶段二 2026-12-24 统一为 `valley-store` + `words.json`）
 
-- **个人用词只剩数据目录里的三份**（`%APPDATA%\local.valley.voice\`）：`dictionary-v2.json`（前端分拣出的词条和分拣决定）、`learned.json`（学到的词和待确认建议）、`vocab.json`（内置别名和中文语境词组，用户 2026-12-16 定放数据目录）。`vocab.json` 第一次启动正式版时按程序自带的 `app/src/data/seed-aliases.json` 写一份，之后以数据目录那份为准；加一条误听改它、重启山谷生效，不用重新编译。语境词组（原文出现任一 `triggers` 就把 `terms` 放进 `<terms>`）原来写死在 Rust 里，现在是它的 `context` 段。旧 `dict.json` 不再读（文件留着）。前端不再打包别名表，也不再把它拼进推给后端的词条。
-- **保留的字段（2026-12-21 起不做跨设备同步，仅保留兼容与审计）**：
-  - `config.json` 的 `owner_id`（所属人）、`device_id`（这台设备），第一次启动正式版时随机生成，前端改不了。
-  - `learned.json` 每个学到的词有 `id`、`updated`（毫秒）、`deleted`、`owner`、`device`。
-  - `dictionary-v2.json` 的 `decisions.stamps` 按词条编号记最后一次改决定的时间和来源，后端对比新旧决定自动记。词条列表本身是从 Typeless 词典原件和决定算出来的，不单独同步。
-  - `history.sqlite3` 的 `entries` 加 `updated`、`owner`、`device` 三列（旧行 `updated` = 开始 + 时长）；编号照旧 `v-开始毫秒`。
-- **删除留空白标记**（用户 2026-12-16 定）：删学到的词，条目留着但别名清空、标 `deleted`，匹配和词典页都不看它，再学到同一个词就复活、编号不变；删山谷历史记录，原行照旧删掉，`tombstones` 表只记编号、删除时间和来源，正文不留。Typeless 导入的记录不同步，删除照旧。
-- 改结构前的备份在数据目录 `backup-stage4-20261216`。
-- **数据目录是仓库 `data/` 的 Junction（2026-12-21 实盘核查）**：`%APPDATA%\local.valley.voice` → `<repo>\data\settings`，`%LOCALAPPDATA%\local.valley.voice` → `<repo>\data\local`。仓库根下的 `data/` 是现役数据（配置、词典、历史库、日志），不是过期缓存，**绝不能当残留删除**。
+- **跨端共用数据层 `app/src-tauri/valley-store/`**：不依赖 Tauri、Windows API 或全局单例，数据目录、所属人与设备编号由调用方传入；桌面端与安卓端共用同一套 `history.sqlite3` 与 `words.json` 读写、洞察统计和同步引擎。桌面端独有的 Typeless 导入、双录配对与耗时对比留在 `app/src-tauri/src/`。
+- **历史库来源隔离**：桌面端写入 `source = 'valley'`（编号 `v-开始毫秒`），手机端写入 `source = 'phone'`（编号 `p-开始毫秒`），避免手机记录混入桌面双录 `pairs` 视图。历史列表、删除与洞察包含 `phone`，双录对照、耗时对比与诊断摘要仅统计 `valley`。删除山谷记录时在 `tombstones` 留空白标记并在同一事务登记 `sync_outbox`，两台设备同步删除。
+- **个人用词合成单一文件 `words.json`**（改掉 2026-12-23「三文件原格式不变」的旧决定）：统一收编词条（`id = norm_key(canonical)`、`canonical`、`aliases`、`state` = 启用/待确认/忽略、`updated`、`deleted`、`device`）、语境提示组与待确认建议。改名等于删旧加新；删除词条真正留墓碑并移出匹配器（修复旧版导入词删不掉的问题）。首次启动时从旧三文件（`dictionary-v2.json`、`learned.json`、`vocab.json`）自动转换，旧文件原样留作备份不删除（2026-12-24 已在本机 942 条历史原文上验证转换前后替换 0 差异、语义召回 0 差异，18/18 黄金回放通过）。前端废弃的 `triage.ts` 与 `dictSync.ts` 已删除。
+- **保留的备份与目录属性**：2026-12-24 迁移前已在线备份至 `%APPDATA%\local.valley.voice\backup-sync-20261224`。数据目录是仓库 `data/` 的 Junction：`%APPDATA%\local.valley.voice` → `<repo>\data\settings`，`%LOCALAPPDATA%\local.valley.voice` → `<repo>\data\local`，属于现役数据，**绝不能当残留删除**。
 ## Typeless 跟录（阶段 5，2026-12-16）
 
 - **代码都在 `app/src-tauri/src/typeless/`**：共用说话键、拦它的粘贴、藏它的录音条（`bar.rs`）、只读导入它的历史和录音（`history.rs`）。别处只调这个模块。
@@ -119,7 +114,7 @@
 - 全面移除 `app/src/components/liquid-glass/`（20,613 行）与 `@ui-sdk/*`，切换为自研 **`@alightjs/core@0.1.1` + `@alightjs/react@0.1.1`**（[lingcang728/Alight](https://github.com/lingcang728/Alight)）。`0.1.1` 修复 `@alightjs/react` 外部化正则导致重复打包 `@alightjs/core` 实例的问题，并补齐 `SegmentTrack` 快切无来回飞跳、`CardDeck` Coverflow 居中展开零重影无裁切、`GlassMenu` 按住拖选与跟手收起、`revealTheme` 连切即时中断并从新按钮中心扩散。
 - **CSS 层叠分层**：`styles.css` 显式把 `@alightjs/core/styles.css` 与所有自定义组件类收归 `@layer components`，彻底避免未分层规则吞掉 Tailwind v4 工具类（根治胶囊结果卡 `items-stretch` 失效爆框与按钮高低不齐）。
 - **产品心智去脚手架化**：全站改为开阔画布 Bento 分卡组与「晨雾青谷 / 沉稳岩灰（深松青低饱和 `#2c7a5f` / `#57a688`）」双主题材质；`洞察` 中「Typeless 对比实验室」按是否检测到本机安装 Typeless 自动决定默认状态（已装默认展开、未装默认收起，手动切换后记住偏好）；`历史` 默认纯净按日流式滚动（每批 24 条），归因统计/同步/Agent 摘要收敛至「双录实验室」抽屉且不放重复分段条。
-- **词典三源合一免重启热更新**：磁盘保持 `dictionary-v2.json` + `learned.json` + `vocab.json` 原格式不变；新增 `get_vocab` / `save_vocab_entry` / `remove_vocab_entry` / `save_context_groups` / `save_learned_entry` 热重载命令；前端 UI 统一呈现为「我的词库 / 语境提示组 / 已忽略」（隐藏底层来源差异，分批渲染 + 单一按需行内编辑）。
+- **统一词典免重启热更新**：磁盘改为单一 `words.json`（含词条、语境提示组与待确认建议，由 `valley-store` 管理，旧三文件留作备份）；提供 `get_words` / `save_word` / `set_word_state` / `delete_word` / `save_context_group` / `delete_context_group` 热重载命令；前端 UI 统一呈现为「我的词库 / 语境提示组 / 已忽略」（删除真正移除生效词并留墓碑，分批渲染 + 单一按需行内编辑）。
 - **设置页 Coverflow 表面与详情一致**：5 张大卡全部统一 `narrow: true` 居中展开；`系统与关于` 中 `Typeless 协同` / `录音` 改为行内 `SegmentTrack` 并在封面同步展示当前交互状态；`胶囊预览` 封面默认自动轮播 6 态（配 6 段进度条），点开后使用 Liquid Glass（`SegmentTrack variant="glass"`）在假桌面实时预览全部 6 态。
 - **按前台应用自动切换整理风格**：新增 `PolishStyle`（`general` / `agent` / `chat` / `formal` / `faithful`）与 `app_rules` 预设（编程与 Agent / 即时聊天 / 文档与正式写作）；`<style>` 仅在非默认场景下附加于用户消息 `<input>` 之前，固定系统提示与 4 组 few-shot 前缀，保证 DeepSeek Prefix Cache 100% 命中。
 - **桌面胶囊结果卡与改词撤销条**：独立 `.capsule-result-card`，Rust `panel_size` 扩至收起 `(424, 84)` / 展开 `(476, 256)`，支持弹性形变与复制勾勾反馈；改词自动学习提示条动态加宽（320～560 px）承载 `已将 X 改为 Y` 与原位 `撤销` 按钮。

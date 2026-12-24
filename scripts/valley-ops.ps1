@@ -109,9 +109,9 @@ function Invoke-Ship {
         try { pnpm build } finally { Pop-Location }
     }
 
-    Invoke-Step "4/6 Rust 核心与文字管线单测 (cargo test)" {
+    Invoke-Step "4/6 Rust 核心、文字管线与共享存储单测 (cargo test)" {
         Push-Location $TauriDir
-        try { cargo test --release --lib -p valley -p valley-text } finally { Pop-Location }
+        try { cargo test --release --lib -p valley -p valley-text -p valley-store } finally { Pop-Location }
     }
 
     Invoke-Step "5/6 停止旧进程并构建正式版 (tauri build --no-bundle)" {
@@ -169,6 +169,7 @@ import json, os, re, sys
 from pathlib import Path
 
 data_dir = Path(os.environ["APPDATA"]) / "local.valley.voice"
+words_path = data_dir / "words.json"
 learned_path = data_dir / "learned.json"
 vocab_path = data_dir / "vocab.json"
 
@@ -230,25 +231,34 @@ def check_entry(src_name, canonical, aliases):
         else:
             alias_map[low] = (src_name, canonical)
 
-active_learned = 0
-sug_count = 0
-if learned_path.exists():
-    d = json.loads(learned_path.read_text(encoding="utf-8"))
-    sug_count = len(d.get("suggestions", []))
-    for item in d.get("learned", []):
-        if item.get("deleted"):
-            continue
-        active_learned += 1
-        check_entry("learned.json", item.get("canonical", ""), item.get("aliases", []))
+if words_path.exists():
+    wf = json.loads(words_path.read_text(encoding="utf-8"))
+    active_words = [w for w in wf.get("words", []) if not w.get("deleted") and w.get("state", "active") == "active"]
+    sug_count = sum(1 for s in wf.get("suggestions", []) if not s.get("deleted"))
+    ctx_count = sum(1 for c in wf.get("contexts", []) if not c.get("deleted"))
+    for item in active_words:
+        check_entry("words.json", item.get("canonical", ""), item.get("aliases", []))
+    print(f"DICT AUDIT: words_active={len(active_words)}, contexts={ctx_count}, suggestions={sug_count}, issues={len(issues)}")
+else:
+    active_learned = 0
+    sug_count = 0
+    if learned_path.exists():
+        d = json.loads(learned_path.read_text(encoding="utf-8"))
+        sug_count = len(d.get("suggestions", []))
+        for item in d.get("learned", []):
+            if item.get("deleted"):
+                continue
+            active_learned += 1
+            check_entry("learned.json", item.get("canonical", ""), item.get("aliases", []))
 
-vocab_entries = 0
-if vocab_path.exists():
-    v = json.loads(vocab_path.read_text(encoding="utf-8"))
-    for item in v.get("entries", []):
-        vocab_entries += 1
-        check_entry("vocab.json", item.get("canonical", ""), item.get("aliases", []))
+    vocab_entries = 0
+    if vocab_path.exists():
+        v = json.loads(vocab_path.read_text(encoding="utf-8"))
+        for item in v.get("entries", []):
+            vocab_entries += 1
+            check_entry("vocab.json", item.get("canonical", ""), item.get("aliases", []))
 
-print(f"DICT AUDIT: learned_active={active_learned}, suggestions={sug_count}, vocab_entries={vocab_entries}, issues={len(issues)}")
+    print(f"DICT AUDIT: learned_active={active_learned}, suggestions={sug_count}, vocab_entries={vocab_entries}, issues={len(issues)}")
 for it in issues:
     print("  WARN:", it)
 '@

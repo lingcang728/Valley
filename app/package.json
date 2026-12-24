@@ -5,7 +5,6 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit -p . && vite build",
-    "triage": "node --experimental-strip-types src/lib/triage.cli.ts",
     "check": "node --experimental-strip-types scripts/selfcheck.ts"
   },
   "dependencies": {

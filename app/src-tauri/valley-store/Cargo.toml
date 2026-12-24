@@ -1,0 +1,13 @@
+[package]
+name = "valley-store"
+version = "0.1.0"
+edition = "2021"
+description = "山谷 Valley 跨端共享数据层：历史库、统计查询、统一词典 words.json 与云同步引擎"
+
+[dependencies]
+valley-text = { path = "../valley-text" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+getrandom = "0.3"

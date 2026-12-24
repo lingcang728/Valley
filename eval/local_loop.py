@@ -32,7 +32,7 @@ from run_eval import spoken_numbers  # noqa: E402
 DATA = Path(os.environ["APPDATA"]) / "local.valley.voice"
 LS_DIR = Path(__file__).resolve().parent / "corpus" / "bench_ls200"
 VALLEY_EXE = Path(os.environ.get("VALLEY_EXE", ROOT / "app" / "release" / "valley.exe"))
-DICT_FILES = ["dictionary-v2.json", "learned.json", "vocab.json"]
+DICT_FILES = ["words.json", "dictionary-v2.json", "learned.json", "vocab.json"]
 
 
 def norm_cmp(s: str) -> str:
