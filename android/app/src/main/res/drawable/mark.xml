@@ -1,0 +1,13 @@
+<!-- 由 app/public/valley-mark.svg 转来：两座山收成一个 V，太阳从谷里升起。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="26dp"
+    android:viewportWidth="472"
+    android:viewportHeight="246">
+    <group>
+        <clip-path android:pathData="M170,0 H370 V202 H170 Z" />
+        <path android:fillColor="#EDB477" android:pathData="M284,64 a136,136 0 1,0 0.1,0 Z" />
+    </group>
+    <path android:fillColor="#4F9A78" android:strokeColor="@color/mark_gap" android:strokeWidth="14" android:pathData="M3,187 C14,148 52,72 100,24 C118,4 150,2 168,22 C205,70 250,150 283,202 C292,216 299,226 306,232 C250,244 160,248 90,238 C40,232 -8,218 3,187 Z" />
+    <path android:fillColor="#9CC3A3" android:strokeColor="@color/mark_gap" android:strokeWidth="14" android:pathData="M285,226 C303,176 336,102 378,50 C394,30 420,28 434,48 C450,70 468,104 472,128 C476,150 455,168 420,186 C370,210 322,222 285,226 Z" />
+</vector>

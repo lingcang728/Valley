@@ -1,0 +1,23 @@
+[package]
+name = "valley-android"
+version = "0.1.0"
+edition = "2021"
+description = "山谷 Valley 安卓端的核心：录音缓冲、边录边识别、词典、整理"
+
+[lib]
+name = "valley_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+valley-text = { path = "../../app/src-tauri/valley-text" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+codegen-units = 4
+lto = "thin"
+
+[workspace]

@@ -1,0 +1,1 @@
+-keep class local.valley.voice.Core { native <methods>; }

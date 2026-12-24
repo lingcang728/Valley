@@ -1,0 +1,244 @@
+//! 一次口述：麦克风样本进来，满 12 秒遇到停顿就切一段交给识别线程，松手后只剩最后一小段要等。
+//! 不依赖 JNI，识别器也是传进来的，可以在电脑上测。
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use valley_text::dict::Dict;
+use valley_text::pipeline;
+use valley_text::polish::{DeepApi, PolishStyle};
+use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts};
+
+const RATE: u32 = 16_000;
+/// 每多录半秒才看一次能不能切。
+const CHECK_EVERY: usize = 8_000;
+
+type Decoded = Result<Option<String>, String>;
+
+pub enum Job {
+    Load(String, Sender<Result<u64, String>>),
+    Unload,
+    Decode { pcm: Vec<f32>, cancelled: Arc<AtomicBool>, reply: Sender<Decoded> },
+}
+
+/// 识别线程的主循环。`open` 装模型，返回的闭包识别一段；模型不在时 Decode 按记住的路径自己装。
+pub fn worker<R>(jobs: Receiver<Job>, open: impl Fn(&str) -> Result<R, String>, mut run: impl FnMut(&mut R, &[f32]) -> Result<String, String>) {
+    let mut path = String::new();
+    let mut engine: Option<R> = None;
+    for job in jobs {
+        match job {
+            Job::Load(p, reply) => {
+                let t = Instant::now();
+                if engine.is_none() || p != path {
+                    engine = None;
+                    path = p;
+                    match open(&path) {
+                        Ok(e) => engine = Some(e),
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    }
+                }
+                let _ = reply.send(Ok(t.elapsed().as_millis() as u64));
+            }
+            Job::Unload => engine = None,
+            Job::Decode { pcm, cancelled, reply } => {
+                if cancelled.load(Ordering::Acquire) {
+                    continue;
+                }
+                let out = (|| {
+                    if engine.is_none() {
+                        engine = Some(open(&path)?);
+                    }
+                    let engine = engine.as_mut().unwrap();
+                    decode_piece(&pcm, |input| {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err("已取消".into());
+                        }
+                        let t = Instant::now();
+                        run(engine, input).map(|text| (text, t.elapsed().as_millis() as u64))
+                    })
+                })();
+                let _ = reply.send(out.map(|p| p.map(|p| p.text)));
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Finish {
+    /// 忠实听写只走本机，不联网。
+    pub deep: bool,
+    pub base: String,
+    pub key: String,
+    pub model: String,
+    pub style: PolishStyle,
+}
+
+#[derive(Serialize, Default, Debug)]
+pub struct Outcome {
+    pub text: String,
+    pub raw: String,
+    pub polished: bool,
+    /// 要告诉用户的话：整理没成、有一段没听清。空着就是一切正常。
+    pub note: String,
+    pub audio_ms: u64,
+    pub asr_wait_ms: u64,
+    pub polish_ms: u64,
+}
+
+pub struct Dictation {
+    jobs: Sender<Job>,
+    pcm: Vec<f32>,
+    from: usize,
+    checked: usize,
+    parts: Vec<(Receiver<Decoded>, bool)>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Dictation {
+    pub fn new(jobs: Sender<Job>) -> Self {
+        Self { jobs, pcm: Vec::with_capacity(RATE as usize * 60), from: 0, checked: 0, parts: Vec::new(), cancelled: Arc::default() }
+    }
+
+    pub fn push(&mut self, samples: &[i16]) {
+        self.pcm.extend(samples.iter().map(|&s| s as f32 / 32768.0));
+        if self.pcm.len() < self.checked + CHECK_EVERY {
+            return;
+        }
+        self.checked = self.pcm.len();
+        if let Some(n) = cut_segment(&self.pcm[self.from..], RATE, Cuts::PHONE) {
+            self.submit(self.from + n);
+        }
+    }
+
+    /// 送去识别 `from..end`，往前多带 1.2 秒，切口处的字才有上下文。
+    fn submit(&mut self, end: usize) {
+        let lead = overlap_samples(RATE).min(self.from);
+        let (reply, rx) = mpsc::channel();
+        let pcm = self.pcm[self.from - lead..end].to_vec();
+        let _ = self.jobs.send(Job::Decode { pcm, cancelled: self.cancelled.clone(), reply });
+        self.parts.push((rx, lead > 0));
+        self.from = end;
+    }
+
+    pub fn finish(mut self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
+        let released = Instant::now();
+        let audio_ms = self.pcm.len() as u64 * 1000 / RATE as u64;
+        if self.pcm.len() > self.from {
+            self.submit(self.pcm.len());
+        }
+        let mut segments = Vec::new();
+        let mut failed = None;
+        for (rx, overlapped) in &self.parts {
+            match rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into())) {
+                Ok(Some(text)) => segments.push((text, *overlapped)),
+                Ok(None) => {}
+                Err(e) => failed = Some(e),
+            }
+        }
+        let asr_wait_ms = released.elapsed().as_millis() as u64;
+        let faithful = pipeline::faithful(dict, &segments);
+        if faithful.text.trim().is_empty() {
+            return match failed {
+                Some(e) => Err(e),
+                None => Ok(Outcome { audio_ms, asr_wait_ms, ..Default::default() }),
+            };
+        }
+        let mut out = Outcome {
+            raw: segments.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" "),
+            text: faithful.text.clone(),
+            audio_ms,
+            asr_wait_ms,
+            ..Default::default()
+        };
+        if how.deep {
+            let api = DeepApi { base: how.base.clone(), key: how.key.clone(), model: how.model.clone() };
+            if api.ready() {
+                let t = Instant::now();
+                let terms = pipeline::terms(dict, &faithful.text);
+                let (polished, _) = pipeline::deep_styled(&api, &faithful.text, &faithful.hits, &terms, "", how.style);
+                out.polish_ms = t.elapsed().as_millis() as u64;
+                out.polished = !polished.used_fallback;
+                out.text = polished.text;
+                if polished.used_fallback {
+                    out.note = "没整理成，先给你原话".into();
+                }
+            } else {
+                out.note = "没填 DeepSeek Key，先给你原话".into();
+            }
+        }
+        if failed.is_some() {
+            out.note = "中间有一段没识别出来".into();
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for Dictation {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(run: impl FnMut(&mut (), &[f32]) -> Result<String, String> + Send + 'static) -> Sender<Job> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || worker(rx, |_| Ok(()), run));
+        tx
+    }
+
+    fn voice(seconds: usize) -> Vec<i16> {
+        (0..seconds * 16000).map(|i| ((i as f32 * 0.09).sin() * 6000.0) as i16).collect()
+    }
+
+    #[test]
+    fn long_dictation_is_decoded_while_still_talking() {
+        let mut n = 0;
+        let tx = start(move |_, _| {
+            n += 1;
+            Ok(format!("第{n}段"))
+        });
+        let mut d = Dictation::new(tx);
+        for _ in 0..3 {
+            let mut chunk = voice(13);
+            chunk.extend([0i16; 12800]);
+            chunk.chunks(1600).for_each(|c| d.push(c));
+        }
+        assert!(d.parts.len() >= 2, "{}", d.parts.len());
+        assert!(d.pcm.len() - d.from < 16 * 16000);
+        let out = d.finish(&Dict::default(), &Finish::default()).unwrap();
+        assert!(out.text.starts_with("第1段") && out.text.contains("第3段"), "{out:?}");
+        assert!(!out.polished && out.note.is_empty());
+    }
+
+    #[test]
+    fn silence_yields_no_text_and_no_error() {
+        let mut d = Dictation::new(start(|_, _| Ok("幻听".into())));
+        d.push(&[0; 32000]);
+        assert_eq!(d.finish(&Dict::default(), &Finish::default()).unwrap().text, "");
+    }
+
+    #[test]
+    fn missing_key_keeps_the_words_and_says_so() {
+        let mut d = Dictation::new(start(|_, _| Ok("明天下午开会".into())));
+        d.push(&voice(2));
+        let out = d.finish(&Dict::default(), &Finish { deep: true, ..Default::default() }).unwrap();
+        assert!(out.text.contains("明天下午开会") && out.note.contains("Key"), "{out:?}");
+    }
+
+    #[test]
+    fn a_failed_decode_is_reported_not_swallowed() {
+        let mut d = Dictation::new(start(|_, _| Err("坏了".into())));
+        d.push(&voice(2));
+        assert_eq!(d.finish(&Dict::default(), &Finish::default()).unwrap_err(), "坏了");
+    }
+}

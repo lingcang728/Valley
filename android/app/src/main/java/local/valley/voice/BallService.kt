@@ -1,0 +1,326 @@
+package local.valley.voice
+
+import android.Manifest
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.InputMethod
+import android.animation.ValueAnimator
+import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.WindowManager.LayoutParams
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
+import android.view.inputmethod.EditorInfo
+import org.json.JSONObject
+import kotlin.concurrent.thread
+
+/**
+ * 悬浮球。只在开口、说完、写字这三个时刻干活，空闲时只听“键盘弹出 / 收起”。
+ * 往输入框写字走系统的无障碍输入通道：当前是哪个应用、哪个框、是不是密码框，系统直接给，不用翻屏幕内容。
+ */
+class BallService : AccessibilityService(), BallView.Callbacks, SharedPreferences.OnSharedPreferenceChangeListener {
+    private enum class Phase { IDLE, RECORDING, WORKING }
+
+    private class Target(val app: String?, val field: Int)
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var wm: WindowManager
+    private lateinit var store: Store
+    private lateinit var mic: Mic
+
+    private var ball: BallView? = null
+    private val ballAt = window(BallView.WINDOW, BallView.WINDOW)
+    private var message: View? = null
+
+    private var phase = Phase.IDLE
+    private var lastNote = ""
+
+    private val settle = Runnable { settleNow() }
+    private val hideMessage = Runnable { dismissMessage() }
+
+    // ------------------------------------------------------------------ 生命周期
+
+    override fun onServiceConnected() {
+        wm = getSystemService(WindowManager::class.java)
+        store = Store(this)
+        mic = Mic(this)
+        store.onChange(this, true)
+        running = true
+        settleNow()
+    }
+
+    override fun onDestroy() {
+        running = false
+        if (::store.isInitialized) store.onChange(this, false)
+        if (phase == Phase.RECORDING) {
+            mic.stop()
+            Core.cancel()
+        }
+        main.removeCallbacksAndMessages(null)
+        listOf(ball, message).forEach { v -> v?.let { runCatching { wm.removeView(it) } } }
+        super.onDestroy()
+    }
+
+    override fun onCreateInputMethod(): InputMethod = InputMethod(this)
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = settleSoon()
+
+    override fun onConfigurationChanged(newConfig: Configuration) = settleSoon()
+
+    override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
+        if (key == "only_typing") settleSoon()
+    }
+
+    override fun onInterrupt() {}
+
+    // ------------------------------------------------------------------ 小球摆哪
+
+    private fun settleSoon() {
+        main.removeCallbacks(settle)
+        main.postDelayed(settle, 60)
+    }
+
+    private fun settleNow() {
+        if (ball?.dragging == true) return
+        val keyboard = Rect()
+        val typing = windows.any { w ->
+            (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD).also { if (it) w.getBoundsInScreen(keyboard) }
+        } && keyboard.height() > px(80)
+        val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        val show = !locked && (typing || !store.onlyWhileTyping || phase != Phase.IDLE)
+        if (!show) {
+            ball?.let { wm.removeView(it) }
+            ball = null
+            return
+        }
+        val screen = wm.maximumWindowMetrics.bounds
+        val half = px(BallView.WINDOW) / 2
+        var cy = (screen.height() * store.ballY).toInt()
+        // 别压在键盘上。键盘收起后按记住的位置回去。
+        if (typing) cy = minOf(cy, keyboard.top - half - px(6))
+        ballAt.y = cy.coerceIn(px(48), screen.height() - px(120)) - half
+        ballAt.x = if (store.ballRight) screen.width() - half * 2 else 0
+        val b = ball
+        if (b == null) {
+            ball = BallView(this, this).also {
+                it.right = store.ballRight
+                wm.addView(it, ballAt)
+            }
+        } else if (b.isAttachedToWindow) {
+            b.right = store.ballRight
+            wm.updateViewLayout(b, ballAt)
+        }
+    }
+
+    override fun dragBy(dx: Int, dy: Int) {
+        ballAt.x += dx
+        ballAt.y += dy
+        ball?.let { wm.updateViewLayout(it, ballAt) }
+    }
+
+    override fun dragEnd() {
+        val screen = wm.maximumWindowMetrics.bounds
+        val size = px(BallView.WINDOW)
+        val right = ballAt.x + size / 2 > screen.width() / 2
+        ballAt.y = ballAt.y.coerceIn(px(48), screen.height() - px(120))
+        store.ballRight = right
+        store.ballY = (ballAt.y + size / 2f) / screen.height()
+        ball?.right = right
+        ValueAnimator.ofInt(ballAt.x, if (right) screen.width() - size else 0).apply {
+            duration = 260
+            interpolator = Ease.out
+            addUpdateListener {
+                ballAt.x = it.animatedValue as Int
+                ball?.let { b -> wm.updateViewLayout(b, ballAt) }
+            }
+            start()
+        }
+    }
+
+    // ------------------------------------------------------------------ 一次口述
+
+    override fun tap() {
+        when (phase) {
+            Phase.IDLE -> begin()
+            Phase.RECORDING -> done()
+            Phase.WORKING -> {}
+        }
+    }
+
+    override fun level(): Float = mic.level
+
+    private fun begin() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || Core.model(this) == null) {
+            startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        }
+        dismissMessage()
+        Core.warm(this)
+        Core.start()
+        if (!mic.start()) {
+            Core.cancel()
+            say("麦克风打不开")
+            return
+        }
+        phase = Phase.RECORDING
+        keepScreenOn(true)
+        ball?.show(BallView.State.LISTENING)
+    }
+
+    /** 说长段话时手不碰屏幕，别让系统熄屏。 */
+    private fun keepScreenOn(on: Boolean) {
+        val flag = LayoutParams.FLAG_KEEP_SCREEN_ON
+        ballAt.flags = if (on) ballAt.flags or flag else ballAt.flags and flag.inv()
+        ball?.let { wm.updateViewLayout(it, ballAt) }
+    }
+
+    private fun done() {
+        if (phase != Phase.RECORDING) return
+        phase = Phase.WORKING
+        val silenced = mic.silenced
+        ball?.show(BallView.State.WORKING)
+        val target = target()
+        val how = JSONObject()
+            .put("deep", store.deep)
+            .put("base", "https://api.deepseek.com")
+            .put("model", "deepseek-flash")
+            .put("key", store.apiKey)
+            .put("style", if (target.app in CHAT) "chat" else "general")
+        thread(name = "valley-finish") {
+            mic.stop()
+            val out = Outcome(Core.finish(how.toString()))
+            Log.i(TAG, "${out.timing} chars=${out.text.length} error=${out.error}")
+            main.post {
+                close()
+                when {
+                    out.error.isNotEmpty() -> say(out.error)
+                    out.text.isBlank() -> say(if (silenced) "麦克风被别的应用占着" else "没听到说话")
+                    else -> {
+                        store.addNote(out.text)
+                        deliver(out, target)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun close() {
+        phase = Phase.IDLE
+        Core.rest()
+        keepScreenOn(false)
+        ball?.show(BallView.State.IDLE)
+        settleSoon()
+    }
+
+    // ------------------------------------------------------------------ 写进输入框
+
+    private fun target() = inputMethod?.currentInputEditorInfo.let { Target(it?.packageName, it?.fieldId ?: 0) }
+
+    private fun deliver(out: Outcome, was: Target) {
+        val input = inputMethod
+        val info = input?.currentInputEditorInfo
+        val connection = input?.currentInputConnection
+        val now = target()
+        when {
+            input == null || !input.currentInputStarted || info == null || connection == null -> card(out.text, "没有正在打字的输入框")
+            secret(info) -> card(out.text, "密码框里不写字")
+            now.app != was.app || now.field != was.field -> card(out.text, "你换了输入框")
+            else -> {
+                connection.commitText(out.text, 1, null)
+                ball?.done()
+                // 没填 Key 说一次就够，别每句都弹。
+                if (out.note.isNotEmpty() && out.note != lastNote) say(out.note)
+                lastNote = out.note
+                // 有的输入框会悄悄拒收。读得回来就核对，对不上就把字留给用户。
+                thread(name = "valley-verify") {
+                    Thread.sleep(150)
+                    val tail = out.text.filterNot(Char::isWhitespace).takeLast(12)
+                    val back = runCatching { connection.getSurroundingText(out.text.length + 8, 8, 0) }.getOrNull()?.text ?: return@thread
+                    if (tail !in back.filterNot(Char::isWhitespace)) main.post { card(out.text, "这个输入框没收下") }
+                }
+            }
+        }
+    }
+
+    private fun secret(info: EditorInfo): Boolean {
+        val kind = info.inputType and InputType.TYPE_MASK_CLASS
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        return when (kind) {
+            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
+
+    // ------------------------------------------------------------------ 一句话提示和结果卡
+
+    private fun say(text: String) = showMessage(MessageView.line(this, text), 2600)
+
+    private fun card(text: String, why: String) = showMessage(
+        MessageView.card(this, text, why, copy = {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("山谷", text))
+        }, close = ::dismissMessage),
+        0,
+    )
+
+    private fun showMessage(view: View, ms: Long) {
+        dismissMessage()
+        val screen = wm.maximumWindowMetrics.bounds
+        message = view
+        wm.addView(view, window(0, 0).apply {
+            width = LayoutParams.WRAP_CONTENT
+            height = LayoutParams.WRAP_CONTENT
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            // 放在小球上方，不挡输入框和键盘。
+            y = (screen.height() - ballAt.y + px(8)).coerceIn(px(80), screen.height() * 3 / 4)
+        })
+        view.alpha = 0f
+        view.animate().alpha(1f).setDuration(160).start()
+        if (ms > 0) main.postDelayed(hideMessage, ms)
+    }
+
+    private fun dismissMessage() {
+        main.removeCallbacks(hideMessage)
+        val v = message ?: return
+        message = null
+        v.animate().alpha(0f).setDuration(140).withEndAction { runCatching { wm.removeView(v) } }.start()
+    }
+
+    private fun px(dp: Int) = (dp * resources.displayMetrics.density).toInt()
+
+    private fun window(w: Int, h: Int) = LayoutParams(
+        (w * android.content.res.Resources.getSystem().displayMetrics.density).toInt(),
+        (h * android.content.res.Resources.getSystem().displayMetrics.density).toInt(),
+        LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        // 不抢焦点，输入框和键盘保持原样。
+        LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_LAYOUT_IN_SCREEN or LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        PixelFormat.TRANSLUCENT,
+    ).apply {
+        gravity = Gravity.TOP or Gravity.LEFT
+        layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        title = "山谷"
+    }
+
+    companion object {
+        private const val TAG = "Valley"
+        private val CHAT = setOf("com.tencent.mm", "com.tencent.mobileqq", "org.telegram.messenger", "com.alibaba.android.rimet", "com.ss.android.lark")
+
+        @Volatile var running = false
+            private set
+    }
+}

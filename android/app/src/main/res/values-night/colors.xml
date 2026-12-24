@@ -1,0 +1,13 @@
+<!-- 数值和桌面端 app/src/styles.css 的深色一致。 -->
+<resources>
+    <color name="canvas">#171A1C</color>
+    <color name="card">#1E2226</color>
+    <color name="inset">#15191C</color>
+    <color name="thumb">#32383E</color>
+    <color name="ink">#E8EDEC</color>
+    <color name="muted">#909DA3</color>
+    <color name="line">#13FFFFFF</color>
+    <color name="accent">#2C7A5F</color>
+    <color name="accent_ink">#EAF3EF</color>
+    <color name="danger">#D96B7F</color>
+</resources>

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">山谷</string>
+    <string name="service_description">在别的应用上显示悬浮球，把你说的话写进正在打字的输入框。山谷不读屏幕内容，密码框里不写字。</string>
+</resources>
