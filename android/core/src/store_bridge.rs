@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use valley_store::history::{self, HistoryPage, InsightsSummary, NewEntry};
+use valley_store::sync::{self, SyncConfig, SyncReport, SyncState};
 use valley_store::words::{self, DirtyRow};
 use valley_text::dict::{Dict, WordState, WordsFile};
 
@@ -198,6 +199,33 @@ impl StoreHandle {
         let mut next = self.words.clone();
         let dirty = words::delete_context_group(&mut next, id, &self.device);
         self.commit_words(next, &dirty)
+    }
+
+    pub fn reload_words_from_disk(&mut self) -> Result<(), String> {
+        self.words = words::load_file(&self.data_dir, &self.device, false)?;
+        Ok(())
+    }
+
+    pub fn sync_now(&mut self, endpoint: &str, token: &str) -> Result<SyncReport, String> {
+        let cfg = SyncConfig {
+            endpoint: if endpoint.trim().is_empty() {
+                sync::DEFAULT_ENDPOINT.to_string()
+            } else {
+                endpoint.trim().to_string()
+            },
+            token: token.trim().to_string(),
+            owner_id: self.owner.clone(),
+            device_id: self.device.clone(),
+        };
+        let report = sync::sync_http(&self.data_dir, &cfg)?;
+        if report.words_changed {
+            self.words = words::load_file(&self.data_dir, &self.device, false)?;
+        }
+        Ok(report)
+    }
+
+    pub fn sync_state(&self) -> Result<SyncState, String> {
+        sync::read_state(&self.data_dir, &self.owner, &self.device)
     }
 }
 

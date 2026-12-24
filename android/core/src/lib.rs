@@ -406,4 +406,49 @@ mod bridge {
         }
         reply_res(&env, res)
     }
+
+    // ------------------------------------------------------------------ 云同步 JNI
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_syncNow(
+        mut env: JNIEnv,
+        _: JClass,
+        endpoint: JString,
+        token: JString,
+    ) -> jstring {
+        let endpoint = string(&mut env, &endpoint);
+        let token = string(&mut env, &token);
+        // 先取路径和身份立刻释放 STORE 锁，绝不让网络请求阻塞录音落库和页面读写。
+        let info = with_store(|s| Ok((s.data_dir.clone(), s.owner.clone(), s.device.clone())));
+        let res = match info {
+            Ok((data_dir, owner, device)) => {
+                let cfg = valley_store::sync::SyncConfig {
+                    endpoint: if endpoint.trim().is_empty() {
+                        valley_store::sync::DEFAULT_ENDPOINT.to_string()
+                    } else {
+                        endpoint.trim().to_string()
+                    },
+                    token: token.trim().to_string(),
+                    owner_id: owner,
+                    device_id: device.clone(),
+                };
+                let r = valley_store::sync::sync_http(&data_dir, &cfg);
+                if let Ok(ref rep) = r {
+                    if rep.words_changed {
+                        let _ = with_store(|s| s.reload_words_from_disk());
+                        sync_dict_from_store();
+                    }
+                }
+                r
+            }
+            Err(e) => Err(e),
+        };
+        reply_res(&env, res)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_syncState(env: JNIEnv, _: JClass) -> jstring {
+        let res = with_store(|s| s.sync_state());
+        reply_res(&env, res)
+    }
 }

@@ -51,6 +51,7 @@ impl State {
         self.rebuild();
         if !dirty.is_empty() {
             crate::history::enqueue_outbox(dirty);
+            crate::sync::trigger_after(std::time::Duration::from_secs(2));
         }
         Ok(())
     }

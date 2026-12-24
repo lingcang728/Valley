@@ -74,6 +74,13 @@
 - **历史库来源隔离**：桌面端写入 `source = 'valley'`（编号 `v-开始毫秒`），手机端写入 `source = 'phone'`（编号 `p-开始毫秒`），避免手机记录混入桌面双录 `pairs` 视图。历史列表、删除与洞察包含 `phone`，双录对照、耗时对比与诊断摘要仅统计 `valley`。删除山谷记录时在 `tombstones` 留空白标记并在同一事务登记 `sync_outbox`，两台设备同步删除。
 - **个人用词合成单一文件 `words.json`**（改掉 2026-12-23「三文件原格式不变」的旧决定）：统一收编词条（`id = norm_key(canonical)`、`canonical`、`aliases`、`state` = 启用/待确认/忽略、`updated`、`deleted`、`device`）、语境提示组与待确认建议。改名等于删旧加新；删除词条真正留墓碑并移出匹配器（修复旧版导入词删不掉的问题）。首次启动时从旧三文件（`dictionary-v2.json`、`learned.json`、`vocab.json`）自动转换，旧文件原样留作备份不删除（2026-12-24 已在本机 942 条历史原文上验证转换前后替换 0 差异、语义召回 0 差异，18/18 黄金回放通过）。前端废弃的 `triage.ts` 与 `dictSync.ts` 已删除。
 - **保留的备份与目录属性**：2026-12-24 迁移前已在线备份至 `%APPDATA%\local.valley.voice\backup-sync-20261224`。数据目录是仓库 `data/` 的 Junction：`%APPDATA%\local.valley.voice` → `<repo>\data\settings`，`%LOCALAPPDATA%\local.valley.voice` → `<repo>\data\local`，属于现役数据，**绝不能当残留删除**。
+
+## 私人云同步（阶段三 2026-12-24，`sync/` + `valley-store::sync`）
+
+- **服务端**：独立 Cloudflare Worker `valley-sync` + 独立 D1 数据库 `valley`（APAC），绑定自定义域名 `https://valley.lingcang.page`，关闭 `workers.dev` 与可观测性日志（`[observability] enabled = false`），代码不打印任何用户原文与令牌。
+- **鉴权与隐私**：只提供 `GET /health` 与 `POST /sync` 两个端点；`POST /sync` 必须带 `Authorization: Bearer <SYNC_TOKEN>`（恒定时间比对，缺错返 401）。只同步山谷历史（`source IN ('valley','phone')`）、删除墓碑与个人词典（`word` / `context` / `suggestion`）；不同步 Typeless 历史、音频、DeepSeek API Key、模型与设置。删除记录时云端清空 `data` 仅保留空墓碑。客户端同步令牌不写进 `localStorage`（桌面存本地 `config.json`，安卓用 `AndroidKeyStore` 加密存放）。
+- **冲突与断网策略**：一次 `POST /sync` 完成批量推送与按游标增量拉取，冲突按 LWW（`updated_at` 晚的赢，相同比 `device_id` 字典序）并在响应中带回胜者行保证收敛。推送前读取 `sync_outbox` 快照，成功后仅删除 `updated <= sent_updated`；拉取结果落盘不回写 `sync_outbox` 且拉取合并前重读 `words.json` 防止覆盖上传途中新改的词。同步全部在独立后台线程运行（安卓释放 `STORE` 锁后再发起 HTTP），断网/超时保留队列绝不阻塞录音与出字。
+- **触发时机**：说完一段/改词/删除后 2 秒、打开或切回前台立即同步、停在历史页时每 15 秒一次、设置页可手动「立即同步」。平时不在后台常驻轮询。
 ## Typeless 跟录（阶段 5，2026-12-16）
 
 - **代码都在 `app/src-tauri/src/typeless/`**：共用说话键、拦它的粘贴、藏它的录音条（`bar.rs`）、只读导入它的历史和录音（`history.rs`）。别处只调这个模块。

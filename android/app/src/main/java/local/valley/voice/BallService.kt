@@ -245,7 +245,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             val out = Outcome(Core.finish(how.toString()))
             Core.logDebugOutcome(this@BallService, target.app, out)
             if (out.error.isEmpty() && out.text.isNotBlank()) {
-                Core.saveOutcomeToHistory(this@BallService, startedAt, target.app, deepMode, out)
+                if (Core.saveOutcomeToHistory(this@BallService, startedAt, target.app, deepMode, out)) {
+                    SyncManager.triggerAfter(this@BallService, 2000L)
+                }
             }
             Log.i(TAG, "${out.timing} chars=${out.text.length} error=${out.error}")
             main.post {

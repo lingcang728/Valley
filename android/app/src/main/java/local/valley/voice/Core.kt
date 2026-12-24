@@ -43,6 +43,10 @@ object Core {
     external fun saveContextGroup(id: String, triggersJson: String, termsJson: String): String
     external fun deleteContextGroup(id: String): String
 
+    // 云同步 JNI
+    external fun syncNow(endpoint: String, token: String): String
+    external fun syncState(): String
+
     private val background = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val release = Runnable { background.execute { unload() } }

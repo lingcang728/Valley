@@ -58,6 +58,9 @@ export interface Config {
   api_base: string
   api_key: string
   api_model: string
+  sync_enabled: boolean
+  sync_url: string
+  sync_token: string
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -79,6 +82,9 @@ export const DEFAULT_CONFIG: Config = {
   api_base: 'https://api.deepseek.com',
   api_key: '',
   api_model: 'deepseek-flash',
+  sync_enabled: false,
+  sync_url: 'https://valley.lingcang.page',
+  sync_token: '',
 }
 
 export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -112,7 +118,7 @@ function readLocalConfig(): Config {
     const saved = JSON.parse(raw) as Partial<Config>
     // 本地副本只为首屏不闪，真值在 Rust。读出来的 API key 一律清空：publishConfig 遇到相同配置不重写，
     // 不清空的话，旧副本里残留的 key 会一直留在 WebView 存储里。
-    return { ...normalizeConfig(saved), mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
+    return { ...normalizeConfig(saved), mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '', sync_token: '' }
   } catch {
     return DEFAULT_CONFIG
   }
@@ -131,8 +137,8 @@ function publishConfig(next: Config) {
   if (JSON.stringify(cachedConfig) === JSON.stringify(next)) return
   cachedConfig = next
   try {
-    // API key 不进 WebView 的本地存储（审查 C3），只在 Rust 的 config.json 里。
-    localStorage.setItem(LS_KEY, JSON.stringify({ ...next, api_key: '' }))
+    // API key 与云同步令牌不进 WebView 的本地存储，只在 Rust 的 config.json 里。
+    localStorage.setItem(LS_KEY, JSON.stringify({ ...next, api_key: '', sync_token: '' }))
   } catch {
     // ignore storage errors
   }

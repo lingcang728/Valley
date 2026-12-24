@@ -87,6 +87,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         model = download.now()
         refresh()
         status.post(watch)
+        SyncManager.triggerNow(this)
     }
 
     override fun onPause() {
@@ -245,6 +246,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
                                     thread(name = "valley-del") {
                                         Core.deleteHistory(id)
                                         store.bumpHistory()
+                                        SyncManager.triggerAfter(this@MainActivity, 2000L)
                                     }
                                 }
                                 .setNegativeButton("取消", null)

@@ -187,8 +187,12 @@ fn insert(db: &mut Connection, mut item: Dictation) -> Result<()> {
 pub(super) fn save(app: AppHandle, item: Dictation) {
     std::thread::spawn(move || {
         let result = database().and_then(|mut db| insert(&mut db, item));
+        let ok = result.is_ok();
         *SAVE_ERROR.lock().unwrap() = result.err().map(|e| format!("山谷记录保存失败 · {e}"));
         let _ = app.emit("history-changed", ());
+        if ok {
+            crate::sync::trigger_after(Duration::from_secs(2));
+        }
     });
 }
 
@@ -978,5 +982,9 @@ fn remove(db: &mut Connection, id: &str) -> Result<()> {
 
 #[tauri::command]
 pub async fn history_delete(id: String) -> std::result::Result<(), String> {
-    work(move || remove(&mut database()?, &id)).await
+    let res = work(move || remove(&mut database()?, &id)).await;
+    if res.is_ok() {
+        crate::sync::trigger_after(Duration::from_secs(2));
+    }
+    res
 }

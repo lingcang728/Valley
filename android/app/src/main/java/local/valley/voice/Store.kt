@@ -80,6 +80,27 @@ class Store(context: Context) {
         get() = prefs.getString("key", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
         set(v) = prefs.edit().putString("key", v.trim().ifEmpty { null }?.let(::seal)).apply()
 
+    /** 云同步开关与私人令牌（同样使用系统密钥库加密保存，不落明文）。 */
+    var syncEnabled: Boolean
+        get() = prefs.getBoolean("sync_enabled", false)
+        set(v) = prefs.edit().putBoolean("sync_enabled", v).apply()
+
+    var syncUrl: String
+        get() = prefs.getString("sync_url", "https://valley.lingcang.page").orEmpty().ifBlank { "https://valley.lingcang.page" }
+        set(v) = prefs.edit().putString("sync_url", v.trim().ifEmpty { "https://valley.lingcang.page" }).apply()
+
+    var syncToken: String
+        get() = prefs.getString("sync_token", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
+        set(v) = prefs.edit().putString("sync_token", v.trim().ifEmpty { null }?.let(::seal)).apply()
+
+    var syncRevision: Long
+        get() = prefs.getLong("sync_rev", 0L)
+        set(v) = prefs.edit().putLong("sync_rev", v).apply()
+
+    fun bumpSync() {
+        syncRevision = syncRevision + 1L
+    }
+
     fun notes(): List<Note> {
         val all = JSONArray(prefs.getString("notes", "[]"))
         return List(all.length()) { all.getJSONObject(it) }.map { Note(it.getString("t"), it.getLong("at")) }

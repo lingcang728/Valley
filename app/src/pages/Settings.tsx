@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Add01Icon, Cancel01Icon, CheckmarkCircle02Icon, Delete02Icon, Mic01Icon } from '@hugeicons/core-free-icons'
 import { SegmentTrack, type SegmentItem } from '@alightjs/react'
@@ -1167,6 +1168,24 @@ const AUDIO_MODES: SegmentItem<'off' | 'last'>[] = [
 
 // ------------------------------------------------------------------ 5. 系统与关于
 
+interface UiSyncState {
+  syncing: boolean
+  last_sync_at: number
+  last_error: string
+  pending: number
+  cursor: number
+}
+
+function formatSyncTime(ms: number): string {
+  if (!ms) return '尚未同步'
+  const d = new Date(ms)
+  const now = new Date()
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  return sameDay
+    ? d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    : d.toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
 function SystemBody({
   config,
   patch,
@@ -1180,6 +1199,36 @@ function SystemBody({
   diag: boolean
   onDiagChange: (next: boolean, updatedInfo?: AppInfo) => void
 }) {
+  const [syncToken, setSyncToken] = useState(config.sync_token)
+  const [syncState, setSyncState] = useState<UiSyncState>({ syncing: false, last_sync_at: 0, last_error: '', pending: 0, cursor: 0 })
+
+  useEffect(() => setSyncToken(config.sync_token), [config.sync_token])
+
+  useEffect(() => {
+    if (!isTauri()) return
+    void invoke<UiSyncState>('sync_status').then(setSyncState).catch(() => {})
+    const off = listen<UiSyncState>('sync-state', ({ payload }) => setSyncState(payload))
+    return () => { void off.then((f) => f()) }
+  }, [])
+
+  const saveSyncToken = () => {
+    const trimmed = syncToken.trim()
+    if (trimmed !== config.sync_token) void patch({ sync_token: trimmed })
+  }
+
+  const runSyncNow = async () => {
+    if (!isTauri()) return
+    const trimmed = syncToken.trim()
+    if (trimmed !== config.sync_token) await patch({ sync_token: trimmed })
+    try {
+      const next = await invoke<UiSyncState>('sync_now')
+      setSyncState(next)
+      toast('云同步已完成')
+    } catch (e) {
+      toast(String(e))
+    }
+  }
+
   const pickAudio = async (v: 'off' | 'last') => {
     const enabled = v === 'last'
     onDiagChange(enabled)
@@ -1207,6 +1256,41 @@ function SystemBody({
       <Row label="开机自启动" help="登录 Windows 后山谷自动在托盘里启动，不弹窗口。">
         <CardSwitch ariaLabel="开机自启动" checked={config.autostart} onChange={(v) => void patch({ autostart: v })} />
       </Row>
+      <Row label="云同步" help="通过私人令牌同步山谷历史与词典（valley.lingcang.page），不同步 DeepSeek Key、设置、录音和 Typeless 历史。">
+        <CardSwitch
+          ariaLabel="云同步"
+          checked={config.sync_enabled}
+          onChange={(v) => {
+            void patch({ sync_enabled: v }).then(() => {
+              if (v && isTauri()) void invoke('sync_trigger').catch(() => {})
+            })
+          }}
+        />
+      </Row>
+      {config.sync_enabled && (
+        <div className="well my-2.5 space-y-3 px-4 py-3.5">
+          <Field
+            label="同步令牌"
+            type="password"
+            value={syncToken}
+            placeholder="填入私人同步令牌"
+            onChange={setSyncToken}
+            onBlur={saveSyncToken}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-hint">
+            <span className={syncState.last_error ? 'text-danger' : 'text-muted'}>
+              {syncState.syncing
+                ? '正在同步…'
+                : syncState.last_error
+                  ? syncState.last_error
+                  : `上次同步：${formatSyncTime(syncState.last_sync_at)}${syncState.pending > 0 ? ` · 待传 ${syncState.pending} 条` : ''}`}
+            </span>
+            <ActionButton disabled={syncState.syncing} onClick={() => void runSyncNow()}>
+              {syncState.syncing ? '同步中…' : '立即同步'}
+            </ActionButton>
+          </div>
+        </div>
+      )}
       <Row label="Typeless 协同" help={typelessHelp}>
         <SegmentTrack
           variant="inset"
@@ -1220,7 +1304,7 @@ function SystemBody({
       <Row label="手动改词自动记住" help="粘贴上屏后 60 秒内修改错词，胶囊会弹出「已将 X 改为 Y」并附「撤销」按钮，一键即可撤回，无需进词典操作。">
         <CardSwitch ariaLabel="手动改词自动记住" checked={config.learn} onChange={(v) => void patch({ learn: v })} />
       </Row>
-      <Row label="保存听写历史" help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录。">
+      <Row label="保存听写历史" help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录，也不再上传新记录。">
         <CardSwitch ariaLabel="保存听写历史" checked={config.keep_history} onChange={(v) => void patch({ keep_history: v })} />
       </Row>
       <Row label="录音" help={AUDIO_HELP}>
@@ -1234,7 +1318,9 @@ function SystemBody({
         />
       </Row>
       <Row label="数据与联网" help={DATA_HELP}>
-        <span className="text-body text-ink-2">本机 · 仅整理联网</span>
+        <span className="text-body text-ink-2">
+          {config.sync_enabled ? '本机 + 云同步 · 整理联网' : '本机 · 仅整理联网'}
+        </span>
       </Row>
     </div>
   )

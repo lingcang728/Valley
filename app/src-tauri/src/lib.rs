@@ -17,6 +17,7 @@ pub mod learn;
 mod perf;
 pub mod polish;
 mod shake;
+pub mod sync;
 #[cfg(windows)]
 pub mod typeless;
 pub use valley_text::{pipeline, text};
@@ -1682,6 +1683,7 @@ fn capsule_done(app: AppHandle) {
 }
 
 fn open_settings(app: &AppHandle) {
+    sync::trigger_now();
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
@@ -1711,6 +1713,9 @@ pub fn run() {
             history::history_download,
             history::history_delete,
             history::history_sync,
+            sync::sync_status,
+            sync::sync_trigger,
+            sync::sync_now,
             get_app_info,
             set_diagnostic,
             get_config,
@@ -1758,6 +1763,7 @@ pub fn run() {
             dict::init();
             let cfg = config::get();
             history::start(handle.clone());
+            sync::start(handle.clone());
             apply_bindings(&cfg);
             win::set_mouse(cfg.shake_ball);
             win::set_autostart(cfg.autostart);

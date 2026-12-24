@@ -686,7 +686,15 @@ export function History({ live = true }: { live?: boolean }) {
   const { stop: stopPlayer } = player
 
   useEffect(() => {
-    if (!live) stopPlayer()
+    if (!live) {
+      stopPlayer()
+      return
+    }
+    if (!isTauri()) return
+    const trigger = () => { void invoke('sync_trigger').catch(() => {}) }
+    trigger()
+    const timer = window.setInterval(trigger, 15_000)
+    return () => window.clearInterval(timer)
   }, [live, stopPlayer])
 
   const activeFilter: HistoryFilter = labOpen ? labFilter : 'valley'
