@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $cache = 'G:\build_cache'
 $src = "$cache\transcribe.cpp-0.6.0"
-$out = "$cache\transcribe-android-arm64"
+$out = "$cache\transcribe-android-sme2"
 $ndk = $env:ANDROID_NDK_HOME
 $llvm = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
 $libs = "$root\android\app\src\main\jniLibs\arm64-v8a"
@@ -23,12 +23,19 @@ if ($names | Where-Object { -not (Test-Path "$out\$_") }) {
     }
     $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake'
     $env:PATH = "$vs\CMake\bin;$vs\Ninja;$env:PATH"
+    $kleidiArgs = @()
+    $cachedKleidi = "$cache\transcribe-android-kleidi\_deps\kleidiai-src"
+    if (Test-Path "$cachedKleidi\CMakeLists.txt") {
+        $kleidiArgs += "-DFETCHCONTENT_SOURCE_DIR_KLEIDIAI=$($cachedKleidi -replace '\\','/')"
+    }
     # 带小数点的参数必须整个加引号，否则 PowerShell 从点号处截断，加速指令会悄悄关掉。
-    Run cmake @('-S', $src, '-B', $out, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
+    # 开启 Arm KleidiAI + Armv9.2 SME2，直接加速 Cohere 2.0 全部 Q4_K / Q8_0 矩阵乘（天玑 9500 硬件支持，旧机自动运行时回落 NEON/i8mm）。
+    Run cmake (@('-S', $src, '-B', $out, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake", '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-33',
         '-DANDROID_STL=c++_static', '-DTRANSCRIBE_BUILD_SHARED=ON', '-DTRANSCRIBE_BUILD_TESTS=OFF', '-DGGML_NATIVE=OFF',
-        '-DGGML_CPU_ARM_ARCH=armv8.6-a+dotprod+i8mm+bf16+fp16')
-    Run cmake @('--build', $out, '-j', '8', '--target', 'transcribe-cli')
+        '-DGGML_CPU_KLEIDIAI=ON',
+        '-DGGML_CPU_ARM_ARCH=armv9.2-a+dotprod+i8mm+bf16+fp16+sve+sve2+sme+sme2') + $kleidiArgs)
+    Run cmake @('--build', $out, '-j', '6', '--target', 'transcribe-cli')
 }
 New-Item -ItemType Directory -Force $libs | Out-Null
 foreach ($n in $names) { Run "$llvm\llvm-strip.exe" @('-o', "$libs\$(Split-Path $n -Leaf)", "$out\$n") }

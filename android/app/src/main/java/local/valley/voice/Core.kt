@@ -17,20 +17,18 @@ object Core {
     external fun initStore(dataDir: String, legacyDictDir: String, owner: String, device: String): String
     external fun load(model: String): String
     external fun unload()
-    external fun asrTid(): Int
     external fun modelRuntimeState(): String
-    external fun loadDict(dir: String): String
     external fun start()
     external fun push(samples: ShortArray, n: Int)
     external fun pushScreen(title: String, before: String, after: String, visible: String, ms: Int)
     external fun probeScreen(title: String, before: String, after: String, visible: String): String
+    external fun flushTail()
     external fun cancel()
     external fun finish(how: String): String
 
     // 共享历史与洞察 JNI
     external fun migrateNotes(notesJson: String): String
     external fun saveHistory(started: Long, ms: Long, kind: String, raw: String, draft: String, body: String, metaJson: String): String
-    external fun listHistory(scope: String, query: String, offset: Int, limit: Int): String
     external fun listHistoryFiltered(scope: String, query: String, startMs: Long, endMs: Long, offset: Int, limit: Int): String
     external fun listHistoryDates(scope: String, query: String): String
     external fun deleteHistory(id: String): String
@@ -125,7 +123,7 @@ object Core {
         }
     }
 
-    /** 键盘弹出时提前预装模型，消除 10 分钟空闲释放后的 4–5 秒冷装载等待；15 秒内防抖且推迟释放定时器。 */
+    /** 键盘弹出或服务启动时提前预装模型；开启常驻模式时不设释放定时器。 */
     fun preloadIfIdle(context: Context) {
         main.removeCallbacks(release)
         val model = model(context) ?: return
@@ -141,7 +139,7 @@ object Core {
         }
     }
 
-    /** 开口那一刻就初始化词典并装模型（约 3 秒），和说话同时进行；用完 10 分钟没再用就让出 1.5 GB 内存。 */
+    /** 开口那一刻就初始化词典并装模型，和说话同时进行。 */
     fun warm(context: Context, onDictError: ((String) -> Unit)? = null) {
         main.removeCallbacks(release)
         val model = model(context) ?: return
@@ -154,9 +152,37 @@ object Core {
         }
     }
 
-    fun rest() {
+    /** 听写结束后按设置决定是否常驻内存；关闭常驻时 10 分钟无用自动释放。 */
+    fun rest(context: Context) {
         main.removeCallbacks(release)
-        main.postDelayed(release, 10 * 60_000L)
+        if (!Store(context).keepModelLoaded) {
+            main.postDelayed(release, 10 * 60_000L)
+        }
+    }
+
+    /** 立即释放内存中的识别模型（手动释放或系统极度内存吃紧时调用）。 */
+    fun releaseNow(onDone: (() -> Unit)? = null) {
+        main.removeCallbacks(release)
+        lastPreloadMs = 0L
+        background.execute {
+            unload()
+            if (onDone != null) main.post(onDone)
+        }
+    }
+
+    /** 读取本进程实时内存占用（PSS 对应安卓开发者选项「正在运行的服务」口径，RSS 作兜底）。 */
+    fun processMemoryMb(): Pair<Int, Int> {
+        val mi = android.os.Debug.MemoryInfo()
+        android.os.Debug.getMemoryInfo(mi)
+        val pssMb = (mi.totalPss + 512) / 1024
+        val rssMb = runCatching {
+            File("/proc/self/status").useLines { lines ->
+                val line = lines.firstOrNull { it.startsWith("VmRSS:") } ?: return@useLines 0
+                val kb = line.removePrefix("VmRSS:").trim().takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+                (kb + 512) / 1024
+            }
+        }.getOrDefault(0)
+        return pssMb to rssMb
     }
 
     fun saveOutcomeToHistory(

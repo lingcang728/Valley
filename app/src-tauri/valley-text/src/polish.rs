@@ -470,18 +470,44 @@ fn classify_ureq_error(e: ureq::Error) -> SendError {
     }
 }
 
+fn warm_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .max_idle_connections(4)
+            .max_idle_connections_per_host(2)
+            .build()
+            .into()
+    })
+}
+
+fn send_on(
+    agent: &ureq::Agent,
+    url: &str,
+    key: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, SendError> {
+    let mut req = agent
+        .post(url)
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .header("Content-Type", "application/json");
+    if !key.trim().is_empty() {
+        req = req.header("Authorization", &format!("Bearer {}", key.trim()));
+    }
+    let mut resp = req.send_json(body).map_err(classify_ureq_error)?;
+    resp.body_mut().read_json().map_err(classify_ureq_error)
+}
+
 fn send_once(url: &str, key: &str, body: &serde_json::Value, timeout: Duration) -> Result<serde_json::Value, SendError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .max_idle_connections(0)
         .build()
         .into();
-    let mut req = agent.post(url).header("Content-Type", "application/json");
-    if !key.trim().is_empty() {
-        req = req.header("Authorization", &format!("Bearer {}", key.trim()));
-    }
-    let mut resp = req.send_json(body).map_err(classify_ureq_error)?;
-    resp.body_mut().read_json().map_err(classify_ureq_error)
+    send_on(&agent, url, key, body, timeout)
 }
 
 /// 第一次请求的等待上限。正常耗时约 0.55 秒 + 每字 3.5 毫秒，超过这个上限基本是连接卡死，换新连接重试更快。
@@ -490,7 +516,7 @@ fn first_timeout(chars: usize) -> Duration {
 }
 
 fn send_with_retry(url: &str, key: &str, body: &serde_json::Value, first: Duration, timeout: Duration) -> Result<serde_json::Value, String> {
-    match send_once(url, key, body, first.min(timeout)) {
+    match send_on(warm_agent(), url, key, body, first.min(timeout)) {
         Ok(v) => Ok(v),
         Err(SendError::Fatal(msg)) => Err(msg),
         Err(SendError::Retryable(_)) => {

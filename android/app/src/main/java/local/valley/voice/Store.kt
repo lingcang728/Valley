@@ -4,8 +4,6 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
-import org.json.JSONArray
-import org.json.JSONObject
 import java.security.KeyStore
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -13,9 +11,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-class Note(val text: String, val at: Long)
-
-/** 设置和最近的口述，都只存在这台手机上。 */
+/** 设置与密钥，只存在这台手机上。 */
 class Store(context: Context) {
     private val prefs = context.getSharedPreferences("valley", Context.MODE_PRIVATE)
 
@@ -42,6 +38,11 @@ class Store(context: Context) {
     var onlyWhileTyping: Boolean
         get() = prefs.getBoolean("only_typing", true)
         set(v) = prefs.edit().putBoolean("only_typing", v).apply()
+
+    /** 识别模型常驻内存（默认开，手机随时开口秒出字；仅系统内存极紧时自动让出，关闭则空闲 10 分钟释放）。 */
+    var keepModelLoaded: Boolean
+        get() = prefs.getBoolean("keep_model_loaded", true)
+        set(v) = prefs.edit().putBoolean("keep_model_loaded", v).apply()
 
     /** 这台手机的持久化设备编号（同步用，首次生成后不变）。 */
     val deviceId: String
@@ -119,21 +120,6 @@ class Store(context: Context) {
 
     fun bumpSync() {
         syncRevision = syncRevision + 1L
-    }
-
-    fun notes(): List<Note> {
-        val all = JSONArray(prefs.getString("notes", "[]"))
-        return List(all.length()) { all.getJSONObject(it) }.map { Note(it.getString("t"), it.getLong("at")) }
-    }
-
-    fun addNote(text: String) = saveNotes((listOf(Note(text, System.currentTimeMillis())) + notes()).take(50))
-
-    fun clearNotes() = saveNotes(emptyList())
-
-    private fun saveNotes(notes: List<Note>) {
-        val all = JSONArray()
-        notes.forEach { all.put(JSONObject().put("t", it.text).put("at", it.at)) }
-        prefs.edit().putString("notes", all.toString()).apply()
     }
 
     fun onChange(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener, on: Boolean) =

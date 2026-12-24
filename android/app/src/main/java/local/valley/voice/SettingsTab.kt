@@ -1,6 +1,8 @@
 package local.valley.voice
 
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -19,17 +21,20 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 
 /**
- * 设置页（0.4.0）：
- * - 全部使用 Alight 对齐的轨道与可拖动开关（整行可点 + 问号帮助面板）；
- * - 全部弹窗替换为原生 BottomSheet（DeepSeek 连通测速面板 + 同步令牌面板）；
- * - 区分云同步总开关与自动同步开关；展示模型内存状态与最近一次听写分阶段耗时。
+ * 设置页（原生安卓 M3 重构）：
+ * - M3 不透明分组卡片 + 原生弹簧开关与分段轨道；
+ * - 在「识别模型与性能」中提供「模型常驻内存」开关、实时进程内存占用（与开发者选项同口径 PSS）、
+ *   当前加速后端（如 KleidiAI SME2 + Repack）与最近听写分阶段耗时。
  */
 class SettingsTab(
     private val activity: Activity,
     private val store: Store,
     private val io: ExecutorService,
     private val onRestartModel: (Boolean) -> Unit,
+    private val onContentScrolled: () -> Unit = {},
 ) {
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var pageView: LinearLayout
     private lateinit var setupBox: LinearLayout
     private lateinit var readyTag: TextView
     private lateinit var keyState: TextView
@@ -40,19 +45,37 @@ class SettingsTab(
     private lateinit var syncAutoToggle: Toggle
     private lateinit var modelBox: LinearLayout
     private lateinit var runtimeStateView: TextView
+    private lateinit var runtimeActionView: TextView
+    private lateinit var memStateView: TextView
+    private lateinit var accelStateView: TextView
     private lateinit var timingDetailView: TextView
+
+    private val pollRuntime = Runnable { refreshModelRuntime() }
 
     val root: View = buildView()
 
+    fun setBottomInset(insetPx: Int) {
+        if (::pageView.isInitialized) {
+            pageView.setPadding(
+                activity.px(16),
+                activity.px(10),
+                activity.px(16),
+                activity.px(UiKit.LIST_BOTTOM_PAD_DP) + insetPx,
+            )
+        }
+    }
+
     private fun buildView(): View {
         val page = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(UiKit.DOCK_CLEARANCE_DP))
+            setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(UiKit.LIST_BOTTOM_PAD_DP))
             isFocusable = true
             isFocusableInTouchMode = true
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         }
+        pageView = page
         val header = UiKit.row(activity).apply {
-            addView(UiKit.label(activity, "设置", UiKit.FS_DISPLAY, R.color.ink, bold = true))
+            minimumHeight = activity.px(44)
+            addView(UiKit.label(activity, "设置", UiKit.FS_TITLE, R.color.ink, bold = true))
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             readyTag = UiKit.tag(activity, "")
             addView(readyTag)
@@ -62,8 +85,8 @@ class SettingsTab(
         setupBox = UiKit.column(activity)
         page.addView(setupBox)
 
-        // 1. 识别与整理（只保留原话和整理）
-        page.addView(sectionLabel("识别与整理"), UiKit.wide(activity, top = 16, bottom = 6))
+        // 1. 识别与整理
+        page.addView(sectionLabel("识别与整理"), UiKit.wide(activity, top = 14, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             addView(UiKit.item(activity, "说完后", Segment(activity, listOf("原话", "整理"), if (store.deep) 1 else 0) {
                 store.deep = it == 1
@@ -169,7 +192,7 @@ class SettingsTab(
             val statusRow = UiKit.row(activity).apply {
                 minimumHeight = activity.px(56)
                 setPadding(activity.px(16), activity.px(10), activity.px(14), activity.px(10))
-                syncStatusView = UiKit.label(activity, "未同步", UiKit.FS_HINT, R.color.muted)
+                syncStatusView = UiKit.numLabel(activity, "未同步", UiKit.FS_HINT, R.color.muted, weight = 400)
                 addView(syncStatusView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(10) })
                 addView(syncNowBtn)
             }
@@ -200,7 +223,7 @@ class SettingsTab(
             }))
         })
 
-        // 4. 识别模型与耗时细分
+        // 4. 识别模型与性能
         page.addView(sectionLabel("识别模型与性能"), UiKit.wide(activity, top = 16, bottom = 6))
         modelBox = UiKit.card(activity)
         page.addView(modelBox)
@@ -217,7 +240,7 @@ class SettingsTab(
                 maxLines = 8
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.muted))
-                setLineSpacing(0f, 1.25f)
+                setLineSpacing(0f, 1.3f)
                 setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
             }
             addView(box, UiKit.wide(activity))
@@ -226,18 +249,20 @@ class SettingsTab(
         return ScrollView(activity).apply {
             isFillViewport = true
             clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            setOnScrollChangeListener { _, _, _, _, _ -> onContentScrolled() }
             addView(page)
         }
     }
 
-    private fun sectionLabel(title: String) = UiKit.label(activity, title, UiKit.FS_HINT, R.color.muted, bold = true).apply {
+    private fun sectionLabel(title: String) = UiKit.label(activity, title, UiKit.FS_META, R.color.muted, bold = true).apply {
         setPadding(activity.px(4), 0, 0, 0)
     }
 
     fun refresh(model: ModelDownload.Now) {
         UiKit.populateSetupBanner(activity, setupBox, model, onRestartModel)
         val missing = UiKit.missingStepCount(activity, model)
-        readyTag.text = if (missing == 0) "可以用了" else "还差 $missing 步"
+        readyTag.text = if (missing == 0) "已就绪" else "还差 $missing 步"
         readyTag.setTextColor(activity.getColor(if (missing == 0) R.color.accent_ink_soft else R.color.danger))
         (readyTag.background as? android.graphics.drawable.GradientDrawable)?.setColor(
             activity.getColor(if (missing == 0) R.color.accent_soft else R.color.danger_soft),
@@ -251,8 +276,49 @@ class SettingsTab(
         modelBox.removeAllViews()
         modelBox.addView(UiKit.modelRow(activity, model, onRestartModel))
         modelBox.addView(UiKit.line(activity))
-        runtimeStateView = UiKit.label(activity, "检测中…", UiKit.FS_META, R.color.muted)
-        modelBox.addView(UiKit.item(activity, "运行状态", runtimeStateView))
+        val (keepRow, _) = switchRow(
+            activity,
+            "模型常驻内存",
+            store.keepModelLoaded,
+            help = {
+                BottomSheet.showHelp(
+                    activity,
+                    "模型常驻内存",
+                    "开启后识别模型在服务启动时自动预热并持续留在内存中，断断续续说话每次都能走热启动秒出字（仅在系统内存极度吃紧时自动让出）。\n\n关闭后，10 分钟不用会自动释放约 1.8 GB 内存，下次开口需重新冷装载（8 核并行约 3.4 秒）。",
+                )
+            },
+        ) { on ->
+            store.keepModelLoaded = on
+            if (on && model.state == ModelDownload.State.READY) {
+                Core.preloadIfIdle(activity)
+            } else if (!on) {
+                Core.rest(activity)
+            }
+            main.removeCallbacks(pollRuntime)
+            main.postDelayed(pollRuntime, 350L)
+        }
+        modelBox.addView(keepRow)
+        modelBox.addView(UiKit.line(activity))
+
+        runtimeStateView = UiKit.numLabel(activity, "检测中…", UiKit.FS_META, R.color.muted, weight = 400)
+        runtimeActionView = UiKit.textAction(activity, "", R.color.accent_ink_soft).apply {
+            visibility = View.GONE
+        }
+        val runtimeEnd = UiKit.row(activity).apply {
+            addView(runtimeStateView)
+            addView(runtimeActionView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                marginStart = activity.px(4)
+            })
+        }
+        modelBox.addView(UiKit.item(activity, "运行状态", runtimeEnd))
+        modelBox.addView(UiKit.line(activity))
+
+        memStateView = UiKit.numLabel(activity, "—", UiKit.FS_META, R.color.ink, weight = 500)
+        modelBox.addView(UiKit.item(activity, "内存占用", memStateView))
+        modelBox.addView(UiKit.line(activity))
+
+        accelStateView = UiKit.numLabel(activity, "—", UiKit.FS_META, R.color.muted, weight = 500)
+        modelBox.addView(UiKit.item(activity, "加速引擎", accelStateView))
         val t = Core.lastTiming
         if (t != null) {
             modelBox.addView(UiKit.line(activity))
@@ -271,7 +337,7 @@ class SettingsTab(
                     },
                 )
             }
-            timingDetailView = UiKit.label(activity, summary, UiKit.FS_META, R.color.muted).apply {
+            timingDetailView = UiKit.numLabel(activity, summary, UiKit.FS_META, R.color.muted, weight = 400).apply {
                 setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(12))
                 setLineSpacing(0f, 1.3f)
             }
@@ -279,23 +345,78 @@ class SettingsTab(
         }
         refreshModelRuntime()
         refreshSyncState()
+        modelBox.post { onContentScrolled() }
     }
 
     private fun fmtSec(ms: Long): String = String.format(Locale.US, "%.2fs", ms / 1000.0)
 
+    private fun fmtMem(mb: Int): String = if (mb >= 1024) {
+        String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    } else {
+        "$mb MB"
+    }
+
     private fun refreshModelRuntime() {
+        main.removeCallbacks(pollRuntime)
         io.execute {
             val raw = runCatching { Core.modelRuntimeState() }.getOrDefault("{}")
             val o = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
             val st = o.optString("state", "unloaded")
             val loadMs = o.optLong("last_load_ms", 0L)
+            val accel = o.optString("accel")
+            val (pssMb, rssMb) = runCatching { Core.processMemoryMb() }.getOrDefault(0 to 0)
+            val memMb = if (pssMb > 0) pssMb else rssMb
             val label = when (st) {
-                "loaded" -> if (loadMs > 0) "已驻留内存（装载 ${fmtSec(loadMs)}）" else "已驻留内存"
-                "loading" -> "正在装载进内存…"
-                else -> "待机未装载（打字时自动预热）"
+                "loaded" -> if (loadMs > 0) "已驻留 · 装载 ${fmtSec(loadMs)}" else "已驻留内存"
+                "loading" -> "正在并行装载…"
+                else -> "未装载"
+            }
+            val memText = if (memMb > 0) {
+                val suffix = if (st == "loaded") "（含模型）" else "（待机）"
+                "${fmtMem(memMb)}$suffix"
+            } else {
+                "—"
             }
             activity.runOnUiThread {
                 if (::runtimeStateView.isInitialized) runtimeStateView.text = label
+                if (::runtimeActionView.isInitialized) {
+                    when (st) {
+                        "loaded" -> {
+                            runtimeActionView.visibility = View.VISIBLE
+                            runtimeActionView.text = "释放"
+                            runtimeActionView.setTextColor(activity.getColor(R.color.muted))
+                            runtimeActionView.setOnClickListener {
+                                runtimeStateView.text = "正在释放…"
+                                runtimeActionView.visibility = View.GONE
+                                Core.releaseNow { refreshModelRuntime() }
+                            }
+                        }
+                        "unloaded" -> {
+                            if (Core.model(activity) != null) {
+                                runtimeActionView.visibility = View.VISIBLE
+                                runtimeActionView.text = "立即预热"
+                                runtimeActionView.setTextColor(activity.getColor(R.color.accent_ink_soft))
+                                runtimeActionView.setOnClickListener {
+                                    runtimeStateView.text = "正在并行装载…"
+                                    runtimeActionView.visibility = View.GONE
+                                    Core.warm(activity)
+                                    main.postDelayed(pollRuntime, 600L)
+                                }
+                            } else {
+                                runtimeActionView.visibility = View.GONE
+                            }
+                        }
+                        else -> runtimeActionView.visibility = View.GONE
+                    }
+                }
+                if (::memStateView.isInitialized) memStateView.text = memText
+                if (::accelStateView.isInitialized) {
+                    accelStateView.text = accel.ifEmpty { "KleidiAI SME2（装载后生效）" }
+                    accelStateView.setTextColor(activity.getColor(if (st == "loaded") R.color.ink else R.color.muted))
+                }
+                if (st == "loading" && root.isAttachedToWindow) {
+                    main.postDelayed(pollRuntime, 900L)
+                }
             }
         }
     }
@@ -333,14 +454,12 @@ class SettingsTab(
         }
     }
 
-    // ------------------------------------------------------------------ DeepSeek 接口与测速 BottomSheet
-
     private fun openApiPanel() {
-        BottomSheet(activity, "DeepSeek 接口与测速") { sheet, body ->
+        BottomSheet(activity, "DeepSeek 接口与测速") { _, body ->
             val infoCard = UiKit.well(activity, radiusDp = 14)
             infoCard.addView(UiKit.item(activity, "模型", UiKit.label(activity, "deepseek-flash", UiKit.FS_HINT, R.color.muted)))
             infoCard.addView(UiKit.line(activity))
-            val curKeyLabel = UiKit.label(activity, maskKey(store.apiKey), UiKit.FS_HINT, R.color.muted)
+            val curKeyLabel = UiKit.numLabel(activity, maskKey(store.apiKey), UiKit.FS_HINT, R.color.muted)
             infoCard.addView(UiKit.item(activity, "当前密钥", curKeyLabel))
             body.addView(infoCard, UiKit.wide(activity, bottom = 12))
 
@@ -350,7 +469,7 @@ class SettingsTab(
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
-                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
                 isSingleLine = true
             }
@@ -455,8 +574,6 @@ class SettingsTab(
         return "${k.take(5)}••••${k.takeLast(4)}"
     }
 
-    // ------------------------------------------------------------------ 同步令牌 BottomSheet
-
     private fun openSyncTokenSheet() {
         BottomSheet(activity, "同步令牌") { sheet, body ->
             body.addView(
@@ -469,7 +586,7 @@ class SettingsTab(
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
-                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
                 isSingleLine = true
             }

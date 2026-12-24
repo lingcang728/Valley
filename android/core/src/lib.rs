@@ -8,7 +8,7 @@ pub mod store_bridge;
 #[cfg(target_os = "android")]
 mod bridge {
     use std::path::Path;
-    use std::sync::atomic::{AtomicI32, AtomicU64, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex, OnceLock};
 
@@ -18,19 +18,14 @@ mod bridge {
     use valley_store::words::{UndoStatus, UndoWordOp};
     use valley_text::dict::{Dict, WordState};
 
-    use crate::asr::Asr;
+    use crate::asr::{self, Asr};
     use crate::dictation::{worker, Dictation, Finish, Job};
     use crate::store_bridge::{self, StoreHandle};
-
-    extern "C" {
-        fn gettid() -> std::ffi::c_int;
-    }
 
     static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
     static DICT: Mutex<Option<Arc<Dict>>> = Mutex::new(None);
     static CURRENT: Mutex<Option<Dictation>> = Mutex::new(None);
     static STORE: Mutex<Option<StoreHandle>> = Mutex::new(None);
-    static ASR_TID: AtomicI32 = AtomicI32::new(0);
     /// 0 = 未装载, 1 = 装载中, 2 = 已就绪
     static MODEL_STATE: AtomicU8 = AtomicU8::new(0);
     static LAST_LOAD_MS: AtomicU64 = AtomicU64::new(0);
@@ -41,7 +36,6 @@ mod bridge {
             std::thread::Builder::new()
                 .name("valley-asr".into())
                 .spawn(move || {
-                    ASR_TID.store(unsafe { gettid() }, Ordering::Release);
                     worker(
                         rx,
                         |p| {
@@ -159,14 +153,7 @@ mod bridge {
         let _ = jobs().send(Job::Unload);
     }
 
-    /// 返回识别工作线程的 Linux TID（供 Android ADPF PerformanceHintManager 使用）。
-    #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_asrTid(_: JNIEnv, _: JClass) -> jint {
-        let _ = jobs();
-        ASR_TID.load(Ordering::Acquire)
-    }
-
-    /// 返回当前识别模型内存装载状态（unloaded / loading / loaded）及最近一次装载耗时。
+    /// 返回当前识别模型内存装载状态（unloaded / loading / loaded）、加速后端与最近一次装载耗时。
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_modelRuntimeState(env: JNIEnv, _: JClass) -> jstring {
         let state = match MODEL_STATE.load(Ordering::Acquire) {
@@ -177,25 +164,21 @@ mod bridge {
         reply(&env, serde_json::json!({
             "state": state,
             "last_load_ms": LAST_LOAD_MS.load(Ordering::Acquire),
-            "asr_tid": ASR_TID.load(Ordering::Acquire),
+            "accel": asr::accel_info(),
         }))
-    }
-
-    /// 兼容旧调用：读词典目录，优先 `words.json`。返回错误信息或空串。
-    #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_loadDict(mut env: JNIEnv, _: JClass, dir: JString) -> jstring {
-        let dir = string(&mut env, &dir);
-        let (dict, error) = match Dict::load(Path::new(&dir)) {
-            Ok(d) => (d, String::new()),
-            Err(e) => (Dict::build(&[], &Default::default(), &valley_text::dict::Vocab::builtin()), e),
-        };
-        *DICT.lock().unwrap() = Some(Arc::new(dict));
-        env.new_string(error).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
     }
 
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_start(_: JNIEnv, _: JClass) {
         *CURRENT.lock().unwrap() = Some(Dictation::new(jobs()));
+    }
+
+    /// 停麦后立刻提交尾段识别，与读屏收尾并行。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_flushTail(_: JNIEnv, _: JClass) {
+        if let Some(d) = CURRENT.lock().unwrap().as_mut() {
+            d.flush_tail();
+        }
     }
 
     #[no_mangle]
@@ -306,21 +289,6 @@ mod bridge {
         let meta_json = string(&mut env, &meta_json);
         let res = with_store(|s| s.save_phone_entry(started, ms, kind, raw, draft, body, meta_json))
             .map(|id| serde_json::json!({ "id": id }));
-        reply_res(&env, res)
-    }
-
-    #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_listHistory(
-        mut env: JNIEnv,
-        _: JClass,
-        scope: JString,
-        query: JString,
-        offset: jint,
-        limit: jint,
-    ) -> jstring {
-        let scope = string(&mut env, &scope);
-        let query = string(&mut env, &query);
-        let res = with_store(|s| s.list_history(&scope, &query, offset.max(0) as usize, limit.max(1) as usize));
         reply_res(&env, res)
     }
 

@@ -1,9 +1,8 @@
 package local.valley.voice
 
 import android.app.Activity
-import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
@@ -12,27 +11,29 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
-import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 精简词典页（对齐第二版样稿）：
- * - 第一屏只有搜索、添加、常用词单一列表和「更多」（场景提示 / 已忽略）；
- * - 「待确认」仅在确有待办建议或待核词条时浮在顶部，不额外展示两份学词提醒；
- * - 词条编辑使用原生 BottomSheet：正确写法 + 可逐个增删的别名标签 + 实时纠正预览 + 面板内校验/失败反馈 + 二次删除确认。
+ * 词典页（原生安卓 M3 重构）：
+ * - 彻底告别 255 张独立圆角卡片（「卡片汤」）与 255 个重复绿色「编辑」标签；
+ * - 改用 `RecyclerView`（100% ViewHolder 复用）+ M3 Inset-Grouped 连续分组列表（56dp 单行 / 68dp 带别名 + 16dp 缩进细分隔线 + 轻 `›`）；
+ * - 顶栏精简为标题 + 计数 + 「更多」图标 + 主按钮「+ 添加」与纤薄搜索栏。
  */
 class DictionaryTab(
     private val activity: Activity,
     private val store: Store,
     private val io: ExecutorService,
     private val onRestartModel: (Boolean) -> Unit,
+    private val onBackStateChanged: () -> Unit,
+    private val onContentScrolled: () -> Unit = {},
 ) {
     private val reqSeq = AtomicLong(0)
     private var query = ""
@@ -42,6 +43,7 @@ class DictionaryTab(
         val id: String,
         val canonical: String,
         val aliases: List<String>,
+        val aliasSummary: String,
         val state: String,
     )
 
@@ -64,14 +66,36 @@ class DictionaryTab(
     private var filteredWords: List<WordItem> = emptyList()
 
     private lateinit var setupBox: LinearLayout
-    private lateinit var countTag: TextView
+    private lateinit var countView: TextView
+    private lateinit var searchBar: UiKit.SearchBar
     private lateinit var statusBanner: TextView
     private lateinit var pendingBox: LinearLayout
     private lateinit var emptyLabel: TextView
-    private lateinit var listView: ListView
+    private lateinit var recycler: RecyclerView
     private val adapter = DictAdapter()
 
     val root: View = buildView()
+
+    fun setBottomInset(insetPx: Int) {
+        if (::recycler.isInitialized) {
+            recycler.setPadding(
+                activity.px(16),
+                activity.px(12),
+                activity.px(16),
+                activity.px(UiKit.LIST_BOTTOM_PAD_DP) + insetPx,
+            )
+        }
+    }
+
+    fun canHandleBack(): Boolean = searchBar.hasQuery()
+
+    fun consumeBack(): Boolean {
+        if (searchBar.hasQuery()) {
+            searchBar.clear()
+            return true
+        }
+        return false
+    }
 
     private fun buildView(): View {
         val container = UiKit.column(activity).apply {
@@ -80,21 +104,24 @@ class DictionaryTab(
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         }
         val topBar = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(8))
+            setBackgroundColor(activity.getColor(R.color.bar_bg))
+            setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(10))
         }
         val titleRow = UiKit.row(activity).apply {
-            addView(UiKit.label(activity, "词典", UiKit.FS_DISPLAY, R.color.ink, bold = true))
-            countTag = UiKit.tag(activity, "0 词").apply {
-                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                    marginStart = activity.px(10)
-                }
+            minimumHeight = activity.px(44)
+            addView(UiKit.label(activity, "词典", UiKit.FS_TITLE, R.color.ink, bold = true))
+            countView = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 500).apply {
+                setPadding(activity.px(8), activity.px(2), 0, 0)
             }
-            addView(countTag)
+            addView(countView)
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(UiKit.pill(activity, "更多") { openMoreSheet() })
+            val moreBtn = UiKit.iconButton(activity, "场景提示与已忽略", drawGlyph = UiKit::drawMoreGlyph) {
+                openMoreSheet()
+            }
+            addView(moreBtn)
             addView(
                 UiKit.pill(activity, "+ 添加", primary = true) { openWordEditor(null) },
-                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) },
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(4) },
             )
         }
         topBar.addView(titleRow)
@@ -102,11 +129,12 @@ class DictionaryTab(
         setupBox = UiKit.column(activity)
         topBar.addView(setupBox)
 
-        val search = UiKit.searchBox(activity, "搜索词条或易错写法") { text ->
+        searchBar = UiKit.searchBox(activity, "搜索词条或易错写法") { text ->
             query = text.trim()
+            onBackStateChanged()
             applyFilter()
         }
-        topBar.addView(search, UiKit.wide(activity, top = 10))
+        topBar.addView(searchBar.view, UiKit.wide(activity, top = 8))
 
         statusBanner = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
             setPadding(activity.px(4), activity.px(6), activity.px(4), 0)
@@ -117,23 +145,28 @@ class DictionaryTab(
         pendingBox = UiKit.column(activity)
         topBar.addView(pendingBox)
         container.addView(topBar)
+        container.addView(UiKit.line(activity, startDp = 0))
 
         emptyLabel = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted).apply {
             gravity = Gravity.CENTER
-            setPadding(activity.px(16), activity.px(28), activity.px(16), activity.px(28))
+            setPadding(activity.px(16), activity.px(32), activity.px(16), activity.px(24))
             visibility = View.GONE
         }
         container.addView(emptyLabel)
 
-        listView = ListView(activity).apply {
-            divider = null
-            dividerHeight = 0
-            selector = ColorDrawable(Color.TRANSPARENT)
-            clipToPadding = false
-            setPadding(activity.px(16), activity.px(4), activity.px(16), activity.px(UiKit.DOCK_CLEARANCE_DP))
+        recycler = RecyclerView(activity).apply {
+            layoutManager = LinearLayoutManager(activity)
             adapter = this@DictionaryTab.adapter
+            itemAnimator = null
+            clipToPadding = false
+            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(UiKit.LIST_BOTTOM_PAD_DP))
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    if (dy != 0 || dx != 0) onContentScrolled()
+                }
+            })
         }
-        container.addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        container.addView(recycler, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         return container
     }
 
@@ -166,7 +199,7 @@ class DictionaryTab(
         val err = obj.optString("error")
         if (err.isNotEmpty()) return err
         val wArr = obj.optJSONArray("words") ?: JSONArray()
-        val words = ArrayList<WordItem>()
+        val words = ArrayList<WordItem>(wArr.length())
         for (i in 0 until wArr.length()) {
             val w = wArr.getJSONObject(i)
             if (w.optBoolean("deleted", false)) continue
@@ -177,6 +210,7 @@ class DictionaryTab(
                     id = w.optString("id"),
                     canonical = w.optString("canonical"),
                     aliases = aliases,
+                    aliasSummary = aliases.joinToString(" · "),
                     state = w.optString("state", "active"),
                 ),
             )
@@ -184,7 +218,7 @@ class DictionaryTab(
         allWords = words.sortedBy { it.canonical.lowercase() }
 
         val cArr = obj.optJSONArray("contexts") ?: JSONArray()
-        val contexts = ArrayList<ContextItem>()
+        val contexts = ArrayList<ContextItem>(cArr.length())
         for (i in 0 until cArr.length()) {
             val c = cArr.getJSONObject(i)
             if (c.optBoolean("deleted", false)) continue
@@ -201,7 +235,7 @@ class DictionaryTab(
         allContexts = contexts
 
         val sArr = obj.optJSONArray("suggestions") ?: JSONArray()
-        val suggestions = ArrayList<SuggestionItem>()
+        val suggestions = ArrayList<SuggestionItem>(sArr.length())
         for (i in 0 until sArr.length()) {
             val s = sArr.getJSONObject(i)
             if (s.optBoolean("deleted", false)) continue
@@ -276,8 +310,8 @@ class DictionaryTab(
                     setPadding(activity.px(14), activity.px(8), activity.px(10), activity.px(8))
                     val textCol = UiKit.column(activity).apply {
                         addView(UiKit.label(activity, w.canonical, UiKit.FS_BODY, R.color.ink, bold = true))
-                        if (w.aliases.isNotEmpty()) {
-                            addView(UiKit.label(activity, w.aliases.joinToString(" · "), UiKit.FS_META, R.color.muted))
+                        if (w.aliasSummary.isNotEmpty()) {
+                            addView(UiKit.label(activity, w.aliasSummary, UiKit.FS_META, R.color.muted))
                         }
                     }
                     addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
@@ -305,14 +339,16 @@ class DictionaryTab(
 
     private fun applyFilter() {
         val activeWords = allWords.filter { it.state == "active" }
-        countTag.text = "${activeWords.size} 词"
+        countView.text = "${activeWords.size} 词"
         val q = query.lowercase()
         filteredWords = activeWords.filter { w ->
             q.isEmpty() || w.canonical.lowercase().contains(q) || w.aliases.any { it.lowercase().contains(q) }
         }
         emptyLabel.text = if (q.isNotEmpty()) "没有匹配的词条" else "还没有常用词，点右上角添加"
         emptyLabel.visibility = if (filteredWords.isEmpty()) View.VISIBLE else View.GONE
+        recycler.visibility = if (filteredWords.isEmpty()) View.GONE else View.VISIBLE
         adapter.notifyDataSetChanged()
+        recycler.post { onContentScrolled() }
     }
 
     private fun mutate(op: () -> String, onDone: (error: String) -> Unit) {
@@ -353,7 +389,7 @@ class DictionaryTab(
                 UiKit.item(
                     activity,
                     "场景提示",
-                    UiKit.label(activity, "$ctxCount 组  ›", UiKit.FS_HINT, R.color.muted),
+                    UiKit.numLabel(activity, "$ctxCount 组  ›", UiKit.FS_HINT, R.color.muted),
                     subtitle = "说到某话题时让整理优先参考相关专名",
                 ).apply {
                     background = UiKit.ripple(activity)
@@ -368,7 +404,7 @@ class DictionaryTab(
                 UiKit.item(
                     activity,
                     "已忽略的词",
-                    UiKit.label(activity, "$ignCount 词  ›", UiKit.FS_HINT, R.color.muted),
+                    UiKit.numLabel(activity, "$ignCount 词  ›", UiKit.FS_HINT, R.color.muted),
                     subtitle = "保留历史记录，可随时恢复",
                 ).apply {
                     background = UiKit.ripple(activity)
@@ -403,7 +439,7 @@ class DictionaryTab(
             } else {
                 allContexts.forEach { c ->
                     val card = UiKit.card(activity, radiusDp = 14).apply {
-                        background = UiKit.ripple(activity, R.color.card, radiusDp = 14)
+                        background = UiKit.ripple(activity, R.color.card, radiusDp = 14, stroke = true)
                         setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
                         addView(UiKit.label(activity, "提到：${c.triggers.joinToString("、")}", UiKit.FS_BODY, R.color.ink, bold = true))
                         addView(UiKit.label(activity, "参考：${c.terms.joinToString(" · ")}", UiKit.FS_HINT, R.color.accent_ink_soft).apply {
@@ -421,7 +457,7 @@ class DictionaryTab(
     }
 
     private fun openIgnoredSheet() {
-        BottomSheet(activity, "已忽略的词") { sheet, body ->
+        BottomSheet(activity, "已忽略的词") { _, body ->
             val listBox = UiKit.column(activity)
             val errView = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
                 setPadding(0, 0, 0, activity.px(8))
@@ -440,15 +476,15 @@ class DictionaryTab(
                     })
                     return
                 }
-                ignored.forEach { w ->
-                    val card = UiKit.card(activity, radiusDp = 14).apply {
-                        setPadding(activity.px(14), activity.px(10), activity.px(12), activity.px(10))
-                    }
+                val group = UiKit.card(activity, radiusDp = 16)
+                ignored.forEachIndexed { idx, w ->
+                    if (idx > 0) group.addView(UiKit.line(activity))
                     val row = UiKit.row(activity).apply {
+                        setPadding(activity.px(14), activity.px(10), activity.px(12), activity.px(10))
                         val left = UiKit.column(activity).apply {
                             addView(UiKit.label(activity, w.canonical, UiKit.FS_BODY, R.color.ink, bold = true))
-                            if (w.aliases.isNotEmpty()) {
-                                addView(UiKit.label(activity, w.aliases.joinToString(" · "), UiKit.FS_META, R.color.muted))
+                            if (w.aliasSummary.isNotEmpty()) {
+                                addView(UiKit.label(activity, w.aliasSummary, UiKit.FS_META, R.color.muted))
                             }
                         }
                         addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
@@ -464,21 +500,20 @@ class DictionaryTab(
                             }
                         })
                     }
-                    card.addView(row)
-                    listBox.addView(card, UiKit.wide(activity, bottom = 8))
+                    group.addView(row)
                 }
+                listBox.addView(group)
             }
             render()
         }.show()
     }
 
-    // ------------------------------------------------------------------ 词条编辑 BottomSheet（标签增删 + 预览 + 校验）
+    // ------------------------------------------------------------------ 词条编辑 BottomSheet
 
     private fun openWordEditor(existing: WordItem?) {
         val title = if (existing == null) "添加词条" else "编辑词条"
         BottomSheet(activity, title) { sheet, body ->
             val aliases = ArrayList<String>(existing?.aliases.orEmpty())
-            var confirmingDelete = false
 
             val formBox = UiKit.column(activity)
             val confirmBox = UiKit.column(activity).apply { visibility = View.GONE }
@@ -488,7 +523,7 @@ class DictionaryTab(
                 textSize = UiKit.FS_SECTION
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
-                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
                 isSingleLine = true
                 setText(existing?.canonical.orEmpty())
@@ -512,7 +547,7 @@ class DictionaryTab(
             }
             val addChipBtn = UiKit.pill(activity, "+", primary = false) {}
             val addRow = UiKit.row(activity).apply {
-                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(0, activity.px(2), activity.px(4), activity.px(2))
                 addView(draftInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(addChipBtn)
@@ -649,7 +684,6 @@ class DictionaryTab(
                 setPadding(0, activity.px(18), 0, 0)
                 if (existing != null) {
                     addView(UiKit.pill(activity, "删除", danger = true) {
-                        confirmingDelete = true
                         formBox.visibility = View.GONE
                         confirmBox.visibility = View.VISIBLE
                     })
@@ -669,7 +703,6 @@ class DictionaryTab(
             }
             formBox.addView(actionRow)
 
-            // 二次确认删除视图（留在同一个面板内）
             if (existing != null) {
                 confirmBox.addView(
                     UiKit.label(
@@ -689,7 +722,6 @@ class DictionaryTab(
                         gravity = Gravity.END
                         setPadding(0, activity.px(18), 0, 0)
                         addView(UiKit.pill(activity, "返回") {
-                            confirmingDelete = false
                             confirmBox.visibility = View.GONE
                             formBox.visibility = View.VISIBLE
                         })
@@ -756,7 +788,7 @@ class DictionaryTab(
 
             val preview = UiKit.label(activity, "", UiKit.FS_HINT, R.color.accent_ink_soft).apply {
                 setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
-                background = UiKit.shape(activity, R.color.inset, 12, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_low, 12, stroke = false)
                 visibility = View.GONE
             }
             val errLabel = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
@@ -835,7 +867,7 @@ class DictionaryTab(
             formBox.addView(trigChips, UiKit.wide(activity, top = 8))
             formBox.addView(
                 UiKit.row(activity).apply {
-                    background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                    background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                     setPadding(0, activity.px(2), activity.px(4), activity.px(2))
                     addView(trigInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     addView(addTrigBtn)
@@ -847,7 +879,7 @@ class DictionaryTab(
             formBox.addView(termChips, UiKit.wide(activity, top = 8))
             formBox.addView(
                 UiKit.row(activity).apply {
-                    background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                    background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                     setPadding(0, activity.px(2), activity.px(4), activity.px(2))
                     addView(termInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     addView(addTermBtn)
@@ -943,41 +975,70 @@ class DictionaryTab(
         }.show()
     }
 
-    private inner class DictAdapter : BaseAdapter() {
-        override fun getCount(): Int = filteredWords.size
-        override fun getItem(position: Int): Any = filteredWords[position]
-        override fun getItemId(position: Int): Long = position.toLong()
+    // ------------------------------------------------------------------ M3 Inset-Grouped RecyclerView 适配器（100% 复用）
 
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+    private class WordVH(
+        val root: LinearLayout,
+        val row: LinearLayout,
+        val title: TextView,
+        val alias: TextView,
+        val divider: View,
+    ) : RecyclerView.ViewHolder(root) {
+        var shapeKey: Int = -1
+    }
+
+    private inner class DictAdapter : RecyclerView.Adapter<WordVH>() {
+        override fun getItemCount(): Int = filteredWords.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): WordVH {
+            val root = UiKit.column(activity).apply {
+                layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+            }
+            val title = UiKit.label(activity, "", UiKit.FS_LABEL, R.color.ink, bold = false).apply {
+                typeface = UiKit.weight(500)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val alias = UiKit.label(activity, "", UiKit.FS_META, R.color.muted).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, activity.px(2), 0, 0)
+            }
+            val left = UiKit.column(activity).apply {
+                addView(title)
+                addView(alias)
+            }
+            val chevron = UiKit.label(activity, "›", 18f, R.color.faint)
+            val row = UiKit.row(activity).apply {
+                minimumHeight = activity.px(56)
+                setPadding(activity.px(16), activity.px(11), activity.px(14), activity.px(11))
+                addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(10) })
+                addView(chevron)
+            }
+            val divider = UiKit.line(activity, startDp = 16)
+            root.addView(row)
+            root.addView(divider)
+            return WordVH(root, row, title, alias, divider)
+        }
+
+        override fun onBindViewHolder(h: WordVH, position: Int) {
             val w = filteredWords[position]
-            val wrap = UiKit.column(activity).apply { setPadding(0, 0, 0, activity.px(8)) }
-            val card = UiKit.card(activity, radiusDp = 16).apply {
-                background = UiKit.ripple(activity, R.color.card, radiusDp = 16)
-                setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
-                setOnClickListener { openWordEditor(w) }
+            val isFirst = position == 0
+            val isLast = position == filteredWords.lastIndex
+            val key = (if (isFirst) 1 else 0) or (if (isLast) 2 else 0)
+            if (h.shapeKey != key) {
+                h.shapeKey = key
+                h.row.background = AlightGlass.groupedRowRipple(activity, isFirst, isLast, radiusDp = 18)
             }
-            val top = UiKit.row(activity).apply {
-                val left = UiKit.column(activity).apply {
-                    addView(
-                        UiKit.label(activity, "", UiKit.FS_LABEL, R.color.ink, bold = true).apply {
-                            text = UiKit.highlight(activity, w.canonical, query)
-                        },
-                    )
-                    if (w.aliases.isNotEmpty()) {
-                        addView(
-                            UiKit.label(activity, "", UiKit.FS_META, R.color.muted).apply {
-                                text = UiKit.highlight(activity, w.aliases.joinToString(" · "), query)
-                                setPadding(0, activity.px(4), 0, 0)
-                            },
-                        )
-                    }
-                }
-                addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-                addView(UiKit.label(activity, "编辑", UiKit.FS_META, R.color.accent_ink_soft, bold = true))
+            h.divider.visibility = if (isLast) View.GONE else View.VISIBLE
+            h.title.text = UiKit.highlight(activity, w.canonical, query)
+            if (w.aliasSummary.isNotEmpty()) {
+                h.alias.visibility = View.VISIBLE
+                h.alias.text = UiKit.highlight(activity, w.aliasSummary, query)
+            } else {
+                h.alias.visibility = View.GONE
             }
-            card.addView(top)
-            wrap.addView(card)
-            return wrap
+            h.row.setOnClickListener { openWordEditor(w) }
         }
     }
 }

@@ -15,40 +15,66 @@ index c4386b3..12e5fdc 100644
      const bool vec  = ggml_n_dims(first) == 1;
      int64_t    n    = 0;
 diff --git a/src/transcribe-load-common.cpp b/src/transcribe-load-common.cpp
-index d6330d4..1c53b53 100644
+index d6330d4..6154e59 100644
 --- a/src/transcribe-load-common.cpp
 +++ b/src/transcribe-load-common.cpp
-@@ -496,6 +496,8 @@ void WeightStorage::reset() noexcept {
+@@ -23,6 +23,7 @@
+ #include "transcribe-path.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -30,6 +31,7 @@
+ #include <fstream>
+ #include <ios>
+ #include <stdexcept>
++#include <thread>
+ #include <vector>
+ 
+ namespace transcribe::load_common {
+@@ -496,6 +498,10 @@ void WeightStorage::reset() noexcept {
      mapped_buffer_ = nullptr;
      safe_buffer_free(copy_buffer_);
      copy_buffer_ = nullptr;
-+    safe_buffer_free(repack_buffer_);
-+    repack_buffer_ = nullptr;
++    for (ggml_backend_buffer_t b : repack_buffers_) {
++        safe_buffer_free(b);
++    }
++    repack_buffers_.clear();
      file_.reset();
  }
  
-@@ -503,6 +505,10 @@ bool WeightStorage::is_mapped(const ggml_tensor * t) const noexcept {
+@@ -503,6 +509,18 @@ bool WeightStorage::is_mapped(const ggml_tensor * t) const noexcept {
      return t != nullptr && mapped_buffer_ != nullptr && t->buffer == mapped_buffer_;
  }
  
 +bool WeightStorage::is_repacked(const ggml_tensor * t) const noexcept {
-+    return t != nullptr && repack_buffer_ != nullptr && t->buffer == repack_buffer_;
++    if (t == nullptr || t->buffer == nullptr) {
++        return false;
++    }
++    for (ggml_backend_buffer_t b : repack_buffers_) {
++        if (b == t->buffer) {
++            return true;
++        }
++    }
++    return false;
 +}
 +
  bool mmap_allowed(const transcribe_model_load_params * params) {
      if (params != nullptr && params->no_mmap) {
          return false;
-@@ -676,6 +682,69 @@ transcribe_status allocate_copied_weights(ggml_context *      ctx_meta,
+@@ -676,6 +694,86 @@ transcribe_status allocate_copied_weights(ggml_context *      ctx_meta,
      return TRANSCRIBE_OK;
  }
  
-+// Opt-in (TRANSCRIBE_CPU_REPACK=1): put the quantized 2-D matmul weights in the
-+// CPU backend's repacked buffer type (KleidiAI or ggml's own), which the mapped
-+// file layout cannot use. Embeddings stay out: GET_ROWS needs the plain layout.
-+static transcribe_status allocate_repacked_weights(ggml_context *      ctx_meta,
-+                                                   const BackendPlan & plan,
-+                                                   const char *        error_tag,
-+                                                   ggml_backend_buffer_t & out_buffer) {
++// Opt-in (TRANSCRIBE_CPU_REPACK=1): put quantized 2-D matmul weights in the CPU
++// backend's repacked buffer types (KleidiAI SME2 for encoder GEMM, ggml CPU_REPACK
++// for M=1 decoder GEMV and non-SME CPUs). Embeddings stay out for GET_ROWS.
++static transcribe_status allocate_repacked_weights(ggml_context *                       ctx_meta,
++                                                   const BackendPlan &                  plan,
++                                                   const char *                         error_tag,
++                                                   std::vector<ggml_backend_buffer_t> & out_buffers) {
 +    if (plan.primary_kind != BackendKind::Cpu || !env::flag("TRANSCRIBE_CPU_REPACK")) {
 +        return TRANSCRIBE_OK;
 +    }
@@ -59,15 +85,29 @@ index d6330d4..1c53b53 100644
 +    if (bufts == nullptr) {
 +        return TRANSCRIBE_OK;
 +    }
++    bool has_q4k_weights = false;
++    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
++        if (t->data == nullptr && t->view_src == nullptr && t->type == GGML_TYPE_Q4_K && ggml_n_dims(t) == 2 &&
++            std::strstr(t->name, "embed") == nullptr) {
++            has_q4k_weights = true;
++            break;
++        }
++    }
 +    for (; *bufts != nullptr; ++bufts) {
-+        ggml_backend_buffer_type_t buft  = *bufts;
-+        ggml_init_params           ip    = { ggml_tensor_overhead() * 4, nullptr, true };
++        ggml_backend_buffer_type_t buft      = *bufts;
++        const bool                 is_kleidi = std::strcmp(ggml_backend_buft_name(buft), "CPU_KLEIDIAI") == 0;
++        ggml_init_params           ip        = { ggml_tensor_overhead() * 4, nullptr, true };
 +        std::vector<ggml_tensor *> picked;
-+        size_t                     total = 0;
-+        const size_t               align = ggml_backend_buft_get_alignment(buft);
++        size_t                     total      = 0;
++        bool                       picked_q4k = false;
++        const size_t               align      = ggml_backend_buft_get_alignment(buft);
 +        for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
 +            if (t->data != nullptr || t->view_src != nullptr || !ggml_is_quantized(t->type) || ggml_n_dims(t) != 2 ||
 +                std::strstr(t->name, "embed") != nullptr) {
++                continue;
++            }
++            // Autoregressive decoder (M=1 GEMV) suffers SMCU contention under SME2; leave it for CPU_REPACK.
++            if (is_kleidi && std::strncmp(t->name, "dec.", 4) == 0) {
 +                continue;
 +            }
 +            ggml_context * probe = ggml_init(ip);
@@ -81,9 +121,13 @@ index d6330d4..1c53b53 100644
 +            if (ok) {
 +                picked.push_back(t);
 +                total += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
++                if (t->type == GGML_TYPE_Q4_K) {
++                    picked_q4k = true;
++                }
 +            }
 +        }
-+        if (picked.empty()) {
++        // On non-SME2 CPUs KleidiAI drops Q4_K and its non-SME Q8_0 kernel corrupts Cohere v2; fall through to CPU_REPACK.
++        if (picked.empty() || (is_kleidi && has_q4k_weights && !picked_q4k)) {
 +            continue;
 +        }
 +        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, total + align);
@@ -91,7 +135,7 @@ index d6330d4..1c53b53 100644
 +            return TRANSCRIBE_ERR_OOM;
 +        }
 +        ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-+        out_buffer          = buffer;
++        out_buffers.push_back(buffer);
 +        ggml_tallocr talloc = ggml_tallocr_new(buffer);
 +        for (ggml_tensor * t : picked) {
 +            if (ggml_tallocr_alloc(&talloc, t) != GGML_STATUS_SUCCESS) {
@@ -100,7 +144,6 @@ index d6330d4..1c53b53 100644
 +        }
 +        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: %zu matmul weights repacked into %s (%.1f MiB)", error_tag,
 +                picked.size(), ggml_backend_buft_name(buft), total / k_mib);
-+        return TRANSCRIBE_OK;
 +    }
 +    return TRANSCRIBE_OK;
 +}
@@ -108,11 +151,11 @@ index d6330d4..1c53b53 100644
  transcribe_status allocate_weights(const std::string &                  path,
                                     const gguf_context *                 gguf_data,
                                     ggml_context *                       ctx_meta,
-@@ -688,6 +757,11 @@ transcribe_status allocate_weights(const std::string &                  path,
+@@ -688,6 +786,11 @@ transcribe_status allocate_weights(const std::string &                  path,
      }
      ggml_backend_dev_t dev = ggml_backend_get_device(plan.primary);
  
-+    if (const transcribe_status st = allocate_repacked_weights(ctx_meta, plan, error_tag, out.repack_buffer_);
++    if (const transcribe_status st = allocate_repacked_weights(ctx_meta, plan, error_tag, out.repack_buffers_);
 +        st != TRANSCRIBE_OK) {
 +        return st;
 +    }
@@ -120,7 +163,118 @@ index d6330d4..1c53b53 100644
      std::string why;
      MapCounts   counts;
      if (!mmap_allowed(params)) {
-@@ -811,7 +885,8 @@ transcribe_status stream_tensor_data(const std::string &   path,
+@@ -756,6 +859,95 @@ transcribe_status stream_tensor_data(const std::string &   path,
+                                      ggml_context *        ctx_meta,
+                                      const char *          error_tag,
+                                      const WeightStorage * skip) {
++    const size_t data_offset = gguf_get_data_offset(gguf_data);
++
++    // Parallel repack straight from a read-only file mapping: avoids staging
++    // copies and uses all CPU cores for KleidiAI / CPU_REPACK weight packing.
++    struct RepackTask {
++        ggml_tensor * t;
++        size_t        abs_offset;
++        size_t        nbytes;
++    };
++    std::vector<RepackTask> repack_tasks;
++    bool                    repack_done = false;
++    if (skip != nullptr) {
++        for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
++            if (!skip->is_repacked(t)) {
++                continue;
++            }
++            const int64_t idx = gguf_find_tensor(gguf_data, t->name);
++            if (idx < 0) {
++                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: tensor \"%s\" not in gguf data", error_tag, t->name);
++                return TRANSCRIBE_ERR_GGUF;
++            }
++            repack_tasks.push_back(
++                { t, data_offset + gguf_get_tensor_offset(gguf_data, idx), ggml_nbytes(t) });
++        }
++    }
++    if (!repack_tasks.empty()) {
++        MappedFile         temp_map;
++        const MappedFile * map = (skip != nullptr && skip->mapped_file().addr() != nullptr) ? &skip->mapped_file() : nullptr;
++        if (map == nullptr && MappedFile::supported()) {
++            std::string why;
++            if (temp_map.open(path, &why) && temp_map.addr() != nullptr) {
++                map = &temp_map;
++            }
++        }
++        if (map != nullptr && map->addr() != nullptr) {
++            const auto * map_base = static_cast<const uint8_t *>(map->addr());
++            const size_t map_size = map->size();
++            bool         bounds_ok = true;
++            for (const auto & task : repack_tasks) {
++                if (task.abs_offset > map_size || task.nbytes > map_size - task.abs_offset) {
++                    bounds_ok = false;
++                    break;
++                }
++            }
++            if (bounds_ok) {
++                // Largest tensors first (LPT) so worker threads finish evenly.
++                std::sort(repack_tasks.begin(), repack_tasks.end(),
++                          [](const RepackTask & a, const RepackTask & b) { return a.nbytes > b.nbytes; });
++                const unsigned hw = std::thread::hardware_concurrency();
++                const size_t   n_workers =
++                    std::min<size_t>(repack_tasks.size(), std::clamp<size_t>(hw == 0 ? 4 : hw, 1, 8));
++                std::atomic<size_t>      next{ 0 };
++                auto                     worker = [&]() {
++                    for (;;) {
++                        const size_t i = next.fetch_add(1, std::memory_order_relaxed);
++                        if (i >= repack_tasks.size()) {
++                            break;
++                        }
++                        const auto & task = repack_tasks[i];
++                        ggml_backend_tensor_set(task.t, map_base + task.abs_offset, 0, task.nbytes);
++                    }
++                };
++                std::vector<std::thread> pool;
++                pool.reserve(n_workers > 0 ? n_workers - 1 : 0);
++                for (size_t w = 1; w < n_workers; ++w) {
++                    pool.emplace_back(worker);
++                }
++                worker();
++                for (auto & th : pool) {
++                    th.join();
++                }
++                repack_done = true;
++            }
++        }
++    }
++
++    // Fast exit if every tensor is already mapped or repacked in parallel.
++    bool need_stream = false;
++    for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
++        if (skip != nullptr && (skip->is_mapped(t) || (repack_done && skip->is_repacked(t)))) {
++            continue;
++        }
++        need_stream = true;
++        break;
++    }
++    if (!need_stream) {
++        return TRANSCRIBE_OK;
++    }
++
+     // std::ifstream rather than going through gguf's loader a third
+     // time: ifstream::seekg takes a streamoff (signed 64-bit on every
+     // platform we target), so multi-GB tensor offsets work without
+@@ -773,12 +965,11 @@ transcribe_status stream_tensor_data(const std::string &   path,
+     // embedding), on top of ours.
+     constexpr size_t k_stage_chunk = size_t(16) << 20;
+ 
+-    const size_t         data_offset = gguf_get_data_offset(gguf_data);
+     std::vector<uint8_t> staging;
+ 
+     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
+-        if (skip != nullptr && skip->is_mapped(t)) {
+-            continue;  // already backed by the file bytes
++        if (skip != nullptr && (skip->is_mapped(t) || (repack_done && skip->is_repacked(t)))) {
++            continue;  // already backed by the file bytes or repacked in parallel
+         }
+         const int64_t idx = gguf_find_tensor(gguf_data, t->name);
+         if (idx < 0) {
+@@ -811,7 +1002,8 @@ transcribe_status stream_tensor_data(const std::string &   path,
              continue;
          }
  
@@ -131,23 +285,24 @@ index d6330d4..1c53b53 100644
              staging.resize(chunk);
          }
 diff --git a/src/transcribe-load-common.h b/src/transcribe-load-common.h
-index 8600250..c644e0f 100644
+index 8600250..193a118 100644
 --- a/src/transcribe-load-common.h
 +++ b/src/transcribe-load-common.h
-@@ -114,6 +114,7 @@ class WeightStorage {
+@@ -114,6 +114,8 @@ class WeightStorage {
  
      // True when `t`'s data lives in the file mapping.
      bool is_mapped(const ggml_tensor * t) const noexcept;
 +    bool is_repacked(const ggml_tensor * t) const noexcept;
++    const MappedFile & mapped_file() const noexcept { return file_; }
  
    private:
      friend transcribe_status allocate_weights(const std::string &                  path,
-@@ -131,6 +132,8 @@ class WeightStorage {
+@@ -131,6 +133,8 @@ class WeightStorage {
      MappedFile            file_;
      ggml_backend_buffer_t mapped_buffer_ = nullptr;
      ggml_backend_buffer_t copy_buffer_   = nullptr;
-+    // CPU matmul weights in an architecture-specific layout (TRANSCRIBE_CPU_REPACK).
-+    ggml_backend_buffer_t repack_buffer_ = nullptr;
++    // CPU matmul weights in architecture-specific layouts (TRANSCRIBE_CPU_REPACK).
++    std::vector<ggml_backend_buffer_t> repack_buffers_;
  };
  
  // Whether a load may memory-map weights: false when params->no_mmap is set

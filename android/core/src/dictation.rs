@@ -138,6 +138,7 @@ pub struct Dictation {
     screen: ScreenText,
     screen_reads: u32,
     screen_ms: u32,
+    released_at: Option<Instant>,
 }
 
 impl Dictation {
@@ -152,6 +153,7 @@ impl Dictation {
             screen: ScreenText::default(),
             screen_reads: 0,
             screen_ms: 0,
+            released_at: None,
         }
     }
 
@@ -187,8 +189,18 @@ impl Dictation {
         self.from = end;
     }
 
+    /// 停麦后立刻提交尾段识别，让后台读屏收尾与最后一段识别并行，消除串行等待。
+    pub fn flush_tail(&mut self) {
+        if self.released_at.is_none() {
+            self.released_at = Some(Instant::now());
+        }
+        if self.pcm.len() > self.from {
+            self.submit(self.pcm.len());
+        }
+    }
+
     pub fn finish(mut self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
-        let released = Instant::now();
+        let released = self.released_at.unwrap_or_else(Instant::now);
         let audio_ms = self.pcm.len() as u64 * 1000 / RATE as u64;
         if self.pcm.len() > self.from {
             self.submit(self.pcm.len());
@@ -390,5 +402,27 @@ mod tests {
         assert!(out.screen_chars > 10, "{out:?}");
         let serialized = serde_json::to_string(&out).unwrap();
         assert!(!serialized.contains("hunter2") && !serialized.contains("第一行"), "{serialized}");
+    }
+
+    #[test]
+    fn flush_tail_submits_before_screen_arrives_and_keeps_both() {
+        let mut d = Dictation::new(start(|_, _| Ok("测试并行尾段".into())));
+        d.push(&voice(2));
+        d.flush_tail();
+        assert_eq!(d.parts.len(), 1);
+        assert_eq!(d.from, d.pcm.len());
+        d.push_screen(
+            ScreenText {
+                title: "QQ".into(),
+                before: "上文".into(),
+                after: String::new(),
+                visible: "屏幕上的一段参考文字".into(),
+            },
+            180,
+        );
+        let out = d.finish(&Dict::default(), &Finish::default()).unwrap();
+        assert_eq!(out.segments, 1);
+        assert_eq!(out.screen_reads, 1);
+        assert!(out.screen_chars > 5);
     }
 }

@@ -11,14 +11,14 @@
 ## 安卓端（`android/`，2026-12-24）
 
 - **悬浮球就一个圆**：点一下开始录音，再点一下结束并整理，拖动换位置。录音时球里是声音条，整理时球里写「整理中」，球不变大、不挪位。不做长条胶囊、不做按住说话、不做取消（用户定）。
-- **识别在手机本地跑 Cohere Transcribe 2.0，和桌面同一个模型文件**，不用 SenseVoice（用户定），也不用 Nano：最难的 15 条录音字错率，电脑 30.67%、手机 32.49%、Nano 39.23%。Find X9（天玑 9500）上 6.8 秒语音识别用 1.7 秒，内存约 1.8 GB，10 分钟不用就释放。
-- transcribe.cpp 要打 `android/patches/transcribe-cpu-repack.patch`，否则同一段要 3.2 秒。手机固定用 4 线程，8 线程几乎不更快。
+- **识别在手机本地跑 Cohere Transcribe 2.0，和桌面同一个模型文件**，不用 SenseVoice（用户定），也不用 Nano：最难的 15 条录音字错率，电脑 30.67%、手机 32.49%、Nano 39.23%。Find X9（天玑 9500）上 6.5 秒实测语音经混合 SME2 加速后热识别用 **1.05 秒**（6.2× 实时，原 i8mm 基线 1.91 秒，-44.8%），冷装载经 8 核 mmap 并行重排从 10.3 秒降至 **3.4 秒**（3× 提速）；默认开启「模型常驻内存」（设置页可关回 10 分钟空闲释放，并直接显示本应用实时 PSS 内存占用与一键预热/释放，系统内存极紧时 `onTrimMemory` 自动让出）。
+- transcribe.cpp 打 `android/patches/transcribe-cpu-repack.patch` 并开启 Arm KleidiAI + Armv9.2 SME2（`-DGGML_CPU_KLEIDIAI=ON`，`-DGGML_CPU_ARM_ARCH=armv9.2-a+dotprod+i8mm+bf16+fp16+sve+sve2+sme+sme2`）：**混合分流重排**把编码器 578 个矩阵权重（`enc.*`，GEMM）送进 `CPU_KLEIDIAI` SME2、解码器 88 个权重（`dec.*`，M=1 GEMV）送进 `CPU_REPACK`（消除解码期共享 SMCU 争用），非 SME2 旧机检测到 KleidiAI 不支持 `Q4_K` 时整包自动回落 `CPU_REPACK`（避免非 SME `Q8_0` 乱码）；装载阶段直接从只读 mmap 池化多核并行重排（LPT 调度），装载后再将识别线程动态绑至最高频 4 颗大核（天玑 9500 为 `cpu4..7`），SME2 机型默认 `GGML_KLEIDIAI_SME=3`（不设 `GGML_TOTAL_THREADS` 以避开上游单槽打包缺陷）；停麦后立刻 `flushTail` 提交尾段与读屏收尾并行，DeepSeek 首次请求复用 Keep-Alive 连接池（遇瞬时断流仍建全新 `ureq::Agent` 重试）；移除无效伪 ADPF 封装 `PerfHint`。
 - 文字规则、切段、拼接、整理和桌面共用 `valley-text`，不另写一份。手机每段 28～40 秒（2026-12-24 在 `bench_ls200` 100 条长录音上四组对照：`12/16/20` 整理后 `cer_core` 40.49%，`28/34/40` 降至 37.45%、专名命中率 90.40%，距桌面 36.70% 仅 0.75 pp，真实分布尾段中位等待仅 +0.67s），说话时边录边识别。
 - 写字走系统的无障碍输入通道，不抢焦点；整理模式下按设置开关在后台读取前台窗口可见文字与光标前后各 1000 字（2.5s / 1 万字上限，每 3s 重读，停下最多等 0.4s，复用 `valley-text::screen` 合并、敏感行过滤与按相关度选 6000 字），原话模式不读，密码框不读也不写（2026-12-24 实测 8 个目标应用：QQ 537 字、Chrome 网页 798 字、Gemini 134 字、小红书 107 字、DeepSeek 79 字、ChatGPT/Grok 64～66 字均可读，微信返回空节点不暴露内容，不做截图识字）；没有输入框或换了输入框时弹结果卡，不乱写。
 - 手机整理风格与桌面一致：`com.openai.chatgpt`、`ai.x.grok`、`com.google.android.apps.bard` / `com.google.android.googlequicksearchbox`、`com.deepseek.chat`、`com.larus.doubaom` 走指令风格（`agent`），微信 / QQ / Telegram / 钉钉 / 飞书走聊天风格（`chat`），其余走默认风格。
 - 悬浮球默认只在键盘弹出时出现（用户定），开关在主界面。
 - 模型首次打开自动下载（用户定），和桌面 `scripts/models.json` 同一个文件、同一个校验值；交给系统下载服务，默认只走 Wi-Fi，校验过才启用。
-- 不做设备配对，做单人私人令牌跨设备云同步（阶段三）。界面用原生 View，不用 Compose 和 WebView；主界面拆分为四页底部导航（`洞察` / `历史` / `词典` / `设置`，默认先开「历史」，阶段四），配色与 6 阶字号（13～26 sp）对齐桌面，支持系统 / 浅色 / 深色三档切换，统计全部由 `valley-store` 计算，历史页复用 `ListView` 流式续载且仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
+- 不做设备配对，做单人私人令牌跨设备云同步（阶段三）。界面用原生 View（仅引入 `androidx.recyclerview` / `androidx.viewpager2` / `androidx.dynamicanimation` 三个官方轻量 View 库，不用 Compose 和 WebView）；深浅双主题对齐桌面 `styles.css`（「晨雾青谷 / 沉稳岩灰」，克制低饱和深松青 `#2F7D62` / `#56A587`，去荧光薄荷绿与暗绿底块）；底部导航采用原生 API 33+ `RenderNode` + `RenderEffect.createBlurEffect` 悬浮毛玻璃可拖动胶囊 `FloatingBlurDock`（仅 0.25× 裁剪降采样 60dp 投影区、按需刷新零静置开销、单遍绘制零重影、拖动动量弹簧落位）；接入 Android 13+ 预测性返回，字体跟随系统并强化 `tnum` 等宽数字与字重阶梯；历史页改 `RecyclerView` 后台预解析与紧凑单行元信息、词典页改 M3 Inset-Grouped 连续分组列表，仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
 - 构建：`scripts/build-android.ps1 -Install`。
 
 ## 识别与整理

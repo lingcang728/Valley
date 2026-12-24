@@ -3,11 +3,13 @@ package local.valley.voice
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -15,12 +17,12 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.AbsListView
-import android.widget.BaseAdapter
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.TextView
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -32,18 +34,18 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 历史页（0.4.0 手机默认首屏）：
- * - 来源筛选（全部 / 电脑 / 手机）+ 搜索（带清空与命中高亮；搜词默认跨全部日期，绝不漏查早期记录）；
- * - 可拖动时间范围（今天 / 近7天 / 近14天 / 近30天，默认今天，严格本地自然日半开区间 [start, end)）；
- * - 顶部常驻「日历」与按日标题直达某天（支持 30 天前与跨年，回到今天 / 显示全部日期）；
- * - 卡片内手动翻译（英/日/韩/法/德/西等语言选择、独立复制译文、错误重试、防串卡版本绑定，绝不自动写入剪贴板或输入框）；
- * - 展开查看识别原话、独立复制原话、收词面板与原生底部确认删除；顶部下拉手动触发同步。
+ * 历史页（原生安卓 M3 重构）：
+ * - 紧凑单行顶栏（标题 + 计数 + 来源切换 + 日历图标）+ 纤薄搜索栏 + 轻量时间过滤芯片，告别 40% 屏高三明治堆叠；
+ * - 全面迁移至 `RecyclerView` + 后台预解析 `UiEntry`（滚动期零 JSON 解析 / 零 SimpleDateFormat 分配）+ 局部刷新；
+ * - 卡片彻底去除「胶囊汤」（单行清爽 `tnum` 元信息 + 轻文字「翻译 / 复制」），展开查看原话、耗时、收词与删除。
  */
 class HistoryTab(
     private val activity: Activity,
     private val store: Store,
     private val io: ExecutorService,
     private val onRestartModel: (Boolean) -> Unit,
+    private val onBackStateChanged: () -> Unit,
+    private val onContentScrolled: () -> Unit = {},
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val translateIo = Executors.newSingleThreadExecutor { r ->
@@ -54,7 +56,7 @@ class HistoryTab(
 
     private var scope = "all"
     private var query = ""
-    /** 0=今天, 1=近7天, 2=近14天, 3=近30天, -1=全部日期 */
+    /** 0=今天, 1=近7天, 2=近14天, 3=近30天, 4=全部日期 */
     private var rangeIdx = 0
     /** 指定某一天 yyyy-MM-dd（非空时优先生效）。 */
     private var pinnedDay: String = ""
@@ -82,22 +84,45 @@ class HistoryTab(
 
     private var activeTranslation: TranslationState? = null
 
-    private val entries = ArrayList<Entry>()
+    /** 在 io 线程一次性预解析完所有时间与 meta 字段，彻底避免主线程滚动期间创建 JSONObject / SimpleDateFormat。 */
+    private data class UiEntry(
+        val id: String,
+        val source: String,
+        val kind: String,
+        val started: Long,
+        val dayKey: String,
+        val clockStr: String,
+        val durStr: String,
+        val totalSecStr: String,
+        val metaSummary: String,
+        val body: String,
+        val raw: String,
+        val draft: String,
+        val showRawDiff: Boolean,
+        val showDraftDiff: Boolean,
+    )
+
+    private sealed class Row {
+        data class DayHeader(val dayKey: String, val label: String, val count: Int) : Row()
+        data class Item(val entry: UiEntry) : Row()
+        data class Footer(val message: String, val showQuickExpand: Boolean) : Row()
+    }
+
+    private val entries = ArrayList<UiEntry>()
     private val rows = ArrayList<Row>()
 
     private lateinit var setupBox: LinearLayout
-    private lateinit var countTag: TextView
-    private lateinit var rangeSeg: Segment
+    private lateinit var countView: TextView
+    private lateinit var searchBar: UiKit.SearchBar
+    private val rangeChips = ArrayList<TextView>()
     private lateinit var filterBanner: LinearLayout
     private lateinit var pullStatus: TextView
-    private lateinit var listView: ListView
-    private lateinit var footerWrap: LinearLayout
-    private lateinit var footerLabel: TextView
-    private lateinit var footerActionRow: LinearLayout
+    private lateinit var recycler: RecyclerView
     private val adapter = HistoryAdapter()
 
     private val searchDebouncer = Runnable {
         clearTranslation()
+        onBackStateChanged()
         loadFirstPage()
     }
     private val periodicSync = object : Runnable {
@@ -110,21 +135,31 @@ class HistoryTab(
 
     val root: View = buildView()
 
-    private data class Entry(
-        val id: String,
-        val source: String,
-        val kind: String,
-        val started: Long,
-        val ms: Long,
-        val body: String,
-        val raw: String,
-        val draft: String,
-        val metaJson: String,
-    )
+    fun setBottomInset(insetPx: Int) {
+        if (::recycler.isInitialized) {
+            recycler.setPadding(
+                activity.px(16),
+                activity.px(4),
+                activity.px(16),
+                activity.px(UiKit.LIST_BOTTOM_PAD_DP) + insetPx,
+            )
+        }
+    }
 
-    private sealed class Row {
-        data class DayHeader(val dayKey: String, val label: String, val count: Int) : Row()
-        data class Item(val entry: Entry) : Row()
+    fun canHandleBack(): Boolean = searchBar.hasQuery() || expandedId.isNotEmpty()
+
+    fun consumeBack(): Boolean {
+        if (searchBar.hasQuery()) {
+            searchBar.clear()
+            return true
+        }
+        if (expandedId.isNotEmpty()) {
+            val prev = expandedId
+            expandedId = ""
+            notifyEntryChanged(prev)
+            return true
+        }
+        return false
     }
 
     private fun buildView(): View {
@@ -134,20 +169,17 @@ class HistoryTab(
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         }
         val topBar = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(8))
+            setBackgroundColor(activity.getColor(R.color.bar_bg))
+            setPadding(activity.px(16), activity.px(10), activity.px(12), activity.px(8))
         }
         val titleRow = UiKit.row(activity).apply {
-            addView(UiKit.label(activity, "历史", UiKit.FS_DISPLAY, R.color.ink, bold = true))
-            countTag = UiKit.tag(activity, "0 条").apply {
-                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                    marginStart = activity.px(8)
-                }
+            minimumHeight = activity.px(44)
+            addView(UiKit.label(activity, "历史", UiKit.FS_TITLE, R.color.ink, bold = true))
+            countView = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 500).apply {
+                setPadding(activity.px(8), activity.px(2), 0, 0)
             }
-            addView(countTag)
+            addView(countView)
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            val calBtn = UiKit.pill(activity, "日历") { openDatePicker() }
-            calBtn.contentDescription = "按日期查找"
-            addView(calBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = activity.px(8) })
             val seg = Segment(activity, listOf("全部", "电脑", "手机"), 0, compact = true) { idx ->
                 scope = when (idx) {
                     1 -> "valley"
@@ -158,30 +190,61 @@ class HistoryTab(
                 loadFirstPage()
             }
             addView(seg)
+            val calBtn = UiKit.iconButton(activity, "按日期查找", drawGlyph = UiKit::drawCalendarGlyph) {
+                openDatePicker()
+            }
+            addView(calBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(4) })
         }
         topBar.addView(titleRow)
 
         setupBox = UiKit.column(activity)
         topBar.addView(setupBox)
 
-        val search = UiKit.searchBox(activity, "搜索历史原文或整理稿") { text ->
+        searchBar = UiKit.searchBox(activity, "搜索历史原文或整理稿") { text ->
             query = text.trim()
             main.removeCallbacks(searchDebouncer)
             main.postDelayed(searchDebouncer, 160L)
         }
-        topBar.addView(search, UiKit.wide(activity, top = 10))
+        topBar.addView(searchBar.view, UiKit.wide(activity, top = 8).apply { marginEnd = activity.px(4) })
 
-        rangeSeg = Segment(activity, listOf("今天", "近7天", "近14天", "近30天"), 0, compact = true) { idx ->
-            pinnedDay = ""
-            rangeIdx = idx
-            clearTranslation()
-            renderFilterBanner()
-            loadFirstPage()
+        // 轻量单行时间筛选芯片（替代厚重的双轨道堆叠）
+        val chipRow = UiKit.row(activity).apply {
+            setPadding(0, activity.px(8), activity.px(4), 0)
         }
-        topBar.addView(rangeSeg, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = activity.px(8) })
+        val chipLabels = listOf("今天", "近 7 天", "近 14 天", "近 30 天", "全部")
+        chipLabels.forEachIndexed { idx, label ->
+            val chip = UiKit.numLabel(activity, label, UiKit.FS_META, R.color.muted, weight = 500).apply {
+                gravity = Gravity.CENTER
+                minHeight = activity.px(30)
+                setPadding(activity.px(12), activity.px(4), activity.px(12), activity.px(4))
+                setOnClickListener {
+                    pinnedDay = ""
+                    rangeIdx = idx
+                    updateRangeChips()
+                    clearTranslation()
+                    renderFilterBanner()
+                    loadFirstPage()
+                }
+            }
+            rangeChips.add(chip)
+            chipRow.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                if (idx > 0) marginStart = activity.px(6)
+            })
+        }
+        updateRangeChips()
+        val chipScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(chipRow)
+            setOnTouchListener { v, e ->
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) v.parent?.requestDisallowInterceptTouchEvent(true)
+                false
+            }
+        }
+        topBar.addView(chipScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         filterBanner = UiKit.row(activity).apply {
-            setPadding(activity.px(2), activity.px(8), activity.px(2), 0)
+            setPadding(activity.px(2), activity.px(8), activity.px(4), 0)
             visibility = View.GONE
         }
         topBar.addView(filterBanner)
@@ -193,53 +256,54 @@ class HistoryTab(
         }
         topBar.addView(pullStatus)
         container.addView(topBar)
+        container.addView(UiKit.line(activity, startDp = 0))
 
-        footerWrap = UiKit.column(activity).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(activity.px(16), activity.px(18), activity.px(16), activity.px(UiKit.DOCK_CLEARANCE_DP))
-        }
-        footerLabel = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted).apply {
-            gravity = Gravity.CENTER
-        }
-        footerActionRow = UiKit.row(activity).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, activity.px(10), 0, 0)
-            visibility = View.GONE
-        }
-        footerWrap.addView(footerLabel)
-        footerWrap.addView(footerActionRow)
-
-        listView = ListView(activity).apply {
-            divider = null
-            dividerHeight = 0
-            selector = ColorDrawable(Color.TRANSPARENT)
-            clipToPadding = false
-            setPadding(activity.px(16), activity.px(4), activity.px(16), 0)
-            addFooterView(footerWrap, null, false)
+        recycler = RecyclerView(activity).apply {
+            layoutManager = LinearLayoutManager(activity)
             adapter = this@HistoryTab.adapter
-            setOnScrollListener(object : AbsListView.OnScrollListener {
-                override fun onScrollStateChanged(view: AbsListView?, scrollState: Int) = Unit
-                override fun onScroll(view: AbsListView?, firstVisibleItem: Int, visibleItemCount: Int, totalItemCount: Int) {
-                    if (!loading && entries.size < total && firstVisibleItem + visibleItemCount >= totalItemCount - 5) {
+            itemAnimator = null
+            clipToPadding = false
+            setPadding(activity.px(16), activity.px(4), activity.px(16), activity.px(UiKit.LIST_BOTTOM_PAD_DP))
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    if (dy != 0 || dx != 0) onContentScrolled()
+                    if (dy <= 0 || loading || entries.size >= total) return
+                    val lm = rv.layoutManager as LinearLayoutManager
+                    val last = lm.findLastVisibleItemPosition()
+                    if (last >= rows.size - 5) {
                         loadMore()
                     }
                 }
             })
         }
-        attachPullToSync(listView)
-        container.addView(listView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        attachPullToSync(recycler)
+        container.addView(recycler, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         return container
     }
 
-    private fun attachPullToSync(lv: ListView) {
+    private fun updateRangeChips() {
+        val activeIdx = if (pinnedDay.isNotEmpty() || query.isNotEmpty()) -1 else rangeIdx
+        rangeChips.forEachIndexed { idx, chip ->
+            val on = idx == activeIdx
+            chip.setTextColor(activity.getColor(if (on) R.color.ink else R.color.muted))
+            chip.typeface = UiKit.weight(if (on) 600 else 500)
+            chip.background = UiKit.ripple(
+                activity,
+                if (on) R.color.thumb else R.color.surface_low,
+                radiusDp = 15,
+                stroke = on,
+            )
+        }
+    }
+
+    private fun attachPullToSync(rv: RecyclerView) {
         val slop = ViewConfiguration.get(activity).scaledTouchSlop
         var startY = 0f
         var armed = false
-        lv.setOnTouchListener { _, e ->
+        rv.setOnTouchListener { _, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    val atTop = lv.childCount == 0 || (lv.firstVisiblePosition == 0 && lv.getChildAt(0).top >= lv.paddingTop)
-                    armed = atTop
+                    armed = !rv.canScrollVertically(-1)
                     startY = e.y
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -284,19 +348,15 @@ class HistoryTab(
     }
 
     private fun clearTranslation() {
+        val prevId = activeTranslation?.entryId.orEmpty()
         trSeq.incrementAndGet()
         activeTranslation = null
+        if (prevId.isNotEmpty()) notifyEntryChanged(prevId)
     }
 
-    /** 计算当前生效的本地自然日半开区间 `[startMs, endMs)`；0 表示不限边界。 */
     private fun currentTimeBounds(): Pair<Long, Long> {
-        if (pinnedDay.isNotEmpty()) {
-            return dayBoundsMs(pinnedDay)
-        }
-        // 搜索关键词时自动跨全部日期检索，避免默认「今天」让用户误以为早期记录丢失。
-        if (query.isNotEmpty()) {
-            return 0L to 0L
-        }
+        if (pinnedDay.isNotEmpty()) return dayBoundsMs(pinnedDay)
+        if (query.isNotEmpty()) return 0L to 0L
         val days = when (rangeIdx) {
             0 -> 1
             1 -> 7
@@ -313,8 +373,7 @@ class HistoryTab(
         }
         val endMs = cal.timeInMillis
         cal.add(Calendar.DAY_OF_MONTH, -days)
-        val startMs = cal.timeInMillis
-        return startMs to endMs
+        return cal.timeInMillis to endMs
     }
 
     private fun dayBoundsMs(dayStr: String): Pair<Long, Long> {
@@ -329,23 +388,22 @@ class HistoryTab(
         }
         val start = cal.timeInMillis
         cal.add(Calendar.DAY_OF_MONTH, 1)
-        val end = cal.timeInMillis
-        return start to end
+        return start to cal.timeInMillis
     }
 
     private fun renderFilterBanner() {
         filterBanner.removeAllViews()
+        updateRangeChips()
         when {
             pinnedDay.isNotEmpty() -> {
                 filterBanner.visibility = View.VISIBLE
                 filterBanner.addView(
-                    UiKit.tag(activity, "已定位：${formatDayKey(pinnedDay)}", R.color.accent_soft, R.color.accent_ink_soft),
+                    UiKit.tag(activity, "日期：${formatDayKey(pinnedDay)}", R.color.accent_soft, R.color.accent_ink_soft),
                 )
                 filterBanner.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                filterBanner.addView(UiKit.pill(activity, "回到今天") {
+                filterBanner.addView(UiKit.textAction(activity, "回到今天", R.color.accent_ink_soft) {
                     pinnedDay = ""
                     rangeIdx = 0
-                    rangeSeg.setSelectedIndex(0, animate = true)
                     clearTranslation()
                     renderFilterBanner()
                     loadFirstPage()
@@ -353,21 +411,7 @@ class HistoryTab(
             }
             query.isNotEmpty() -> {
                 filterBanner.visibility = View.VISIBLE
-                filterBanner.addView(
-                    UiKit.label(activity, "已自动在全部日期中搜索", UiKit.FS_META, R.color.muted),
-                )
-            }
-            rangeIdx < 0 -> {
-                filterBanner.visibility = View.VISIBLE
-                filterBanner.addView(UiKit.tag(activity, "显示全部日期", R.color.accent_soft, R.color.accent_ink_soft))
-                filterBanner.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                filterBanner.addView(UiKit.pill(activity, "回到今天") {
-                    rangeIdx = 0
-                    rangeSeg.setSelectedIndex(0, animate = true)
-                    clearTranslation()
-                    renderFilterBanner()
-                    loadFirstPage()
-                })
+                filterBanner.addView(UiKit.label(activity, "正在全部日期中搜索", UiKit.FS_META, R.color.muted))
             }
             else -> {
                 filterBanner.visibility = View.GONE
@@ -382,8 +426,6 @@ class HistoryTab(
         val q = query
         val (startMs, endMs) = currentTimeBounds()
         renderFilterBanner()
-        footerLabel.text = "正在加载…"
-        footerActionRow.visibility = View.GONE
         io.execute {
             Core.ensureStoreSync(activity)
             val raw = runCatching {
@@ -409,7 +451,6 @@ class HistoryTab(
         val q = query
         val (startMs, endMs) = currentTimeBounds()
         val offset = entries.size
-        footerLabel.text = "正在加载更多…"
         io.execute {
             val raw = runCatching {
                 Core.listHistoryFiltered(sc, q, startMs, endMs, offset, BATCH_SIZE)
@@ -428,24 +469,61 @@ class HistoryTab(
         }
     }
 
-    private fun parsePage(jsonStr: String): Pair<List<Entry>, Int> {
-        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return emptyList<Entry>() to 0
+    /** 在 io 线程解析 JSON 并预格式化时间与耗时，让主线程滑动 0 解析开销。 */
+    private fun parsePage(jsonStr: String): Pair<List<UiEntry>, Int> {
+        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return emptyList<UiEntry>() to 0
         val tot = obj.optInt("total", 0)
-        val arr = obj.optJSONArray("items") ?: return emptyList<Entry>() to tot
-        val out = ArrayList<Entry>(arr.length())
+        val arr = obj.optJSONArray("items") ?: return emptyList<UiEntry>() to tot
+        val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val clockFmt = SimpleDateFormat("HH:mm", Locale.CHINA)
+        val out = ArrayList<UiEntry>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
+            val started = o.optLong("started")
+            val ms = o.optLong("ms")
+            val body = o.optString("body")
+            val raw = o.optString("raw")
+            val draft = o.optString("draft")
+            val metaJson = o.optString("meta_json")
+            val meta = runCatching { if (metaJson.isNotEmpty()) JSONObject(metaJson) else null }.getOrNull()
+            val totalMs = meta?.optLong("total_ms", 0L) ?: 0L
+            val totalSecStr = if (totalMs in 1..120_000) String.format(Locale.US, "%.1fs", totalMs / 1000.0) else ""
+            val metaParts = buildList {
+                val app = meta?.optString("focus_app").orEmpty()
+                if (app.isNotEmpty()) add(app)
+                val asrMs = meta?.optLong("asr_ms", 0L) ?: 0L
+                val polishMs = meta?.optLong("polish_ms", 0L) ?: 0L
+                if (asrMs > 0 || polishMs > 0) {
+                    add("识别 ${String.format(Locale.US, "%.1fs", asrMs / 1000.0)} · 整理 ${String.format(Locale.US, "%.1fs", polishMs / 1000.0)}")
+                }
+                val sc = meta?.optInt("screen_chars", 0) ?: 0
+                if (sc > 0) add("屏幕 $sc 字")
+                val usage = meta?.optJSONObject("deep_usage")
+                if (usage != null) {
+                    val cost = usage.optDouble("cost_yuan", -1.0)
+                    if (cost >= 0.0) add("约 ${UiKit.formatYuan(cost)}")
+                }
+            }
+            val bodyStripped = stripPunct(body)
+            val rawStripped = stripPunct(raw)
+            val draftStripped = stripPunct(draft)
+            val dObj = Date(started)
             out.add(
-                Entry(
+                UiEntry(
                     id = o.optString("id"),
                     source = o.optString("source"),
                     kind = o.optString("kind"),
-                    started = o.optLong("started"),
-                    ms = o.optLong("ms"),
-                    body = o.optString("body"),
-                    raw = o.optString("raw"),
-                    draft = o.optString("draft"),
-                    metaJson = o.optString("meta_json"),
+                    started = started,
+                    dayKey = dayKeyFmt.format(dObj),
+                    clockStr = clockFmt.format(dObj),
+                    durStr = "${ms / 60_000}:${String.format(Locale.US, "%02d", (ms / 1000) % 60)}",
+                    totalSecStr = totalSecStr,
+                    metaSummary = metaParts.joinToString(" · "),
+                    body = body,
+                    raw = raw,
+                    draft = draft,
+                    showRawDiff = raw.isNotBlank() && rawStripped != bodyStripped,
+                    showDraftDiff = draft.isNotBlank() && draftStripped != rawStripped && draftStripped != bodyStripped,
                 ),
             )
         }
@@ -454,58 +532,33 @@ class HistoryTab(
 
     private fun rebuildRows() {
         rows.clear()
-        val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val grouped = LinkedHashMap<String, MutableList<Entry>>()
+        val grouped = LinkedHashMap<String, MutableList<UiEntry>>()
         for (e in entries) {
-            val k = dayKeyFmt.format(Date(e.started))
-            grouped.getOrPut(k) { ArrayList() }.add(e)
+            grouped.getOrPut(e.dayKey) { ArrayList() }.add(e)
         }
         for ((dayKey, list) in grouped) {
             rows.add(Row.DayHeader(dayKey, formatDayHeader(list.first().started), list.size))
             for (e in list) rows.add(Row.Item(e))
         }
-        countTag.text = "${UiKit.formatCount(total.toLong())} 条"
-        footerActionRow.removeAllViews()
-        if (entries.isEmpty()) {
-            val restricted = pinnedDay.isNotEmpty() || (query.isEmpty() && rangeIdx in 0..3)
-            footerLabel.text = when {
-                query.isNotEmpty() -> "没有匹配的记录"
-                pinnedDay.isNotEmpty() -> "${formatDayKey(pinnedDay)} 没有记录"
-                rangeIdx == 0 -> "今天还没有听写记录"
-                else -> "这段时间还没有听写记录"
-            }
-            if (restricted) {
-                footerActionRow.visibility = View.VISIBLE
-                if (rangeIdx != 3) {
-                    footerActionRow.addView(UiKit.pill(activity, "看近 30 天") {
-                        pinnedDay = ""
-                        rangeIdx = 3
-                        rangeSeg.setSelectedIndex(3, animate = true)
-                        loadFirstPage()
-                    })
-                }
-                footerActionRow.addView(
-                    UiKit.pill(activity, "查看全部日期", primary = true) {
-                        pinnedDay = ""
-                        rangeIdx = -1
-                        loadFirstPage()
-                    },
-                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                        if (footerActionRow.childCount > 0) marginStart = activity.px(8)
-                    },
-                )
-            } else {
-                footerActionRow.visibility = View.GONE
-            }
-        } else {
-            footerActionRow.visibility = View.GONE
-            footerLabel.text = if (entries.size < total) {
-                "已显示 ${entries.size} / $total 条，继续下滑加载"
-            } else {
-                "已显示全部 $total 条"
-            }
+        countView.text = "${UiKit.formatCount(total.toLong())} 条"
+        val footerMsg = when {
+            entries.isEmpty() && query.isNotEmpty() -> "没有匹配的记录"
+            entries.isEmpty() && pinnedDay.isNotEmpty() -> "${formatDayKey(pinnedDay)} 没有记录"
+            entries.isEmpty() && rangeIdx == 0 -> "今天还没有听写记录"
+            entries.isEmpty() -> "这段时间还没有听写记录"
+            entries.size < total -> "已显示 ${entries.size} / $total 条，继续下滑加载"
+            else -> "已显示全部 $total 条"
         }
+        val showExpand = entries.isEmpty() && (pinnedDay.isNotEmpty() || (query.isEmpty() && rangeIdx in 0..3))
+        rows.add(Row.Footer(footerMsg, showExpand))
         adapter.notifyDataSetChanged()
+        recycler.post { onContentScrolled() }
+    }
+
+    private fun notifyEntryChanged(entryId: String) {
+        if (entryId.isEmpty()) return
+        val idx = rows.indexOfFirst { it is Row.Item && it.entry.id == entryId }
+        if (idx >= 0) adapter.notifyItemChanged(idx)
     }
 
     // ------------------------------------------------------------------ 日期直达日历 BottomSheet
@@ -563,7 +616,7 @@ class HistoryTab(
             cal.set(p[0].toIntOrNull() ?: cal.get(Calendar.YEAR), (p[1].toIntOrNull() ?: 1) - 1, 1)
         }
         var viewYear = cal.get(Calendar.YEAR)
-        var viewMonth = cal.get(Calendar.MONTH) + 1 // 1..12
+        var viewMonth = cal.get(Calendar.MONTH) + 1
 
         fun draw() {
             host.removeAllViews()
@@ -576,7 +629,7 @@ class HistoryTab(
                     draw()
                 })
                 addView(
-                    UiKit.label(activity, "${viewYear}年${viewMonth}月", UiKit.FS_LABEL, R.color.ink, bold = true).apply {
+                    UiKit.numLabel(activity, "${viewYear} 年 ${viewMonth} 月", UiKit.FS_LABEL, R.color.ink, weight = 600).apply {
                         gravity = Gravity.CENTER
                     },
                     LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
@@ -589,7 +642,6 @@ class HistoryTab(
             }
             host.addView(nav)
 
-            // 星期表头（周一到周日）
             val weekRow = UiKit.row(activity).apply { setPadding(0, 0, 0, activity.px(6)) }
             listOf("一", "二", "三", "四", "五", "六", "日").forEach { w ->
                 weekRow.addView(
@@ -601,7 +653,7 @@ class HistoryTab(
 
             val firstCal = Calendar.getInstance().apply { set(viewYear, viewMonth - 1, 1, 0, 0, 0) }
             val daysInMonth = firstCal.getActualMaximum(Calendar.DAY_OF_MONTH)
-            val startCol = (firstCal.get(Calendar.DAY_OF_WEEK) + 5) % 7 // Mon=0..Sun=6
+            val startCol = (firstCal.get(Calendar.DAY_OF_WEEK) + 5) % 7
             val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
             var dayNum = 1
@@ -627,7 +679,7 @@ class HistoryTab(
                                 else -> null
                             }
                             addView(
-                                UiKit.label(
+                                UiKit.numLabel(
                                     activity,
                                     "$d",
                                     UiKit.FS_HINT,
@@ -637,20 +689,19 @@ class HistoryTab(
                                         isToday -> R.color.ink
                                         else -> R.color.faint
                                     },
-                                    bold = cnt > 0 || isToday || selected,
+                                    weight = if (cnt > 0 || isToday || selected) 600 else 400,
                                 ).apply { gravity = Gravity.CENTER },
                             )
                             if (cnt > 0) {
                                 addView(
-                                    UiKit.label(
+                                    UiKit.numLabel(
                                         activity,
-                                        "${cnt}条",
-                                        11f,
+                                        "$cnt",
+                                        11.5f,
                                         if (selected) R.color.accent_ink else R.color.muted,
+                                        weight = 400,
                                     ).apply { gravity = Gravity.CENTER },
                                 )
-                            }
-                            if (cnt > 0) {
                                 setOnClickListener {
                                     pinnedDay = key
                                     clearTranslation()
@@ -668,7 +719,6 @@ class HistoryTab(
                 host.addView(row)
             }
 
-            // 有记录的跨月快捷跳转标签（方便直达一个月以前甚至去年的月份）
             if (months.size > 1) {
                 host.addView(
                     UiKit.label(activity, "有记录的月份", UiKit.FS_META, R.color.muted).apply {
@@ -705,9 +755,9 @@ class HistoryTab(
                 UiKit.row(activity).apply {
                     gravity = Gravity.END
                     setPadding(0, activity.px(16), 0, 0)
-                    addView(UiKit.pill(activity, "显示全部日期") {
+                    addView(UiKit.pill(activity, "全部日期") {
                         pinnedDay = ""
-                        rangeIdx = -1
+                        rangeIdx = 4
                         clearTranslation()
                         sheet.dismiss()
                         loadFirstPage()
@@ -716,7 +766,6 @@ class HistoryTab(
                         UiKit.pill(activity, "回到今天", primary = true) {
                             pinnedDay = ""
                             rangeIdx = 0
-                            rangeSeg.setSelectedIndex(0, animate = true)
                             clearTranslation()
                             sheet.dismiss()
                             loadFirstPage()
@@ -733,19 +782,19 @@ class HistoryTab(
 
     private fun langByCode(code: String): Lang = LANGUAGES.firstOrNull { it.code == code } ?: LANGUAGES.first()
 
-    private fun toggleTranslation(e: Entry) {
+    private fun toggleTranslation(e: UiEntry) {
         val cur = activeTranslation
         if (cur != null && cur.entryId == e.id) {
             clearTranslation()
-            adapter.notifyDataSetChanged()
             return
         }
         requestTranslation(e, langByCode(store.translateLang))
     }
 
-    private fun requestTranslation(e: Entry, lang: Lang) {
+    private fun requestTranslation(e: UiEntry, lang: Lang) {
         val sourceText = e.body.trim()
         if (sourceText.isEmpty()) return
+        val prevId = activeTranslation?.entryId.orEmpty()
         store.translateLang = lang.code
         val myReq = trSeq.incrementAndGet()
         val bodyHash = sourceText.hashCode()
@@ -756,7 +805,8 @@ class HistoryTab(
             status = "loading",
             reqId = myReq,
         )
-        adapter.notifyDataSetChanged()
+        if (prevId.isNotEmpty() && prevId != e.id) notifyEntryChanged(prevId)
+        notifyEntryChanged(e.id)
 
         val key = store.apiKey
         translateIo.execute {
@@ -769,7 +819,6 @@ class HistoryTab(
             val err = obj.optString("message").ifEmpty { "翻译失败，请重试" }
             activity.runOnUiThread {
                 val now = activeTranslation
-                // 严格防串卡：校验请求编号、记录 ID、内容哈希与目标语言完全一致。
                 if (myReq != trSeq.get() || now == null || now.entryId != e.id || now.bodyHash != bodyHash || now.langCode != lang.code) {
                     return@runOnUiThread
                 }
@@ -778,12 +827,12 @@ class HistoryTab(
                 } else {
                     now.copy(status = "error", text = "", error = err)
                 }
-                adapter.notifyDataSetChanged()
+                notifyEntryChanged(e.id)
             }
         }
     }
 
-    private fun openLanguagePicker(e: Entry, currentCode: String) {
+    private fun openLanguagePicker(e: UiEntry, currentCode: String) {
         BottomSheet(activity, "翻译成") { sheet, body ->
             val listBox = UiKit.column(activity)
             fun render(q: String) {
@@ -823,15 +872,15 @@ class HistoryTab(
                     listBox.addView(row)
                 }
             }
-            body.addView(UiKit.searchBox(activity, "搜索语言（如 日语 / English）") { render(it) }, UiKit.wide(activity, bottom = 10))
+            body.addView(UiKit.searchBox(activity, "搜索语言（如 日语 / English）") { render(it) }.view, UiKit.wide(activity, bottom = 10))
             body.addView(listBox)
             render("")
         }.show()
     }
 
-    // ------------------------------------------------------------------ 收词 BottomSheet（避免整段误入库）
+    // ------------------------------------------------------------------ 收词 BottomSheet
 
-    private fun openCollectWordSheet(e: Entry) {
+    private fun openCollectWordSheet(e: UiEntry) {
         BottomSheet(activity, "收入词典") { sheet, body ->
             body.addView(
                 UiKit.label(activity, "只填写需要记住的专名与易错听法，避免把整句话收进词典。", UiKit.FS_META, R.color.muted),
@@ -852,7 +901,7 @@ class HistoryTab(
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
-                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(activity.px(14), activity.px(10), activity.px(14), activity.px(10))
                 isSingleLine = true
             }
@@ -861,7 +910,7 @@ class HistoryTab(
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
-                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(activity.px(14), activity.px(10), activity.px(14), activity.px(10))
                 isSingleLine = true
             }
@@ -929,22 +978,23 @@ class HistoryTab(
         if (text.isEmpty()) return
         activity.getSystemService(ClipboardManager::class.java)
             .setPrimaryClip(ClipData.newPlainText("山谷", text))
-        when (kind) {
-            0 -> copiedId = markId
-            1 -> copiedRawId = markId
-            else -> copiedTrId = markId
+        val prev = when (kind) {
+            0 -> copiedId.also { copiedId = markId }
+            1 -> copiedRawId.also { copiedRawId = markId }
+            else -> copiedTrId.also { copiedTrId = markId }
         }
-        adapter.notifyDataSetChanged()
+        if (prev.isNotEmpty() && prev != markId) notifyEntryChanged(prev)
+        notifyEntryChanged(markId)
         main.postDelayed({
             when (kind) {
-                0 -> if (copiedId == markId) { copiedId = ""; adapter.notifyDataSetChanged() }
-                1 -> if (copiedRawId == markId) { copiedRawId = ""; adapter.notifyDataSetChanged() }
-                else -> if (copiedTrId == markId) { copiedTrId = ""; adapter.notifyDataSetChanged() }
+                0 -> if (copiedId == markId) { copiedId = ""; notifyEntryChanged(markId) }
+                1 -> if (copiedRawId == markId) { copiedRawId = ""; notifyEntryChanged(markId) }
+                else -> if (copiedTrId == markId) { copiedTrId = ""; notifyEntryChanged(markId) }
             }
         }, 1200L)
     }
 
-    private fun confirmDelete(e: Entry) {
+    private fun confirmDelete(e: UiEntry) {
         BottomSheet.showConfirm(
             activity,
             title = "删除记录？",
@@ -988,19 +1038,19 @@ class HistoryTab(
         return ((cb.timeInMillis - ca.timeInMillis) / 86_400_000L).toInt()
     }
 
-    // ------------------------------------------------------------------ ListView 适配器
+    // ------------------------------------------------------------------ RecyclerView 适配器
 
-    private class EntryHolder(
+    private class HeaderVH(root: LinearLayout, val label: TextView, val count: TextView) : RecyclerView.ViewHolder(root)
+
+    private class FooterVH(root: LinearLayout, val label: TextView, val actionRow: LinearLayout) : RecyclerView.ViewHolder(root)
+
+    private class EntryVH(
+        root: LinearLayout,
         val card: LinearLayout,
-        val timeView: TextView,
-        val srcTag: TextView,
-        val kindView: TextView,
-        val speedTag: TextView,
+        val metaLine: TextView,
         val translateBtn: TextView,
         val copyBtn: TextView,
-        val bodyRow: LinearLayout,
         val bodyView: TextView,
-        val chevronView: TextView,
         val trBox: LinearLayout,
         val trLangBtn: TextView,
         val trCloseBtn: TextView,
@@ -1017,203 +1067,208 @@ class HistoryTab(
         val metaView: TextView,
         val collectBtn: TextView,
         val deleteBtn: TextView,
-    )
+    ) : RecyclerView.ViewHolder(root)
 
-    private inner class HistoryAdapter : BaseAdapter() {
-        override fun getCount(): Int = rows.size
-        override fun getItem(position: Int): Any = rows[position]
-        override fun getItemId(position: Int): Long = position.toLong()
-        override fun getViewTypeCount(): Int = 2
-        override fun getItemViewType(position: Int): Int = if (rows[position] is Row.DayHeader) 0 else 1
+    private inner class HistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        override fun getItemCount(): Int = rows.size
 
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            return when (val row = rows[position]) {
-                is Row.DayHeader -> bindHeader(row, convertView)
-                is Row.Item -> bindEntry(row.entry, convertView)
-            }
+        override fun getItemViewType(position: Int): Int = when (rows[position]) {
+            is Row.DayHeader -> 0
+            is Row.Item -> 1
+            is Row.Footer -> 2
         }
 
-        private fun bindHeader(h: Row.DayHeader, convertView: View?): View {
-            val box = (convertView as? LinearLayout) ?: UiKit.row(activity).apply {
-                setPadding(activity.px(4), activity.px(14), activity.px(4), activity.px(6))
-                addView(UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted, bold = true).apply { tag = "lbl" })
-                addView(UiKit.tag(activity, "").apply {
-                    tag = "cnt"
-                    layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                        marginStart = activity.px(8)
-                    }
-                })
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder = when (viewType) {
+            0 -> {
+                val lbl = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted, bold = true)
+                val cnt = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.faint, weight = 400)
+                val box = UiKit.row(activity).apply {
+                    layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                    setPadding(activity.px(4), activity.px(16), activity.px(4), activity.px(8))
+                    addView(lbl, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(cnt)
+                }
+                HeaderVH(box, lbl, cnt)
+            }
+            2 -> {
+                val lbl = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted).apply { gravity = Gravity.CENTER }
+                val actionRow = UiKit.row(activity).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, activity.px(10), 0, 0)
+                }
+                val box = UiKit.column(activity).apply {
+                    layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    setPadding(activity.px(12), activity.px(18), activity.px(12), activity.px(12))
+                    addView(lbl)
+                    addView(actionRow)
+                }
+                FooterVH(box, lbl, actionRow)
+            }
+            else -> createEntryVH()
+        }
+
+        private fun createEntryVH(): EntryVH {
+            val wrap = UiKit.column(activity).apply {
+                layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                setPadding(0, 0, 0, activity.px(10))
+            }
+            val card = UiKit.card(activity, radiusDp = 16).apply {
+                setPadding(activity.px(15), activity.px(12), activity.px(13), activity.px(13))
+            }
+            // 清爽单行元信息 + 无边框轻操作（告别 6 枚胶囊挤一行）
+            val metaLine = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted, weight = 400).apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val translateBtn = UiKit.textAction(activity, "翻译", R.color.muted)
+            val copyBtn = UiKit.textAction(activity, "复制", R.color.muted)
+            val topRow = UiKit.row(activity).apply {
+                addView(metaLine, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(4) })
+                addView(translateBtn)
+                addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(2) })
+            }
+            card.addView(topRow)
+
+            val bodyView = UiKit.label(activity, "", UiKit.FS_LABEL, R.color.ink).apply {
+                setLineSpacing(0f, 1.38f)
+                setPadding(0, activity.px(6), activity.px(2), 0)
+            }
+            card.addView(bodyView, UiKit.wide(activity))
+
+            val trBox = UiKit.well(activity, radiusDp = 12).apply {
+                setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
+                visibility = View.GONE
+            }
+            val trLangBtn = UiKit.textAction(activity, "英语 ▾", R.color.accent_ink_soft)
+            val trCloseBtn = UiKit.textAction(activity, "收起", R.color.muted)
+            val trHead = UiKit.row(activity).apply {
+                addView(trLangBtn)
                 addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                addView(UiKit.label(activity, "切换日期 ›", UiKit.FS_META, R.color.faint))
+                addView(trCloseBtn)
             }
-            box.findViewWithTag<TextView>("lbl").text = h.label
-            box.findViewWithTag<TextView>("cnt").text = "${h.count} 条"
-            box.setOnClickListener { openDatePicker() }
-            return box
+            trBox.addView(trHead)
+            val trContentView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.ink).apply {
+                setLineSpacing(0f, 1.35f)
+                setPadding(0, activity.px(6), 0, 0)
+            }
+            trBox.addView(trContentView)
+            val trActionRow = UiKit.row(activity).apply { setPadding(0, activity.px(8), 0, 0) }
+            val trCopyBtn = UiKit.pill(activity, "复制译文") {}
+            val trRetryBtn = UiKit.pill(activity, "重试", primary = true) {}
+            trActionRow.addView(trCopyBtn)
+            trActionRow.addView(trRetryBtn)
+            trBox.addView(trActionRow)
+            card.addView(trBox, UiKit.wide(activity, top = 10))
+
+            val detailBox = UiKit.column(activity).apply {
+                setPadding(0, activity.px(10), 0, 0)
+                visibility = View.GONE
+            }
+            detailBox.addView(UiKit.line(activity, startDp = 0))
+            val rawHeaderRow = UiKit.row(activity).apply { setPadding(0, activity.px(8), 0, activity.px(2)) }
+            rawHeaderRow.addView(
+                UiKit.label(activity, "识别原话", UiKit.FS_META, R.color.muted, bold = true),
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
+            )
+            val rawCopyBtn = UiKit.textAction(activity, "复制原话", R.color.accent_ink_soft)
+            rawHeaderRow.addView(rawCopyBtn)
+            val rawView = UiKit.label(activity, "", UiKit.FS_HINT, R.color.ink).apply { setLineSpacing(0f, 1.3f) }
+            val draftLabel = UiKit.label(activity, "词典纠错后", UiKit.FS_META, R.color.muted, bold = true).apply {
+                setPadding(0, activity.px(8), 0, activity.px(2))
+            }
+            val draftView = UiKit.label(activity, "", UiKit.FS_HINT, R.color.ink).apply { setLineSpacing(0f, 1.3f) }
+            val metaView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.faint, weight = 400).apply {
+                setPadding(0, activity.px(8), 0, 0)
+            }
+            val bottomRow = UiKit.row(activity).apply { setPadding(0, activity.px(10), 0, 0) }
+            val collectBtn = UiKit.pill(activity, "收词") {}
+            val deleteBtn = UiKit.pill(activity, "删除", danger = true) {}
+            bottomRow.addView(collectBtn)
+            bottomRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+            bottomRow.addView(deleteBtn)
+
+            detailBox.addView(rawHeaderRow)
+            detailBox.addView(rawView)
+            detailBox.addView(draftLabel)
+            detailBox.addView(draftView)
+            detailBox.addView(metaView)
+            detailBox.addView(bottomRow)
+            card.addView(detailBox)
+            wrap.addView(card)
+
+            return EntryVH(
+                wrap, card, metaLine, translateBtn, copyBtn, bodyView,
+                trBox, trLangBtn, trCloseBtn, trContentView, trActionRow, trCopyBtn, trRetryBtn,
+                detailBox, rawHeaderRow, rawCopyBtn, rawView, draftLabel, draftView, metaView, collectBtn, deleteBtn,
+            )
         }
 
-        private fun bindEntry(e: Entry, convertView: View?): View {
-            val wrap: LinearLayout
-            val h: EntryHolder
-            if (convertView != null && convertView.tag is EntryHolder) {
-                wrap = convertView as LinearLayout
-                h = convertView.tag as EntryHolder
-            } else {
-                wrap = UiKit.column(activity).apply { setPadding(0, 0, 0, activity.px(8)) }
-                val card = UiKit.card(activity, radiusDp = 16).apply {
-                    setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
+        override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
+            when (val row = rows[position]) {
+                is Row.DayHeader -> {
+                    val vh = holder as HeaderVH
+                    vh.label.text = row.label
+                    vh.count.text = "${row.count} 条"
                 }
-                val topRow = UiKit.row(activity)
-                val leftMeta = UiKit.row(activity)
-                val srcTag = UiKit.tag(activity, "")
-                val timeView = UiKit.label(activity, "", UiKit.FS_META, R.color.muted).apply {
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
+                is Row.Footer -> {
+                    val vh = holder as FooterVH
+                    vh.label.text = row.message
+                    vh.actionRow.removeAllViews()
+                    if (row.showQuickExpand) {
+                        vh.actionRow.visibility = View.VISIBLE
+                        if (rangeIdx != 3) {
+                            vh.actionRow.addView(UiKit.pill(activity, "近 30 天") {
+                                pinnedDay = ""
+                                rangeIdx = 3
+                                loadFirstPage()
+                            })
+                        }
+                        vh.actionRow.addView(
+                            UiKit.pill(activity, "查看全部", primary = true) {
+                                pinnedDay = ""
+                                rangeIdx = 4
+                                loadFirstPage()
+                            },
+                            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                                if (vh.actionRow.childCount > 0) marginStart = activity.px(8)
+                            },
+                        )
+                    } else {
+                        vh.actionRow.visibility = View.GONE
+                    }
                 }
-                val speedTag = UiKit.tag(activity, "")
-                val kindView = UiKit.label(activity, "", UiKit.FS_META, R.color.faint).apply {
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val translateBtn = UiKit.label(activity, "翻译", UiKit.FS_META, R.color.accent_ink_soft, bold = true).apply {
-                    maxLines = 1
-                    setPadding(activity.px(8), activity.px(4), activity.px(8), activity.px(4))
-                    background = UiKit.ripple(activity, R.color.accent_soft, radiusDp = 10)
-                }
-                val copyBtn = UiKit.label(activity, "复制", UiKit.FS_META, R.color.muted, bold = true).apply {
-                    maxLines = 1
-                    setPadding(activity.px(8), activity.px(4), activity.px(4), activity.px(4))
-                }
-                leftMeta.addView(srcTag)
-                leftMeta.addView(timeView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) })
-                leftMeta.addView(speedTag, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) })
-                leftMeta.addView(kindView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(6) })
-                topRow.addView(leftMeta, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(4) })
-                topRow.addView(translateBtn)
-                topRow.addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(4) })
-                card.addView(topRow)
-
-                val bodyRow = UiKit.row(activity).apply {
-                    gravity = Gravity.TOP
-                    setPadding(0, activity.px(8), 0, 0)
-                }
-                val bodyView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.ink).apply {
-                    setLineSpacing(0f, 1.28f)
-                }
-                val chevronView = UiKit.label(activity, "›", 17f, R.color.faint, bold = true).apply {
-                    setPadding(activity.px(8), activity.px(1), 0, 0)
-                }
-                bodyRow.addView(bodyView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                bodyRow.addView(chevronView)
-                card.addView(bodyRow)
-
-                // 原位卡片译文区
-                val trBox = UiKit.well(activity, radiusDp = 12).apply {
-                    setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
-                    visibility = View.GONE
-                }
-                val trHead = UiKit.row(activity)
-                val trLangBtn = UiKit.label(activity, "英语 ▾", UiKit.FS_META, R.color.accent_ink_soft, bold = true).apply {
-                    setPadding(activity.px(8), activity.px(3), activity.px(8), activity.px(3))
-                    background = UiKit.ripple(activity, R.color.accent_soft, radiusDp = 10)
-                }
-                val trCloseBtn = UiKit.label(activity, "收起", UiKit.FS_META, R.color.muted).apply {
-                    setPadding(activity.px(8), activity.px(3), activity.px(4), activity.px(3))
-                }
-                trHead.addView(trLangBtn)
-                trHead.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                trHead.addView(trCloseBtn)
-                trBox.addView(trHead)
-
-                val trContentView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.ink).apply {
-                    setLineSpacing(0f, 1.28f)
-                    setPadding(0, activity.px(8), 0, 0)
-                }
-                trBox.addView(trContentView)
-
-                val trActionRow = UiKit.row(activity).apply {
-                    setPadding(0, activity.px(8), 0, 0)
-                }
-                val trCopyBtn = UiKit.pill(activity, "复制译文") {}
-                val trRetryBtn = UiKit.pill(activity, "重试", primary = true) {}
-                trActionRow.addView(trCopyBtn)
-                trActionRow.addView(trRetryBtn)
-                trBox.addView(trActionRow)
-                card.addView(trBox, UiKit.wide(activity, top = 10))
-
-                // 展开详情区
-                val detailBox = UiKit.column(activity).apply { setPadding(0, activity.px(10), 0, 0) }
-                detailBox.addView(UiKit.line(activity, startDp = 0))
-                val rawHeaderRow = UiKit.row(activity).apply { setPadding(0, activity.px(8), 0, activity.px(2)) }
-                rawHeaderRow.addView(
-                    UiKit.label(activity, "识别原话", UiKit.FS_META, R.color.muted, bold = true),
-                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
-                )
-                val rawCopyBtn = UiKit.label(activity, "复制原话", UiKit.FS_META, R.color.accent_ink_soft, bold = true).apply {
-                    setPadding(activity.px(8), activity.px(2), activity.px(2), activity.px(2))
-                }
-                rawHeaderRow.addView(rawCopyBtn)
-                val rawView = UiKit.label(activity, "", UiKit.FS_HINT, R.color.ink).apply { setLineSpacing(0f, 1.22f) }
-                val draftLabel = UiKit.label(activity, "词典纠错后", UiKit.FS_META, R.color.muted, bold = true).apply {
-                    setPadding(0, activity.px(8), 0, activity.px(2))
-                }
-                val draftView = UiKit.label(activity, "", UiKit.FS_HINT, R.color.ink).apply { setLineSpacing(0f, 1.22f) }
-                val metaView = UiKit.label(activity, "", UiKit.FS_META, R.color.faint).apply {
-                    setPadding(0, activity.px(8), 0, 0)
-                }
-                val bottomRow = UiKit.row(activity).apply { setPadding(0, activity.px(10), 0, 0) }
-                val collectBtn = UiKit.pill(activity, "收词") {}
-                val deleteBtn = UiKit.pill(activity, "删除", danger = true) {}
-                bottomRow.addView(collectBtn)
-                bottomRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                bottomRow.addView(deleteBtn)
-
-                detailBox.addView(rawHeaderRow)
-                detailBox.addView(rawView)
-                detailBox.addView(draftLabel)
-                detailBox.addView(draftView)
-                detailBox.addView(metaView)
-                detailBox.addView(bottomRow)
-                card.addView(detailBox)
-                wrap.addView(card)
-
-                h = EntryHolder(
-                    card, timeView, srcTag, kindView, speedTag, translateBtn, copyBtn,
-                    bodyRow, bodyView, chevronView,
-                    trBox, trLangBtn, trCloseBtn, trContentView, trActionRow, trCopyBtn, trRetryBtn,
-                    detailBox, rawHeaderRow, rawCopyBtn, rawView, draftLabel, draftView, metaView, collectBtn, deleteBtn,
-                )
-                wrap.tag = h
+                is Row.Item -> bindEntry(holder as EntryVH, row.entry)
             }
+        }
 
+        private fun bindEntry(h: EntryVH, e: UiEntry) {
             val expanded = expandedId == e.id
             val rawMatch = query.isNotEmpty() && !e.body.lowercase().contains(query.lowercase())
             val tr = activeTranslation?.takeIf { it.entryId == e.id }
 
-            val clock = SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(e.started))
-            val dur = "${e.ms / 60_000}:${String.format(Locale.US, "%02d", (e.ms / 1000) % 60)}"
-            h.timeView.text = "$clock · $dur"
-
+            // 拼接单行安静元信息：21:02 · 0:16 · 手机 · 5.1s（去绿噪，仅用柔和明度区分来源）
+            val sb = SpannableStringBuilder()
+            sb.append(e.clockStr).append(" · ").append(e.durStr).append(" · ")
+            val srcStart = sb.length
             val isPhone = e.source == "phone"
-            h.srcTag.text = if (isPhone) "手机" else "电脑"
-            h.srcTag.setTextColor(activity.getColor(if (isPhone) R.color.accent_ink_soft else R.color.muted))
-            (h.srcTag.background as? android.graphics.drawable.GradientDrawable)?.setColor(
-                activity.getColor(if (isPhone) R.color.accent_soft else R.color.inset),
-            )
-            h.kindView.text = if (e.kind == "faithful") "原话" else "整理"
-
-            val meta = runCatching { if (e.metaJson.isNotEmpty()) JSONObject(e.metaJson) else null }.getOrNull()
-            val totalMs = meta?.optLong("total_ms", 0L) ?: 0L
-            if (totalMs in 1..120_000) {
-                h.speedTag.text = String.format(Locale.US, "%.1fs", totalMs / 1000.0)
-                h.speedTag.visibility = View.VISIBLE
-            } else {
-                h.speedTag.visibility = View.GONE
+            sb.append(if (isPhone) "手机" else "电脑")
+            if (isPhone) {
+                sb.setSpan(
+                    ForegroundColorSpan(activity.getColor(R.color.ink)),
+                    srcStart,
+                    sb.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
             }
+            if (e.totalSecStr.isNotEmpty()) sb.append(" · ").append(e.totalSecStr)
+            if (e.kind == "faithful") sb.append(" · 原话")
+            h.metaLine.text = sb
 
             h.translateBtn.text = if (tr != null) "收起" else "翻译"
+            h.translateBtn.setTextColor(activity.getColor(if (tr != null) R.color.accent_ink_soft else R.color.muted))
             h.copyBtn.text = if (copiedId == e.id) "已复制" else "复制"
-            h.chevronView.text = if (expanded) "⌄" else "›"
+            h.copyBtn.setTextColor(activity.getColor(if (copiedId == e.id) R.color.accent_ink_soft else R.color.muted))
 
             h.bodyView.text = if (e.body.isEmpty()) "（无文字）" else UiKit.highlight(activity, e.body, query)
             h.bodyView.maxLines = if (expanded) Int.MAX_VALUE else 4
@@ -1221,25 +1276,24 @@ class HistoryTab(
 
             h.translateBtn.setOnClickListener { toggleTranslation(e) }
             h.copyBtn.setOnClickListener { copyText(e.body, e.id, 0) }
-            h.bodyRow.setOnClickListener {
+            h.card.setOnClickListener {
+                val prev = expandedId
                 expandedId = if (expanded) "" else e.id
-                notifyDataSetChanged()
+                if (prev.isNotEmpty() && prev != e.id) notifyEntryChanged(prev)
+                notifyEntryChanged(e.id)
+                onBackStateChanged()
             }
             h.card.setOnLongClickListener {
                 confirmDelete(e)
                 true
             }
 
-            // 绑定卡片内译文区
             if (tr != null) {
                 h.trBox.visibility = View.VISIBLE
                 val lang = langByCode(tr.langCode)
                 h.trLangBtn.text = "${lang.zh} ▾"
                 h.trLangBtn.setOnClickListener { openLanguagePicker(e, tr.langCode) }
-                h.trCloseBtn.setOnClickListener {
-                    clearTranslation()
-                    notifyDataSetChanged()
-                }
+                h.trCloseBtn.setOnClickListener { clearTranslation() }
                 when (tr.status) {
                     "loading" -> {
                         h.trContentView.text = "翻译中…"
@@ -1270,38 +1324,20 @@ class HistoryTab(
 
             if (expanded || rawMatch) {
                 h.detailBox.visibility = View.VISIBLE
-                val showRaw = e.raw.isNotBlank() && stripPunct(e.raw) != stripPunct(e.body)
-                h.rawHeaderRow.visibility = if (showRaw) View.VISIBLE else View.GONE
-                h.rawView.visibility = if (showRaw) View.VISIBLE else View.GONE
+                h.rawHeaderRow.visibility = if (e.showRawDiff) View.VISIBLE else View.GONE
+                h.rawView.visibility = if (e.showRawDiff) View.VISIBLE else View.GONE
                 h.rawView.text = UiKit.highlight(activity, e.raw, query)
                 h.rawCopyBtn.text = if (copiedRawId == e.id) "已复制" else "复制原话"
                 h.rawCopyBtn.setOnClickListener { copyText(e.raw, e.id, 1) }
 
-                val showDraft = expanded && e.draft.isNotBlank() &&
-                    stripPunct(e.draft) != stripPunct(e.raw) && stripPunct(e.draft) != stripPunct(e.body)
+                val showDraft = expanded && e.showDraftDiff
                 h.draftLabel.visibility = if (showDraft) View.VISIBLE else View.GONE
                 h.draftView.visibility = if (showDraft) View.VISIBLE else View.GONE
                 h.draftView.text = UiKit.highlight(activity, e.draft, query)
 
                 if (expanded) {
-                    val metaParts = buildList {
-                        val app = meta?.optString("focus_app").orEmpty()
-                        if (app.isNotEmpty()) add(app)
-                        val asrMs = meta?.optLong("asr_ms", 0L) ?: 0L
-                        val polishMs = meta?.optLong("polish_ms", 0L) ?: 0L
-                        if (asrMs > 0 || polishMs > 0) {
-                            add("识别 ${String.format(Locale.US, "%.1fs", asrMs / 1000.0)} · 整理 ${String.format(Locale.US, "%.1fs", polishMs / 1000.0)}")
-                        }
-                        val sc = meta?.optInt("screen_chars", 0) ?: 0
-                        if (sc > 0) add("屏幕 $sc 字")
-                        val usage = meta?.optJSONObject("deep_usage")
-                        if (usage != null) {
-                            val cost = usage.optDouble("cost_yuan", -1.0)
-                            if (cost >= 0.0) add("约 ${UiKit.formatYuan(cost)}")
-                        }
-                    }
-                    h.metaView.text = metaParts.joinToString(" · ")
-                    h.metaView.visibility = if (metaParts.isNotEmpty()) View.VISIBLE else View.GONE
+                    h.metaView.text = e.metaSummary
+                    h.metaView.visibility = if (e.metaSummary.isNotEmpty()) View.VISIBLE else View.GONE
                     h.collectBtn.visibility = View.VISIBLE
                     h.deleteBtn.visibility = View.VISIBLE
                     h.collectBtn.setOnClickListener { openCollectWordSheet(e) }
@@ -1314,7 +1350,6 @@ class HistoryTab(
             } else {
                 h.detailBox.visibility = View.GONE
             }
-            return wrap
         }
     }
 

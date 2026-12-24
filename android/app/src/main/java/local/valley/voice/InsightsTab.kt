@@ -7,8 +7,11 @@ import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.Typeface
-import android.util.TypedValue
+import android.graphics.drawable.GradientDrawable
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.AbsoluteSizeSpan
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -24,29 +27,51 @@ import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.round
 
-/** 洞察页：4 个核心指标 + 全年热力图 + 近 30 天字数 + DeepSeek 花费；统计全由 valley-store 算出，这里只负责画。 */
+/**
+ * 洞察页（原生安卓 M3 重构）：
+ * - 全指标开启 `tnum` 等宽齐线数字；「8 小时 37 分」用主数字 26sp + 柔和单位 13.5sp 与相邻卡片视觉基线齐平；
+ * - 去除卡片内教学灰字（如「终稿字数 ÷ 录音时长」「点按或拖动方格查看当天字数」），默认展示最近真实活跃日数据；
+ * - 热力图与柱状图横滑时干净锁住外层 `ViewPager2`，避免手势误切页。
+ */
 class InsightsTab(
     private val activity: Activity,
     private val io: ExecutorService,
     private val onRestartModel: (Boolean) -> Unit,
+    private val onContentScrolled: () -> Unit = {},
 ) {
     private val reqSeq = AtomicLong(0)
     private var scope = "all"
+    private lateinit var pageView: LinearLayout
     private lateinit var setupBox: LinearLayout
     private lateinit var streakTag: TextView
     private lateinit var bodyBox: LinearLayout
 
     val root: View = buildView()
 
+    fun setBottomInset(insetPx: Int) {
+        if (::pageView.isInitialized) {
+            pageView.setPadding(
+                activity.px(16),
+                activity.px(10),
+                activity.px(16),
+                activity.px(UiKit.LIST_BOTTOM_PAD_DP) + insetPx,
+            )
+        }
+    }
+
     private fun buildView(): View {
         val page = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(UiKit.DOCK_CLEARANCE_DP))
+            setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(UiKit.LIST_BOTTOM_PAD_DP))
         }
+        pageView = page
         val header = UiKit.row(activity).apply {
-            addView(UiKit.label(activity, "洞察", UiKit.FS_DISPLAY, R.color.ink, bold = true))
+            minimumHeight = activity.px(44)
+            addView(UiKit.label(activity, "洞察", UiKit.FS_TITLE, R.color.ink, bold = true))
             streakTag = UiKit.tag(activity, "", R.color.accent_soft, R.color.accent_ink_soft).apply {
                 visibility = View.GONE
             }
@@ -68,11 +93,13 @@ class InsightsTab(
         setupBox = UiKit.column(activity)
         page.addView(setupBox)
         bodyBox = UiKit.column(activity)
-        page.addView(bodyBox, UiKit.wide(activity, top = 14))
+        page.addView(bodyBox, UiKit.wide(activity, top = 12))
 
         return ScrollView(activity).apply {
             isFillViewport = true
             clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            setOnScrollChangeListener { _, _, _, _, _ -> onContentScrolled() }
             addView(page)
         }
     }
@@ -164,7 +191,9 @@ class InsightsTab(
             }
         }
 
-        // 1. 4 张核心数字卡（2×2）
+        val avgPerTurn = if (totalCount > 0) round(totalChars.toDouble() / totalCount).toLong() else 0L
+
+        // 1. 4 张核心数字卡（2×2，等宽数字齐线基线）
         val row1 = UiKit.row(activity).apply {
             addView(
                 kpiCard(
@@ -178,7 +207,7 @@ class InsightsTab(
             addView(
                 kpiCard(
                     "总口述时长",
-                    UiKit.formatDuration(totalMs),
+                    styledDuration(totalMs),
                     if (todayMs > 0) "今日 ${UiKit.formatDuration(todayMs)}" else "山谷历史累计",
                     brand = false,
                 ),
@@ -187,7 +216,12 @@ class InsightsTab(
         }
         val row2 = UiKit.row(activity).apply {
             addView(
-                kpiCard("每分钟字数", UiKit.formatCount(wpm), "终稿字数 ÷ 录音时长", brand = false),
+                kpiCard(
+                    "每分钟字数",
+                    UiKit.formatCount(wpm),
+                    if (avgPerTurn > 0) "均次 ${UiKit.formatCount(avgPerTurn)} 字" else "按录音时长",
+                    brand = false,
+                ),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = activity.px(10) },
             )
             val srcNote = when (scope) {
@@ -208,8 +242,8 @@ class InsightsTab(
         bodyBox.addView(row1)
         bodyBox.addView(row2, UiKit.wide(activity, top = 10))
 
-        // 2. 全年活跃热力图
-        bodyBox.addView(buildHeatmapCard(dayMap, todayStr, activeYear, streakCur, streakBest), UiKit.wide(activity, top = 12))
+        // 2. 活跃热力图
+        bodyBox.addView(buildHeatmapCard(dayMap, todayStr, activeYear, streakBest), UiKit.wide(activity, top = 12))
 
         // 3. 近 30 天口述字数
         val last30 = buildLast30(dayMap, todayStr)
@@ -220,43 +254,72 @@ class InsightsTab(
             buildSpendCard(last30, dayMap, todayStr, totalCost, totalApiCalls, totalPrompt, totalHit, totalCompletion),
             UiKit.wide(activity, top = 12),
         )
+        bodyBox.post { onContentScrolled() }
     }
 
-    private fun kpiCard(title: String, value: String, meta: String, brand: Boolean): View =
-        UiKit.card(activity).apply {
-            setPadding(activity.px(14), activity.px(14), activity.px(14), activity.px(14))
-            addView(UiKit.label(activity, title, UiKit.FS_HINT, R.color.muted))
+    /** 把「8 小时 37 分」拆成 26sp 主数值 + 13.5sp 柔和单位，与旁边 26sp 数字卡完全齐平。 */
+    private fun styledDuration(ms: Long): CharSequence {
+        val min = round(ms / 60_000.0).toLong()
+        val unitColor = activity.getColor(R.color.muted)
+        val unitSize = (13.5f * activity.resources.displayMetrics.scaledDensity).toInt()
+        val sb = SpannableStringBuilder()
+        fun addUnit(u: String) {
+            val s = sb.length
+            sb.append(u)
+            sb.setSpan(AbsoluteSizeSpan(unitSize, false), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(ForegroundColorSpan(unitColor), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        if (min < 60) {
+            sb.append("$min")
+            addUnit(" 分")
+        } else {
+            sb.append("${min / 60}")
+            addUnit(" 时 ")
+            sb.append("${min % 60}")
+            addUnit(" 分")
+        }
+        return sb
+    }
+
+    private fun kpiCard(title: String, value: CharSequence, meta: String, brand: Boolean): View =
+        UiKit.card(activity, radiusDp = 18).apply {
+            setPadding(activity.px(15), activity.px(14), activity.px(15), activity.px(14))
+            addView(UiKit.label(activity, title, UiKit.FS_META, R.color.muted, bold = false))
             addView(
-                UiKit.label(activity, value, UiKit.FS_DISPLAY, if (brand) R.color.accent_ink_soft else R.color.ink, bold = true)
-                    .apply {
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(0, activity.px(4), 0, activity.px(2))
-                        maxLines = 1
-                        setAutoSizeTextTypeUniformWithConfiguration(15, 26, 1, TypedValue.COMPLEX_UNIT_SP)
-                    },
-                LinearLayout.LayoutParams(MATCH_PARENT, activity.px(48)),
+                UiKit.numLabel(activity, "", UiKit.FS_DISPLAY, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 700).apply {
+                    text = value
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    setPadding(0, activity.px(6), 0, activity.px(4))
+                },
+                LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
             )
-            addView(UiKit.label(activity, meta, UiKit.FS_META, R.color.faint))
+            addView(UiKit.numLabel(activity, meta, UiKit.FS_META, R.color.faint, weight = 400))
         }
 
     private fun buildHeatmapCard(
         dayMap: Map<String, DayRec>,
         todayStr: String,
         activeYear: Long,
-        streakCur: Long,
         streakBest: Long,
     ): View {
-        val card = UiKit.card(activity).apply {
+        val card = UiKit.card(activity, radiusDp = 18).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val top = UiKit.row(activity).apply {
             addView(UiKit.label(activity, "活跃", UiKit.FS_SECTION, R.color.ink, bold = true))
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(UiKit.label(activity, "近一年 $activeYear 天 · 最长 $streakBest 天", UiKit.FS_META, R.color.muted))
+            addView(UiKit.numLabel(activity, "近一年 $activeYear 天 · 最长 $streakBest 天", UiKit.FS_META, R.color.muted, weight = 400))
         }
         card.addView(top)
 
-        val detail = UiKit.label(activity, "点按或拖动方格查看当天字数", UiKit.FS_META, R.color.muted).apply {
+        val latest = dayMap.values.filter { it.count > 0 }.maxByOrNull { it.day }
+        val initDetail = if (latest != null) {
+            "${latest.day.replace('-', '/')} · ${UiKit.formatCount(latest.chars)} 字 · ${UiKit.formatCount(latest.count)} 次"
+        } else {
+            "暂无听写记录"
+        }
+        val detail = UiKit.numLabel(activity, initDetail, UiKit.FS_META, R.color.muted, weight = 400).apply {
             setPadding(0, activity.px(8), 0, 0)
         }
 
@@ -269,15 +332,15 @@ class InsightsTab(
         }
         val weekAxis = object : View(activity) {
             private val d = resources.displayMetrics.density
-            private val cellPx = 11f * d
+            private val cellPx = 12f * d
             private val gapPx = 3f * d
             private val topPad = 18f * d
             private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 11f * resources.displayMetrics.scaledDensity
+                textSize = 11.5f * resources.displayMetrics.scaledDensity
                 color = activity.getColor(R.color.faint)
             }
             override fun onMeasure(w: Int, h: Int) {
-                setMeasuredDimension(ceil(18 * d).toInt(), ceil(topPad + 7 * (cellPx + gapPx) + 4 * d).toInt())
+                setMeasuredDimension(ceil(20 * d).toInt(), ceil(topPad + 7 * (cellPx + gapPx) + 4 * d).toInt())
             }
             override fun onDraw(c: Canvas) {
                 val labels = arrayOf("一", "", "三", "", "五", "", "日")
@@ -289,8 +352,13 @@ class InsightsTab(
         }
         val scroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             addView(heatmap)
             post { fullScroll(View.FOCUS_RIGHT) }
+            setOnTouchListener { v, e ->
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) v.parent?.requestDisallowInterceptTouchEvent(true)
+                false
+            }
         }
         val heatRow = UiKit.row(activity).apply {
             gravity = Gravity.TOP
@@ -298,32 +366,30 @@ class InsightsTab(
             addView(scroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         card.addView(heatRow, UiKit.wide(activity, top = 10))
-        card.addView(detail)
 
-        // 图例
-        val legend = UiKit.row(activity).apply {
-            setPadding(0, activity.px(6), 0, 0)
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            addView(UiKit.label(activity, "更少", UiKit.FS_META, R.color.faint))
+        val footer = UiKit.row(activity).apply {
+            setPadding(0, activity.px(8), 0, 0)
+            addView(detail, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(UiKit.label(activity, "少", UiKit.FS_META, R.color.faint))
             val shades = floatArrayOf(0f, 0.26f, 0.48f, 0.74f, 1f)
-            val base = activity.getColor(R.color.inset)
+            val base = activity.getColor(R.color.surface_high)
             val accent = activity.getColor(R.color.accent)
             for (p in shades) {
                 val box = View(activity).apply {
-                    background = android.graphics.drawable.GradientDrawable().apply {
+                    background = GradientDrawable().apply {
                         cornerRadius = activity.px(3).toFloat()
                         setColor(if (p == 0f) base else mix(base, accent, p))
                     }
                 }
-                addView(box, LinearLayout.LayoutParams(activity.px(11), activity.px(11)).apply {
-                    marginStart = activity.px(4)
+                addView(box, LinearLayout.LayoutParams(activity.px(10), activity.px(10)).apply {
+                    marginStart = activity.px(3)
                 })
             }
-            addView(UiKit.label(activity, "更多", UiKit.FS_META, R.color.faint).apply {
+            addView(UiKit.label(activity, "多", UiKit.FS_META, R.color.faint).apply {
                 setPadding(activity.px(4), 0, 0, 0)
             })
         }
-        card.addView(legend)
+        card.addView(footer)
         return card
     }
 
@@ -361,7 +427,7 @@ class InsightsTab(
         }
         val avg = if (active > 0) sum / active else 0L
 
-        val card = UiKit.card(activity).apply {
+        val card = UiKit.card(activity, radiusDp = 18).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val head = UiKit.row(activity).apply {
@@ -373,11 +439,12 @@ class InsightsTab(
         }
         card.addView(head)
 
-        val detail = UiKit.label(
+        val detail = UiKit.numLabel(
             activity,
-            "近 30 天共活跃 $active 天 · 滑动或点按柱条查看明细",
+            "近 30 天共活跃 $active 天",
             UiKit.FS_META,
             R.color.muted,
+            weight = 400,
         ).apply { setPadding(0, activity.px(6), 0, 0) }
 
         val values = slots.map { (it.rec?.chars ?: 0L).toDouble() }
@@ -424,7 +491,7 @@ class InsightsTab(
         }
         val hitRate = if (totalPrompt > 0) ((totalHit * 100.0) / totalPrompt).toInt().coerceIn(0, 100) else 0
 
-        val card = UiKit.card(activity).apply {
+        val card = UiKit.card(activity, radiusDp = 18).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val head = UiKit.row(activity).apply {
@@ -444,11 +511,12 @@ class InsightsTab(
             return card
         }
 
-        val detail = UiKit.label(
+        val detail = UiKit.numLabel(
             activity,
             "${UiKit.formatCount(totalApiCalls)} 次整理 · 输入 ${UiKit.formatCount(totalPrompt)} / 输出 ${UiKit.formatCount(totalCompletion)} token",
             UiKit.FS_META,
             R.color.muted,
+            weight = 400,
         ).apply { setPadding(0, activity.px(6), 0, 0) }
 
         val chart = BarChartView(
@@ -482,7 +550,7 @@ class InsightsTab(
             setPadding(activity.px(10), activity.px(10), activity.px(10), activity.px(10))
             addView(UiKit.label(activity, labelText, UiKit.FS_META, R.color.muted))
             addView(
-                UiKit.label(activity, valueText, UiKit.FS_LABEL, if (brand) R.color.accent_ink_soft else R.color.ink, bold = true)
+                UiKit.numLabel(activity, valueText, UiKit.FS_LABEL, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 600)
                     .apply {
                         setPadding(0, activity.px(4), 0, 0)
                         maxLines = 1
@@ -510,8 +578,6 @@ class InsightsTab(
 
     private data class HeatCell(val key: String, val label: String, val month: Int, val future: Boolean)
 
-    // ------------------------------------------------------------------ 自定义热力图（53 周 × 7 天）
-
     @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
     private inner class HeatmapView(
         context: Context,
@@ -521,7 +587,7 @@ class InsightsTab(
     ) : View(context) {
         private val weeks = 53
         private val d = resources.displayMetrics.density
-        private val cellPx = 11f * d
+        private val cellPx = 12f * d
         private val gapPx = 3f * d
         private val leftPad = 4f * d
         private val topPad = 18f * d
@@ -532,12 +598,13 @@ class InsightsTab(
             color = context.getColor(R.color.ink)
         }
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 11f * resources.displayMetrics.scaledDensity
+            textSize = 11.5f * resources.displayMetrics.scaledDensity
             color = context.getColor(R.color.faint)
+            fontFeatureSettings = "tnum"
         }
         private val rect = RectF()
         private val shades = floatArrayOf(0f, 0.26f, 0.48f, 0.74f, 1f)
-        private val baseColor = context.getColor(R.color.inset)
+        private val baseColor = context.getColor(R.color.surface_high)
         private val accentColor = context.getColor(R.color.accent)
 
         private val cells: List<HeatCell>
@@ -596,7 +663,7 @@ class InsightsTab(
             for ((col, lbl) in months) {
                 c.drawText(lbl, leftPad + col * step, topPad - 5 * d, textPaint)
             }
-            val radius = 2.6f * d
+            val radius = 2.8f * d
             cells.forEachIndexed { idx, cell ->
                 if (cell.future) return@forEachIndexed
                 val col = idx / 7
@@ -641,16 +708,13 @@ class InsightsTab(
                     pickAt(e.x, e.y)
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = kotlin.math.abs(e.x - downX)
-                    val dy = kotlin.math.abs(e.y - downY)
-                    // 纵向或斜向移动立刻进入连续滑查并锁住外层滚动；纯横向滑动留给外层横滑看全年。
+                    val dx = abs(e.x - downX)
+                    val dy = abs(e.y - downY)
                     if (!scrubbing && dy > 6 * d && dy >= dx * 0.6f) {
                         scrubbing = true
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
-                    if (scrubbing) {
-                        pickAt(e.x, e.y)
-                    }
+                    if (scrubbing) pickAt(e.x, e.y)
                 }
                 MotionEvent.ACTION_UP -> {
                     pickAt(e.x, e.y)
@@ -665,8 +729,6 @@ class InsightsTab(
             return true
         }
     }
-
-    // ------------------------------------------------------------------ 近 30 天柱状图
 
     @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
     private class BarChartView(
@@ -691,7 +753,7 @@ class InsightsTab(
         private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = 11.5f * resources.displayMetrics.scaledDensity
             color = context.getColor(R.color.faint)
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            fontFeatureSettings = "tnum"
         }
         private val maxVal = values.maxOrNull() ?: 0.0
         private var selected = -1
@@ -699,7 +761,7 @@ class InsightsTab(
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
-            val h = (140 * d).toInt()
+            val h = (136 * d).toInt()
             setMeasuredDimension(w, resolveSize(h, heightMeasureSpec))
         }
 
@@ -716,7 +778,7 @@ class InsightsTab(
             val n = values.size.coerceAtLeast(1)
             val gap = 2.5f * d
             val barW = max(2f, (w - gap * (n - 1)) / n)
-            val normalColor = mix(context.getColor(R.color.card), context.getColor(R.color.accent), 0.82f)
+            val normalColor = mix(context.getColor(R.color.card), context.getColor(R.color.accent), 0.85f)
             val activeColor = context.getColor(R.color.accent_ink_soft)
 
             values.forEachIndexed { i, v ->
@@ -746,6 +808,7 @@ class InsightsTab(
                     }
                     if (e.actionMasked == MotionEvent.ACTION_DOWN) parent?.requestDisallowInterceptTouchEvent(true)
                 }
+                MotionEvent.ACTION_CANCEL -> parent?.requestDisallowInterceptTouchEvent(false)
             }
             return true
         }

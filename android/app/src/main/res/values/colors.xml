@@ -1,27 +1,32 @@
-<!-- 数值和桌面端 app/src/styles.css 的浅色一致。 -->
+<!-- 浅色「晨雾青谷」· 与桌面版 styles.css 统一 -->
 <resources>
     <color name="canvas">#F3F6F4</color>
+    <color name="surface_low">#ECF1EE</color>
     <color name="card">#FFFFFF</color>
-    <color name="inset">#E9EFEC</color>
+    <color name="surface_high">#E5ECE8</color>
+    <color name="inset">#E6EDE9</color>
     <color name="thumb">#FFFFFF</color>
     <color name="ink">#17231F</color>
-    <color name="muted">#5C6E67</color>
-    <color name="faint">#869891</color>
+    <color name="muted">#586A63</color>
+    <color name="faint">#7F9089</color>
     <color name="line">#14142E26</color>
+    <color name="outline">#24142E26</color>
     <color name="accent">#2C8A68</color>
     <color name="accent_ink">#FFFFFF</color>
-    <color name="accent_soft">#1E2C8A68</color>
-    <color name="accent_ink_soft">#1E6B4F</color>
+    <color name="accent_soft">#1C2C8A68</color>
+    <color name="accent_ink_soft">#237356</color>
     <color name="amber_soft">#22D97706</color>
     <color name="amber_ink">#9A5B06</color>
     <color name="danger">#C43D58</color>
     <color name="danger_soft">#1CC43D58</color>
-    <color name="bar_bg">#F8FAF9</color>
-    <color name="dock_bg">#F0FFFFFF</color>
-    <color name="dock_stroke">#1A142E26</color>
-    <color name="dock_thumb">#DAEDE4</color>
-    <color name="dock_shadow">#1A1A4431</color>
-    <color name="mark_bg">#DAEDE4</color>
+    <color name="bar_bg">#F3F6F4</color>
+    <color name="dock_glass_tint">#CCF6FAF8</color>
+    <color name="dock_glass_rim">#1A142E26</color>
+    <color name="dock_thumb_fill">#EBFFFFFF</color>
+    <color name="dock_thumb_rim">#18142E26</color>
+    <color name="dock_scrim">#B3F3F6F4</color>
+    <color name="mark_bg">#D6EBE1</color>
+    <color name="sheet_bg">#FFFFFF</color>
     <color name="sheet_scrim">#52000000</color>
     <color name="mark_gap">#1C2124</color>
     <color name="icon_ground">#1C2124</color>

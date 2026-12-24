@@ -47,6 +47,25 @@ class SegmentStopsTest {
         }
     }
 
+    @Test
+    fun alightGlassLensAndRubberMathMatchesDesktop() {
+        // 4 等宽 90dp 项 + 4dp pad = 368dp 轨道，高 58dp（滑块高 50dp）
+        val first = AlightGlass.liftRect(4.0, 90.0, 4.0, 50.0, 368.0, 4.0)
+        assertEquals(65.0, first.h, 0.01) // 58 + 3.5*2 = 65
+        assertEquals(98.0, first.w, 0.01) // room = 2 * 49 = 98，停在首项时绝不出界且居中
+        assertEquals(0.0, first.x, 0.01)
+
+        val mid = AlightGlass.liftRect(94.0, 90.0, 4.0, 50.0, 368.0, 4.0)
+        assertEquals(100.0, mid.w, 0.01) // 90 + 5*2 = 100
+
+        // 橡皮筋有界且保持符号
+        val maxS = AlightGlass.stretchLimit(368.0)
+        assertEquals(14.0, maxS, 0.01)
+        val pull = AlightGlass.rubberStretch(40.0, maxS)
+        assertTrue(pull > 0.0 && pull < maxS)
+        assertEquals(-pull, AlightGlass.rubberStretch(-40.0, maxS), 1e-6)
+    }
+
     private fun parseCases(json: String): List<DragCase> {
         val objRegex = Regex("""\{[^{}]+\}""")
         val widthsRegex = Regex(""""widths"\s*:\s*\[([^\]]+)]""")

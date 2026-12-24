@@ -30,11 +30,13 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
- * 四个原生页面共用的极薄小零件：
- * - 严格沿用桌面 6 阶字号：13 / 13.5 / 15 / 15.5 / 18 / 26 sp（最小 13）
- * - 颜色全部走 R.color.*，自动适配浅色、深色与大字体
+ * 四个原生页面共用的极薄 M3 组件零件：
+ * - 严格沿用桌面 6 阶字号：13 / 13.5 / 15 / 15.5 / 18 / 24~26 sp；
+ * - 跟随系统字体，同时用 API 33 原生可变字重（400/500/600/700）与等宽齐线数字 `tnum` 保障中英数字排版稳定；
+ * - 颜色全部走 R.color.* 五阶 Tonal Surface，自动适配浅色、深色与大字体。
  */
 object UiKit {
     const val FS_META = 13f
@@ -42,9 +44,23 @@ object UiKit {
     const val FS_BODY = 15f
     const val FS_LABEL = 15.5f
     const val FS_SECTION = 18f
+    const val FS_TITLE = 24f
     const val FS_DISPLAY = 26f
-    /** 给底部 64 dp 悬浮底栏留出的列表滚动净空。 */
-    const val DOCK_CLEARANCE_DP = 96
+
+    /** 悬浮毛玻璃底栏（60dp + 12dp 悬浮间隙）下方的滚动呼吸边距，末条卡片滚到底可完整露出。 */
+    const val LIST_BOTTOM_PAD_DP = 96
+
+    private val tfRegular: Typeface by lazy { Typeface.create(Typeface.DEFAULT, 400, false) }
+    private val tfMedium: Typeface by lazy { Typeface.create(Typeface.DEFAULT, 500, false) }
+    private val tfSemiBold: Typeface by lazy { Typeface.create(Typeface.DEFAULT, 600, false) }
+    private val tfBold: Typeface by lazy { Typeface.create(Typeface.DEFAULT, 700, false) }
+
+    fun weight(w: Int): Typeface = when {
+        w >= 700 -> tfBold
+        w >= 600 -> tfSemiBold
+        w >= 500 -> tfMedium
+        else -> tfRegular
+    }
 
     fun applyThemeMode(context: Context, mode: String) {
         val mgr = context.getSystemService(UiModeManager::class.java) ?: return
@@ -70,7 +86,7 @@ object UiKit {
         return n
     }
 
-    /** 麦克风权限、悬浮球或模型未就绪时，在各页顶部展示「还差 N 步」。 */
+    /** 麦克风权限、悬浮球或模型未就绪时，在页顶展示紧凑引导卡。 */
     fun populateSetupBanner(
         activity: Activity,
         container: LinearLayout,
@@ -98,7 +114,7 @@ object UiKit {
             return
         }
         container.visibility = View.VISIBLE
-        val box = card(activity)
+        val box = card(activity, radiusDp = 16)
         val head = row(activity).apply {
             setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
             addView(label(activity, "还差 ${steps.size} 步就可以语音输入", FS_HINT, R.color.danger, bold = true))
@@ -113,7 +129,7 @@ object UiKit {
 
     fun modelRow(context: Context, model: ModelDownload.Now, onRestart: (Boolean) -> Unit): View = when (model.state) {
         ModelDownload.State.READY -> item(context, "Cohere Transcribe 2.0", tag(context, "已就绪 · 1.6 GB", R.color.accent_soft, R.color.accent_ink_soft))
-        ModelDownload.State.RUNNING -> item(context, "正在下载识别模型", label(context, "${model.percent}%", FS_BODY, R.color.muted))
+        ModelDownload.State.RUNNING -> item(context, "正在下载识别模型", numLabel(context, "${model.percent}%", FS_BODY, R.color.muted))
         ModelDownload.State.CHECKING -> item(context, "正在核对识别模型", label(context, "快好了", FS_BODY, R.color.muted))
         ModelDownload.State.WAITING_NETWORK -> item(context, "识别模型下到 ${model.percent}%", label(context, "等网络", FS_BODY, R.color.muted))
         ModelDownload.State.WAITING_WIFI -> item(context, "识别模型 1.6 GB，等 Wi-Fi", pill(context, "用流量下", primary = true) { onRestart(true) })
@@ -128,40 +144,42 @@ object UiKit {
     }
 
     fun card(context: Context, radiusDp: Int = 18) = column(context).apply {
-        background = shape(context, R.color.card, radiusDp, stroke = true)
+        background = AlightGlass.cardDrawable(context, radiusDp)
         clipToOutline = true
     }
 
     fun well(context: Context, radiusDp: Int = 14) = column(context).apply {
-        background = shape(context, R.color.inset, radiusDp, stroke = false)
+        background = shape(context, R.color.surface_low, radiusDp, stroke = false)
         clipToOutline = true
     }
 
     fun shape(context: Context, colorRes: Int, radiusDp: Int = 18, stroke: Boolean = true) = GradientDrawable().apply {
-        cornerRadius = context.px(radiusDp).toFloat()
+        val d = context.resources.displayMetrics.density
+        cornerRadius = radiusDp * d
         setColor(context.getColor(colorRes))
-        if (stroke) setStroke(context.px(1), context.getColor(R.color.line))
+        if (stroke) setStroke((0.75f * d).roundToInt().coerceAtLeast(1), context.getColor(R.color.line))
     }
 
-    fun ripple(context: Context, groundRes: Int? = null, radiusDp: Int = 18) = RippleDrawable(
-        ColorStateList.valueOf(context.getColor(R.color.line)),
-        groundRes?.let { shape(context, it, radiusDp) },
+    fun ripple(context: Context, groundRes: Int? = null, radiusDp: Int = 18, stroke: Boolean = false) = RippleDrawable(
+        ColorStateList.valueOf(context.getColor(R.color.outline)),
+        groundRes?.let { shape(context, it, radiusDp, stroke = stroke) },
         GradientDrawable().apply {
             setColor(-1)
             cornerRadius = context.px(radiusDp).toFloat()
         },
     )
 
-    fun line(context: Context, startDp: Int = 16) = View(context).apply {
+    fun line(context: Context, startDp: Int = 16, endDp: Int = 0) = View(context).apply {
         setBackgroundColor(context.getColor(R.color.line))
-        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, context.px(1)).apply {
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, (0.75f * context.resources.displayMetrics.density).roundToInt().coerceAtLeast(1)).apply {
             marginStart = context.px(startDp)
+            marginEnd = context.px(endDp)
         }
     }
 
     fun item(context: Context, title: String, end: View, subtitle: String? = null) = row(context).apply {
-        minimumHeight = context.px(54)
-        setPadding(context.px(16), activityPadV(context), context.px(14), activityPadV(context))
+        minimumHeight = context.px(56)
+        setPadding(context.px(16), context.px(10), context.px(14), context.px(10))
         val left = column(context).apply {
             addView(label(context, title, FS_BODY, R.color.ink))
             if (!subtitle.isNullOrEmpty()) {
@@ -174,8 +192,6 @@ object UiKit {
         addView(end)
     }
 
-    private fun activityPadV(context: Context) = context.px(10)
-
     fun pill(
         context: Context,
         text: String,
@@ -183,37 +199,51 @@ object UiKit {
         danger: Boolean = false,
         onClick: () -> Unit,
     ): TextView {
-        val bgRes = when {
-            danger -> R.color.danger_soft
-            primary -> R.color.accent
-            else -> R.color.inset
-        }
         val fgRes = when {
             danger -> R.color.danger
             primary -> R.color.accent_ink
             else -> R.color.ink
         }
+        val contentBg = when {
+            danger -> GradientDrawable().apply {
+                cornerRadius = context.px(20).toFloat()
+                setColor(context.getColor(R.color.danger_soft))
+            }
+            primary -> AlightGlass.primaryPillDrawable(context, 20)
+            else -> AlightGlass.softPillDrawable(context, 20)
+        }
         return label(context, text, FS_HINT, fgRes, bold = true).apply {
             gravity = Gravity.CENTER
-            minHeight = context.px(34)
-            setPadding(context.px(14), context.px(6), context.px(14), context.px(6))
+            minHeight = context.px(36)
+            setPadding(context.px(15), context.px(6), context.px(15), context.px(6))
             background = RippleDrawable(
-                ColorStateList.valueOf(context.getColor(R.color.line)),
-                GradientDrawable().apply {
-                    cornerRadius = context.px(17).toFloat()
-                    setColor(context.getColor(bgRes))
-                },
+                ColorStateList.valueOf(context.getColor(R.color.outline)),
+                contentBg,
                 GradientDrawable().apply {
                     setColor(-1)
-                    cornerRadius = context.px(17).toFloat()
+                    cornerRadius = context.px(20).toFloat()
                 },
             )
             setOnClickListener { onClick() }
         }
     }
 
-    fun tag(context: Context, text: String, bgRes: Int = R.color.inset, fgRes: Int = R.color.muted) =
-        label(context, text, FS_META, fgRes, bold = true).apply {
+    /** 紧凑型无边框轻操作文字按钮（用于卡片内次级操作，彻底杜绝胶囊汤）。 */
+    fun textAction(
+        context: Context,
+        text: String,
+        colorRes: Int = R.color.muted,
+        onClick: (() -> Unit)? = null,
+    ): TextView = label(context, text, FS_META, colorRes, bold = true).apply {
+        gravity = Gravity.CENTER
+        minHeight = context.px(32)
+        setPadding(context.px(8), context.px(4), context.px(8), context.px(4))
+        background = ripple(context, radiusDp = 10)
+        if (onClick != null) setOnClickListener { onClick() }
+    }
+
+    fun tag(context: Context, text: String, bgRes: Int = R.color.surface_high, fgRes: Int = R.color.muted) =
+        numLabel(context, text, FS_META, fgRes, weight = 500).apply {
             setPadding(context.px(9), context.px(3), context.px(9), context.px(3))
             background = GradientDrawable().apply {
                 cornerRadius = context.px(10).toFloat()
@@ -227,30 +257,106 @@ object UiKit {
         text = s
         textSize = sp
         setTextColor(context.getColor(colorRes))
-        if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = if (bold) weight(600) else weight(400)
     }
 
-    /** 带清空按钮的圆角搜索栏。 */
-    fun searchBox(context: Context, hintText: String, onChange: (String) -> Unit): LinearLayout {
+    /** 带 `tnum` 等宽齐线数字特性的文本（用于 KPI、时长、时间戳、计数）。 */
+    fun numLabel(context: Context, s: String, sp: Float, colorRes: Int, weight: Int = 500) = TextView(context).apply {
+        text = s
+        textSize = sp
+        setTextColor(context.getColor(colorRes))
+        typeface = weight(weight)
+        fontFeatureSettings = "tnum"
+    }
+
+    /** 原生 40×40dp 圆形图标按钮（用于日历/更多等顶栏动作，干净不挤占标题行）。 */
+    fun iconButton(
+        context: Context,
+        desc: String,
+        tonal: Boolean = false,
+        drawGlyph: (Canvas, Float, Paint) -> Unit,
+        onClick: () -> Unit,
+    ): View {
+        val d = context.resources.displayMetrics.density
+        return object : View(context) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                strokeWidth = 1.75f * d
+                color = context.getColor(R.color.ink)
+            }
+            override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((40 * d).roundToInt(), (40 * d).roundToInt())
+            override fun onDraw(c: Canvas) {
+                val s = 20f * d
+                c.save()
+                c.translate((width - s) / 2f, (height - s) / 2f)
+                drawGlyph(c, s, p)
+                c.restore()
+            }
+        }.apply {
+            contentDescription = desc
+            isClickable = true
+            isFocusable = true
+            background = ripple(context, if (tonal) R.color.surface_high else null, radiusDp = 20)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /** 带放大镜图标、一键清空与控制句柄的 M3 圆角搜索栏。 */
+    class SearchBar(val view: LinearLayout, val input: EditText) {
+        fun clear() {
+            if (input.text.isNotEmpty()) input.setText("")
+            input.clearFocus()
+        }
+        fun hasQuery(): Boolean = input.text.isNotBlank()
+    }
+
+    fun searchBox(context: Context, hintText: String, onChange: (String) -> Unit): SearchBar {
+        val d = context.resources.displayMetrics.density
+        val normalBg = shape(context, R.color.surface_high, 14, stroke = false)
+        val focusedBg = GradientDrawable().apply {
+            cornerRadius = 14f * d
+            setColor(context.getColor(R.color.card))
+            setStroke((1.5f * d).roundToInt().coerceAtLeast(1), context.getColor(R.color.accent))
+        }
         val box = row(context).apply {
-            background = shape(context, R.color.card, 14, stroke = true)
-            setPadding(context.px(12), context.px(2), context.px(6), context.px(2))
-            minimumHeight = context.px(44)
+            background = normalBg
+            setPadding(context.px(12), 0, context.px(6), 0)
+            minimumHeight = context.px(42)
+        }
+        val icon = object : View(context) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeCap = Paint.Cap.ROUND
+                strokeWidth = 1.7f * d
+                color = context.getColor(R.color.muted)
+            }
+            override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((18 * d).roundToInt(), (18 * d).roundToInt())
+            override fun onDraw(c: Canvas) {
+                val s = width.toFloat()
+                c.drawCircle(s * 0.44f, s * 0.44f, s * 0.30f, p)
+                c.drawLine(s * 0.67f, s * 0.67f, s * 0.88f, s * 0.88f, p)
+            }
         }
         val input = EditText(context).apply {
             hint = hintText
             textSize = FS_BODY
+            typeface = weight(400)
             setTextColor(context.getColor(R.color.ink))
             setHintTextColor(context.getColor(R.color.muted))
             isSingleLine = true
             background = null
-            setPadding(context.px(2), context.px(8), context.px(6), context.px(8))
+            setPadding(context.px(8), context.px(8), context.px(6), context.px(8))
+            setOnFocusChangeListener { _, hasFocus ->
+                box.background = if (hasFocus) focusedBg else normalBg
+            }
         }
         val clearBtn = label(context, "×", 18f, R.color.muted, bold = true).apply {
             contentDescription = "清空搜索"
             gravity = Gravity.CENTER
             visibility = View.GONE
-            background = ripple(context, R.color.inset, radiusDp = 16)
+            background = ripple(context, radiusDp = 16)
             setOnClickListener {
                 input.setText("")
                 input.requestFocus()
@@ -265,9 +371,10 @@ object UiKit {
             }
             override fun afterTextChanged(s: Editable?) = Unit
         })
+        box.addView(icon)
         box.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         box.addView(clearBtn, LinearLayout.LayoutParams(context.px(32), context.px(32)))
-        return box
+        return SearchBar(box, input)
     }
 
     /** 搜索命中高亮（大小写不敏感）。 */
@@ -361,62 +468,23 @@ object UiKit {
 
     fun formatYuan(v: Double): String = if (v > 0 && v < 0.01) "<¥0.01" else String.format(java.util.Locale.US, "¥%.2f", v)
 
-    /** 底部导航极简线性图标（零 emoji、零第三方图标库依赖）。 */
-    class NavIcon(context: Context, private val kind: Int) : View(context) {
-        var active = false
-            set(v) {
-                field = v
-                invalidate()
-            }
+    /** 绘制标准日历线性图标（用于历史页顶栏）。 */
+    fun drawCalendarGlyph(c: Canvas, s: Float, p: Paint) {
+        val r = RectF(s * 0.14f, s * 0.22f, s * 0.86f, s * 0.86f)
+        c.drawRoundRect(r, s * 0.14f, s * 0.14f, p)
+        c.drawLine(s * 0.14f, s * 0.42f, s * 0.86f, s * 0.42f, p)
+        c.drawLine(s * 0.34f, s * 0.12f, s * 0.34f, s * 0.28f, p)
+        c.drawLine(s * 0.66f, s * 0.12f, s * 0.66f, s * 0.28f, p)
+    }
 
-        private val d = resources.displayMetrics.density
-        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-            strokeWidth = 1.9f * d
-        }
-        private val rect = RectF()
-
-        override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((22 * d).toInt(), (22 * d).toInt())
-
-        override fun onDraw(c: Canvas) {
-            stroke.color = context.getColor(if (active) R.color.accent_ink_soft else R.color.muted)
-            val s = width.toFloat()
-            when (kind) {
-                // 0: 洞察（三根柱子）
-                0 -> {
-                    c.drawLine(s * 0.22f, s * 0.78f, s * 0.22f, s * 0.48f, stroke)
-                    c.drawLine(s * 0.50f, s * 0.78f, s * 0.50f, s * 0.22f, stroke)
-                    c.drawLine(s * 0.78f, s * 0.78f, s * 0.78f, s * 0.36f, stroke)
-                }
-                // 1: 历史（时钟）
-                1 -> {
-                    val r = s * 0.36f
-                    c.drawCircle(s * 0.5f, s * 0.5f, r, stroke)
-                    c.drawLine(s * 0.5f, s * 0.5f, s * 0.5f, s * 0.30f, stroke)
-                    c.drawLine(s * 0.5f, s * 0.5f, s * 0.66f, s * 0.58f, stroke)
-                }
-                // 2: 词典（书页）
-                2 -> {
-                    rect.set(s * 0.20f, s * 0.16f, s * 0.80f, s * 0.84f)
-                    c.drawRoundRect(rect, 2.5f * d, 2.5f * d, stroke)
-                    c.drawLine(s * 0.34f, s * 0.38f, s * 0.66f, s * 0.38f, stroke)
-                    c.drawLine(s * 0.34f, s * 0.54f, s * 0.60f, s * 0.54f, stroke)
-                    c.drawLine(s * 0.34f, s * 0.70f, s * 0.52f, s * 0.70f, stroke)
-                }
-                // 3: 设置（三条滑块）
-                else -> {
-                    c.drawLine(s * 0.16f, s * 0.28f, s * 0.84f, s * 0.28f, stroke)
-                    c.drawLine(s * 0.16f, s * 0.52f, s * 0.84f, s * 0.52f, stroke)
-                    c.drawLine(s * 0.16f, s * 0.76f, s * 0.84f, s * 0.76f, stroke)
-                    stroke.style = Paint.Style.FILL
-                    c.drawCircle(s * 0.36f, s * 0.28f, 2.5f * d, stroke)
-                    c.drawCircle(s * 0.66f, s * 0.52f, 2.5f * d, stroke)
-                    c.drawCircle(s * 0.42f, s * 0.76f, 2.5f * d, stroke)
-                    stroke.style = Paint.Style.STROKE
-                }
-            }
-        }
+    /** 绘制三点「更多」图标。 */
+    fun drawMoreGlyph(c: Canvas, s: Float, p: Paint) {
+        val prev = p.style
+        p.style = Paint.Style.FILL
+        val rad = s * 0.085f
+        c.drawCircle(s * 0.22f, s * 0.50f, rad, p)
+        c.drawCircle(s * 0.50f, s * 0.50f, rad, p)
+        c.drawCircle(s * 0.78f, s * 0.50f, rad, p)
+        p.style = prev
     }
 }

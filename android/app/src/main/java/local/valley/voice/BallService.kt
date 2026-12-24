@@ -79,7 +79,12 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             )
         }
         store.onChange(this, true)
-        thread(name = "valley-store-init") { Core.ensureStoreSync(this@BallService) }
+        thread(name = "valley-store-init") {
+            Core.ensureStoreSync(this@BallService)
+            if (store.keepModelLoaded && Core.model(this@BallService) != null) {
+                Core.preloadIfIdle(this@BallService)
+            }
+        }
         if (BuildConfig.DEBUG) {
             val r = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
@@ -150,6 +155,24 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
         if (key == "only_typing") settleSoon()
         if (key == "learn_auto" && !store.learnAuto && ::learner.isInitialized) learner.stop("开关已关")
+        if (key == "keep_model_loaded") {
+            if (store.keepModelLoaded) {
+                if (phase == Phase.IDLE && Core.model(this) != null) Core.preloadIfIdle(this)
+            } else if (phase == Phase.IDLE) {
+                Core.rest(this)
+            }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (phase != Phase.IDLE) return
+        val critical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        val nonResidentBg = !::store.isInitialized || (!store.keepModelLoaded && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        if (critical || nonResidentBg) {
+            Log.i(TAG, "onTrimMemory level=$level releasing model")
+            Core.releaseNow()
+        }
     }
 
     override fun onInterrupt() {}
@@ -288,17 +311,14 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             mic.stop()
             val micStopMs = SystemClock.elapsedRealtime() - tMic0
 
+            // 停麦立刻提交尾段音频开始 ASR，让读屏收尾与最后一段识别完全并行，消除最多 400ms 串行等待。
+            Core.flushTail()
+
             val tScr0 = SystemClock.elapsedRealtime()
             screen.stopAndAwait(ScreenReader.STOP_WAIT_MS)
             val screenWaitMs = SystemClock.elapsedRealtime() - tScr0
 
-            val asrTid = runCatching { Core.asrTid() }.getOrDefault(0)
-            val out = PerfHint.begin(this@BallService, asrTid).use { hint ->
-                val tCoreNs = System.nanoTime()
-                val res = Outcome(Core.finish(how.toString()))
-                hint.reportWorkNs(System.nanoTime() - tCoreNs)
-                res
-            }
+            val out = Outcome(Core.finish(how.toString()))
             Core.logDebugOutcome(this@BallService, target.app, out)
 
             // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞 commitText。
@@ -375,7 +395,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     private fun close() {
         phase = Phase.IDLE
-        Core.rest()
+        Core.rest(this)
         keepScreenOn(false)
         ball?.show(BallView.State.IDLE)
         settleSoon()
