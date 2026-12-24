@@ -177,6 +177,8 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             setOnClickListener { askKey() }
         })
         addView(line())
+        addView(item("整理时参考屏幕文字", Toggle(this@MainActivity, store.readScreen, "整理时参考屏幕文字") { store.readScreen = it }))
+        addView(line())
         addView(item("打字时才出现悬浮球", Toggle(this@MainActivity, store.onlyWhileTyping, "打字时才出现悬浮球") { store.onlyWhileTyping = it }))
     }
 

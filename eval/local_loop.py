@@ -163,10 +163,18 @@ def cmd_score(bench_dir: Path, names: list[str]) -> None:
 
 # ------------------------------------------------------------------ 1. asr-bench（正式版代码）
 
-def cmd_asr_bench(bench_dir: Path, out_name: str = "asr_prod.jsonl", model_path: Path | None = None) -> None:
+def cmd_asr_bench(
+    bench_dir: Path,
+    out_name: str = "asr_prod.jsonl",
+    model_path: Path | None = None,
+    cuts: str | None = None,
+    stratum: str | None = None,
+) -> None:
     if not VALLEY_EXE.is_file():
         raise SystemExit(f"找不到 {VALLEY_EXE}（先构建，或用 VALLEY_EXE 指定）")
     manifest = [json.loads(l) for l in (bench_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    if stratum:
+        manifest = [m for m in manifest if m.get("stratum") == stratum]
     wav_dir = bench_dir / "wav16k"
     wav_dir.mkdir(exist_ok=True)
     by_wav = {}
@@ -188,7 +196,9 @@ def cmd_asr_bench(bench_dir: Path, out_name: str = "asr_prod.jsonl", model_path:
     out = run / "replay.jsonl"
     env = dict(os.environ, CARGO_BUILD_JOBS="2", VALLEY_GOLDEN_LIST=str(run / "list.txt"), VALLEY_GOLDEN_DICT=str(run),
                VALLEY_GOLDEN_OUT=str(out), VALLEY_REPLAY_EXE=str(VALLEY_EXE))
-    print(f"[asr-bench] {len(manifest)} 条，模型 {model_path.name if model_path else '默认'}，日志 {run / 'run.log'}", flush=True)
+    if cuts:
+        env["VALLEY_GOLDEN_CUTS"] = cuts
+    print(f"[asr-bench] {len(manifest)} 条，模型 {model_path.name if model_path else '默认'}，切段 {cuts or '35,40,46'}，日志 {run / 'run.log'}", flush=True)
     t0 = time.perf_counter()
     with (run / "run.log").open("w", encoding="utf-8") as f:
         code = subprocess.run(["cargo", "test", "--release", "--lib", "golden_replay", "--", "--ignored", "--nocapture",
@@ -200,6 +210,7 @@ def cmd_asr_bench(bench_dir: Path, out_name: str = "asr_prod.jsonl", model_path:
         m = by_wav[g["wav"]]
         sim, cov = sim_cov(g["raw"], m["reference"])
         rows.append({**m, "raw_asr": g["raw"], "faithful": g["faithful"], "pieces": g["pieces"], "asr_ms": g["asr_ms"],
+                     "tail_audio_ms": g.get("tail_audio_ms", 0),
                      "n_segs": g["segments"], "asr_ok": not g["error"], "asr_error": g["error"] or "",
                      "raw_sim": sim, "raw_cov": cov})
     (bench_dir / out_name).write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
@@ -277,6 +288,8 @@ def main() -> None:
     ab = sub.add_parser("asr-bench")
     ab.add_argument("--out", default="asr_prod.jsonl")
     ab.add_argument("--model", type=Path, default=None, help="识别模型 gguf（默认正式版满血模型）")
+    ab.add_argument("--cuts", default=None, help="切段秒数 seg,soft,hard（如 12,16,20，默认桌面 35,40,46）")
+    ab.add_argument("--stratum", choices=["long", "short"], default=None, help="只跑 long 或 short 子集")
     pb_p = sub.add_parser("polish-bench")
     pb_p.add_argument("--asr", default="asr_prod.jsonl", help="输入的 ASR 结果文件")
     pb_p.add_argument("--out", default=None, help="输出文件名（默认 polish_deep.jsonl）")
@@ -287,7 +300,7 @@ def main() -> None:
     if args.cmd == "score":
         cmd_score(LS_DIR, args.files)
     elif args.cmd == "asr-bench":
-        cmd_asr_bench(LS_DIR, args.out, args.model)
+        cmd_asr_bench(LS_DIR, args.out, args.model, args.cuts, args.stratum)
     elif args.cmd == "polish-bench":
         cmd_polish_bench(LS_DIR, asr_name=args.asr, out_name=args.out)
 

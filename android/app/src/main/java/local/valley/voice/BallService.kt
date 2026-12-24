@@ -5,9 +5,12 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.animation.ValueAnimator
 import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -15,7 +18,6 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -23,13 +25,12 @@ import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
-import android.view.inputmethod.EditorInfo
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
 /**
  * 悬浮球。只在开口、说完、写字这三个时刻干活，空闲时只听“键盘弹出 / 收起”。
- * 往输入框写字走系统的无障碍输入通道：当前是哪个应用、哪个框、是不是密码框，系统直接给，不用翻屏幕内容。
+ * 往输入框写字走系统的无障碍输入通道；整理模式下按设置开关在后台读取屏幕可见文字辅助纠错（密码框不读）。
  */
 class BallService : AccessibilityService(), BallView.Callbacks, SharedPreferences.OnSharedPreferenceChangeListener {
     private enum class Phase { IDLE, RECORDING, WORKING }
@@ -40,6 +41,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private lateinit var wm: WindowManager
     private lateinit var store: Store
     private lateinit var mic: Mic
+    private lateinit var screen: ScreenReader
 
     private var ball: BallView? = null
     private val ballAt = window(BallView.WINDOW, BallView.WINDOW)
@@ -47,6 +49,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     private var phase = Phase.IDLE
     private var lastNote = ""
+    private var lastDictError = ""
+    private var probeReceiver: BroadcastReceiver? = null
 
     private val settle = Runnable { settleNow() }
     private val hideMessage = Runnable { dismissMessage() }
@@ -57,14 +61,37 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         wm = getSystemService(WindowManager::class.java)
         store = Store(this)
         mic = Mic(this)
+        screen = ScreenReader(this)
         store.onChange(this, true)
+        if (BuildConfig.DEBUG) {
+            val r = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    thread(name = "valley-probe") {
+                        val snap = runCatching { screen.readOnce() }.getOrNull()
+                        if (snap == null) {
+                            Log.i(TAG, "SCREEN_PROBE null")
+                        } else {
+                            val stats = runCatching {
+                                Core.probeScreen(snap.title, snap.before, snap.after, snap.visible)
+                            }.getOrDefault("{}")
+                            Log.i(TAG, "SCREEN_PROBE pkg=${snap.pkg} ms=${snap.ms} nodes=${snap.nodes} ${snap.rootInfo} stats=$stats")
+                        }
+                    }
+                }
+            }
+            registerReceiver(r, IntentFilter(ACTION_DEBUG_PROBE), Context.RECEIVER_EXPORTED)
+            probeReceiver = r
+        }
         running = true
         settleNow()
     }
 
     override fun onDestroy() {
         running = false
+        probeReceiver?.let { runCatching { unregisterReceiver(it) } }
+        probeReceiver = null
         if (::store.isInitialized) store.onChange(this, false)
+        if (::screen.isInitialized) screen.cancel()
         if (phase == Phase.RECORDING) {
             mic.stop()
             Core.cancel()
@@ -168,12 +195,20 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             return
         }
         dismissMessage()
-        Core.warm(this)
+        Core.warm(this) { err ->
+            if (err != lastDictError) {
+                lastDictError = err
+                say("词典读取失败，先用自带词典：$err")
+            }
+        }
         Core.start()
         if (!mic.start()) {
             Core.cancel()
             say("麦克风打不开")
             return
+        }
+        if (store.deep && store.readScreen && store.apiKey.isNotBlank()) {
+            screen.start()
         }
         phase = Phase.RECORDING
         keepScreenOn(true)
@@ -198,10 +233,12 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             .put("base", "https://api.deepseek.com")
             .put("model", "deepseek-flash")
             .put("key", store.apiKey)
-            .put("style", if (target.app in CHAT) "chat" else "general")
+            .put("style", styleFor(target.app))
         thread(name = "valley-finish") {
             mic.stop()
+            screen.stopAndAwait(ScreenReader.STOP_WAIT_MS)
             val out = Outcome(Core.finish(how.toString()))
+            Core.logDebugOutcome(this@BallService, target.app, out)
             Log.i(TAG, "${out.timing} chars=${out.text.length} error=${out.error}")
             main.post {
                 close()
@@ -236,7 +273,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         val now = target()
         when {
             input == null || !input.currentInputStarted || info == null || connection == null -> card(out.text, "没有正在打字的输入框")
-            secret(info) -> card(out.text, "密码框里不写字")
+            ScreenReader.isSecret(info) -> card(out.text, "密码框里不写字")
             now.app != was.app || now.field != was.field -> card(out.text, "你换了输入框")
             else -> {
                 connection.commitText(out.text, 1, null)
@@ -252,18 +289,6 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
                     if (tail !in back.filterNot(Char::isWhitespace)) main.post { card(out.text, "这个输入框没收下") }
                 }
             }
-        }
-    }
-
-    private fun secret(info: EditorInfo): Boolean {
-        val kind = info.inputType and InputType.TYPE_MASK_CLASS
-        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
-        return when (kind) {
-            InputType.TYPE_CLASS_TEXT -> variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            else -> false
         }
     }
 
@@ -318,7 +343,28 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     companion object {
         private const val TAG = "Valley"
-        private val CHAT = setOf("com.tencent.mm", "com.tencent.mobileqq", "org.telegram.messenger", "com.alibaba.android.rimet", "com.ss.android.lark")
+        private const val ACTION_DEBUG_PROBE = "local.valley.voice.DEBUG_SCREEN_PROBE"
+        private val AGENT = setOf(
+            "com.openai.chatgpt",
+            "ai.x.grok",
+            "com.google.android.apps.bard",
+            "com.google.android.googlequicksearchbox",
+            "com.deepseek.chat",
+            "com.larus.doubaom",
+        )
+        private val CHAT = setOf(
+            "com.tencent.mm",
+            "com.tencent.mobileqq",
+            "org.telegram.messenger",
+            "com.alibaba.android.rimet",
+            "com.ss.android.lark",
+        )
+
+        private fun styleFor(app: String?): String = when (app) {
+            in AGENT -> "agent"
+            in CHAT -> "chat"
+            else -> "general"
+        }
 
         @Volatile var running = false
             private set

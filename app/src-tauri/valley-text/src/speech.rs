@@ -19,8 +19,14 @@ pub struct Cuts {
 
 impl Cuts {
     pub const DESKTOP: Cuts = Cuts { segment: SEGMENT_SECONDS * 50, soft: 40 * 50, hard: 46 * 50 };
-    /// 手机约 0.24 秒才识别 1 秒语音，照桌面的 35 秒切，松手后要干等七八秒。
-    pub const PHONE: Cuts = Cuts { segment: 12 * 50, soft: 16 * 50, hard: 20 * 50 };
+    /// 2026-12-24 bench_ls200 100 条长录音四组单变量对照定为 28/34/40 秒：
+    /// 12/16/20 整理后 cer_core 40.49%（落后桌面 3.79 pp）；28/34/40 降至 37.45%（距桌面 0.75 pp，专名命中率 90.40%），
+    /// 真实分布中位尾段等待仅 +0.67s，兼顾准确率与等待时间。
+    pub const PHONE: Cuts = Cuts { segment: 28 * 50, soft: 34 * 50, hard: 40 * 50 };
+
+    pub const fn from_secs(segment: usize, soft: usize, hard: usize) -> Self {
+        Self { segment: segment * 50, soft: soft * 50, hard: hard * 50 }
+    }
 }
 
 /// 后一段多带 1.2 秒前一段的末尾。
@@ -40,7 +46,7 @@ pub fn should_cut_frames(dbs: &[f32]) -> Option<usize> {
     cut_frames(dbs, Cuts::DESKTOP)
 }
 
-fn cut_frames(dbs: &[f32], cuts: Cuts) -> Option<usize> {
+pub fn cut_frames(dbs: &[f32], cuts: Cuts) -> Option<usize> {
     const PAUSE: usize = 23;
     const SOFT_PAUSE: usize = 12;
     const VALLEY_WIN: usize = 8;
@@ -381,17 +387,17 @@ mod tests {
     }
 
     #[test]
-    fn phone_cuts_at_the_pause_after_twelve_seconds() {
-        let mut pcm = voiced(16);
-        pcm[11 * 16000..11 * 16000 + 9600].fill(0.0);
-        assert_eq!(cut_segment(&pcm[..12 * 16000], 16000, Cuts::PHONE), None);
-        assert_eq!(cut_segment(&pcm[..13 * 16000], 16000, Cuts::PHONE), Some(11 * 16000 + 4800));
+    fn phone_cuts_at_the_pause_after_twenty_eight_seconds() {
+        let mut pcm = voiced(32);
+        pcm[27 * 16000..27 * 16000 + 9600].fill(0.0);
+        assert_eq!(cut_segment(&pcm[..28 * 16000], 16000, Cuts::PHONE), None);
+        assert_eq!(cut_segment(&pcm[..29 * 16000], 16000, Cuts::PHONE), Some(27 * 16000 + 4800));
         assert_eq!(cut_segment(&pcm, 16000, Cuts::DESKTOP), None);
     }
 
     #[test]
     fn phone_never_lets_a_segment_run_past_the_hard_cap() {
-        let mut pcm = voiced(21);
+        let mut pcm = voiced(41);
         for (i, s) in pcm.iter_mut().enumerate() {
             *s *= 0.6 + 0.4 * ((i / 1600) % 3) as f32;
         }

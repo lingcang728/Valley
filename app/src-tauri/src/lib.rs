@@ -1994,8 +1994,16 @@ mod pipeline_tests {
         dict::init();
         let mut engine = engine::Engine::spawn().unwrap();
         engine.wait_ready(Duration::from_secs(120)).unwrap();
-        // 仅回放测试可开双风格对照。逐条交换先后顺序，同一个预热后的引擎串行处理。
+        // 仅回放测试可开双风格对照或自定义切段参数（VALLEY_GOLDEN_CUTS="12,16,20"，单位秒）。
         let compare = std::env::var("VALLEY_REPLAY_COMPARE_STYLES").as_deref() == Ok("1");
+        let cuts = match std::env::var("VALLEY_GOLDEN_CUTS") {
+            Ok(s) if !s.trim().is_empty() => {
+                let nums: Vec<usize> = s.split(',').map(|p| p.trim().parse().expect("VALLEY_GOLDEN_CUTS 须为 seg,soft,hard 秒")).collect();
+                assert_eq!(nums.len(), 3, "VALLEY_GOLDEN_CUTS 须为三段秒数，如 12,16,20");
+                valley_text::speech::Cuts::from_secs(nums[0], nums[1], nums[2])
+            }
+            _ => valley_text::speech::Cuts::DESKTOP,
+        };
         let mut lines = Vec::new();
         let list = std::fs::read_to_string(list).unwrap();
         let jobs = list.lines().map(str::trim).filter(|l| !l.is_empty()).enumerate().flat_map(|(i, wav)| {
@@ -2007,7 +2015,7 @@ mod pipeline_tests {
         for (wav, style) in jobs {
             let pcm = wav_pcm16k(wav);
             let mut st = empty_recording();
-            let mut cap = audio::ReplayCapture::new();
+            let mut cap = audio::ReplayCapture::with_cuts(cuts);
             let mut error = None;
             // 每段识别原文和「开头是否带着上一段末尾」，评测把它交给 `valley.exe --pipeline` 重放文字处理。
             let mut pieces: Vec<serde_json::Value> = Vec::new();
@@ -2027,6 +2035,7 @@ mod pipeline_tests {
             }
             let (all_raw, base) = cap.stop();
             let (from, tail_lead) = st.tail_start(base, all_raw.len(), 16000);
+            let tail_audio_ms = (all_raw.len().saturating_sub(from) as u64) * 1000 / 16000;
             let request = [st.id, st.seg_start as u64];
             let mut tail_ms = 0;
             match decode_piece(&all_raw[from..], |p| engine.transcribe(p, style, request)) {
@@ -2052,6 +2061,7 @@ mod pipeline_tests {
                 "terms": terms,
                 "pieces": pieces,
                 "asr_ms": asr_ms,
+                "tail_audio_ms": tail_audio_ms,
             });
             if compare {
                 row["style"] = serde_json::json!(match style {

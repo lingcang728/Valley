@@ -1,4 +1,4 @@
-//! 一次口述：麦克风样本进来，满 12 秒遇到停顿就切一段交给识别线程，松手后只剩最后一小段要等。
+//! 一次口述：麦克风样本进来，满 28 秒遇到停顿就切一段交给识别线程，松手后只剩最后一小段要等。
 //! 不依赖 JNI，识别器也是传进来的，可以在电脑上测。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,14 +9,15 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use valley_text::dict::Dict;
 use valley_text::pipeline;
-use valley_text::polish::{DeepApi, PolishStyle};
-use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts};
+use valley_text::polish::{ApiUsage, DeepApi, PolishStyle};
+use valley_text::screen::{self, ScreenText};
+use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts, Piece};
 
 const RATE: u32 = 16_000;
 /// 每多录半秒才看一次能不能切。
 const CHECK_EVERY: usize = 8_000;
 
-type Decoded = Result<Option<String>, String>;
+type Decoded = Result<Option<Piece>, String>;
 
 pub enum Job {
     Load(String, Sender<Result<u64, String>>),
@@ -63,7 +64,7 @@ pub fn worker<R>(jobs: Receiver<Job>, open: impl Fn(&str) -> Result<R, String>, 
                         run(engine, input).map(|text| (text, t.elapsed().as_millis() as u64))
                     })
                 })();
-                let _ = reply.send(out.map(|p| p.map(|p| p.text)));
+                let _ = reply.send(out);
             }
         }
     }
@@ -84,10 +85,23 @@ pub struct Finish {
 pub struct Outcome {
     pub text: String,
     pub raw: String,
+    pub faithful: String,
+    /// 每段识别原文。
+    pub pieces: Vec<String>,
+    pub segments: usize,
+    /// 屏幕原文永不写盘，这里只记合并后的字数、读屏耗时与次数。
+    pub screen_chars: usize,
+    pub screen_ms: u32,
+    pub screen_reads: u32,
+    pub gain_db: f32,
+    pub style: String,
     pub polished: bool,
     /// 要告诉用户的话：整理没成、有一段没听清。空着就是一切正常。
     pub note: String,
+    pub guard_reasons: Vec<String>,
+    pub usage: Option<ApiUsage>,
     pub audio_ms: u64,
+    pub asr_ms: u64,
     pub asr_wait_ms: u64,
     pub polish_ms: u64,
 }
@@ -99,11 +113,30 @@ pub struct Dictation {
     checked: usize,
     parts: Vec<(Receiver<Decoded>, bool)>,
     cancelled: Arc<AtomicBool>,
+    screen: ScreenText,
+    screen_reads: u32,
+    screen_ms: u32,
 }
 
 impl Dictation {
     pub fn new(jobs: Sender<Job>) -> Self {
-        Self { jobs, pcm: Vec::with_capacity(RATE as usize * 60), from: 0, checked: 0, parts: Vec::new(), cancelled: Arc::default() }
+        Self {
+            jobs,
+            pcm: Vec::with_capacity(RATE as usize * 60),
+            from: 0,
+            checked: 0,
+            parts: Vec::new(),
+            cancelled: Arc::default(),
+            screen: ScreenText::default(),
+            screen_reads: 0,
+            screen_ms: 0,
+        }
+    }
+
+    pub fn push_screen(&mut self, snap: ScreenText, ms: u32) {
+        screen::merge(&mut self.screen, snap);
+        self.screen_reads += 1;
+        self.screen_ms = ms;
     }
 
     pub fn push(&mut self, samples: &[i16]) {
@@ -134,26 +167,63 @@ impl Dictation {
             self.submit(self.pcm.len());
         }
         let mut segments = Vec::new();
+        let mut pieces = Vec::new();
+        let mut asr_ms = 0u64;
+        let mut max_gain = 0.0f32;
         let mut failed = None;
         for (rx, overlapped) in &self.parts {
             match rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into())) {
-                Ok(Some(text)) => segments.push((text, *overlapped)),
+                Ok(Some(piece)) => {
+                    asr_ms += piece.ms;
+                    max_gain = max_gain.max(piece.gain_db);
+                    pieces.push(piece.text.clone());
+                    segments.push((piece.text, *overlapped));
+                }
                 Ok(None) => {}
                 Err(e) => failed = Some(e),
             }
         }
         let asr_wait_ms = released.elapsed().as_millis() as u64;
+        let screen_chars = if self.screen_reads > 0 {
+            self.screen.title.chars().count()
+                + self.screen.before.chars().count()
+                + self.screen.after.chars().count()
+                + self.screen.visible.chars().count()
+        } else {
+            0
+        };
+        let gain_db = (max_gain * 10.0).round() / 10.0;
+        let style = how.style.as_str().to_string();
         let faithful = pipeline::faithful(dict, &segments);
         if faithful.text.trim().is_empty() {
             return match failed {
                 Some(e) => Err(e),
-                None => Ok(Outcome { audio_ms, asr_wait_ms, ..Default::default() }),
+                None => Ok(Outcome {
+                    screen_chars,
+                    screen_ms: self.screen_ms,
+                    screen_reads: self.screen_reads,
+                    gain_db,
+                    style,
+                    audio_ms,
+                    asr_ms,
+                    asr_wait_ms,
+                    ..Default::default()
+                }),
             };
         }
         let mut out = Outcome {
             raw: segments.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" "),
+            faithful: faithful.text.clone(),
             text: faithful.text.clone(),
+            segments: pieces.len(),
+            pieces,
+            screen_chars,
+            screen_ms: self.screen_ms,
+            screen_reads: self.screen_reads,
+            gain_db,
+            style,
             audio_ms,
+            asr_ms,
             asr_wait_ms,
             ..Default::default()
         };
@@ -162,10 +232,17 @@ impl Dictation {
             if api.ready() {
                 let t = Instant::now();
                 let terms = pipeline::terms(dict, &faithful.text);
-                let (polished, _) = pipeline::deep_styled(&api, &faithful.text, &faithful.hits, &terms, "", how.style);
+                let screen_text = if self.screen_reads > 0 {
+                    screen::deep_text(&self.screen, &faithful.text)
+                } else {
+                    String::new()
+                };
+                let (polished, usage) = pipeline::deep_styled(&api, &faithful.text, &faithful.hits, &terms, &screen_text, how.style);
                 out.polish_ms = t.elapsed().as_millis() as u64;
                 out.polished = !polished.used_fallback;
                 out.text = polished.text;
+                out.guard_reasons = polished.guard_reasons;
+                out.usage = usage;
                 if polished.used_fallback {
                     out.note = "没整理成，先给你原话".into();
                 }
@@ -209,12 +286,12 @@ mod tests {
         });
         let mut d = Dictation::new(tx);
         for _ in 0..3 {
-            let mut chunk = voice(13);
+            let mut chunk = voice(29);
             chunk.extend([0i16; 12800]);
             chunk.chunks(1600).for_each(|c| d.push(c));
         }
         assert!(d.parts.len() >= 2, "{}", d.parts.len());
-        assert!(d.pcm.len() - d.from < 16 * 16000);
+        assert!(d.pcm.len() - d.from < 34 * 16000);
         let out = d.finish(&Dict::default(), &Finish::default()).unwrap();
         assert!(out.text.starts_with("第1段") && out.text.contains("第3段"), "{out:?}");
         assert!(!out.polished && out.note.is_empty());
@@ -240,5 +317,38 @@ mod tests {
         let mut d = Dictation::new(start(|_, _| Err("坏了".into())));
         d.push(&voice(2));
         assert_eq!(d.finish(&Dict::default(), &Finish::default()).unwrap_err(), "坏了");
+    }
+
+    #[test]
+    fn outcome_records_process_metrics_and_screen_stats_without_raw_screen() {
+        let mut d = Dictation::new(start(|_, _| Ok("我们测试一下读屏".into())));
+        d.push_screen(
+            ScreenText {
+                title: "微信".into(),
+                before: "上文内容".into(),
+                after: String::new(),
+                visible: "第一行\n密码 hunter2\n第二行".into(),
+            },
+            120,
+        );
+        d.push_screen(
+            ScreenText {
+                title: "微信".into(),
+                before: "上文更新".into(),
+                after: String::new(),
+                visible: "第二行\n第三行".into(),
+            },
+            95,
+        );
+        d.push(&voice(2));
+        let out = d.finish(&Dict::default(), &Finish { style: PolishStyle::Chat, ..Default::default() }).unwrap();
+        assert_eq!(out.pieces, vec!["我们测试一下读屏"]);
+        assert_eq!(out.segments, 1);
+        assert_eq!(out.style, "chat");
+        assert_eq!(out.screen_reads, 2);
+        assert_eq!(out.screen_ms, 95);
+        assert!(out.screen_chars > 10, "{out:?}");
+        let serialized = serde_json::to_string(&out).unwrap();
+        assert!(!serialized.contains("hunter2") && !serialized.contains("第一行"), "{serialized}");
     }
 }

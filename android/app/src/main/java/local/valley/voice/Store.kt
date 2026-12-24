@@ -23,6 +23,11 @@ class Store(context: Context) {
         get() = prefs.getBoolean("deep", true)
         set(v) = prefs.edit().putBoolean("deep", v).apply()
 
+    /** 整理时参考屏幕文字（密码框不读，过滤密码/密钥/验证码/链接行）。 */
+    var readScreen: Boolean
+        get() = prefs.getBoolean("read_screen", true)
+        set(v) = prefs.edit().putBoolean("read_screen", v).apply()
+
     var onlyWhileTyping: Boolean
         get() = prefs.getBoolean("only_typing", true)
         set(v) = prefs.edit().putBoolean("only_typing", v).apply()

@@ -100,10 +100,14 @@ impl CaptureState {
     }
 
     fn cut(&self, from: usize, rate: u32) -> Cut {
+        self.cut_with(from, rate, valley_text::speech::Cuts::DESKTOP)
+    }
+
+    fn cut_with(&self, from: usize, rate: u32, cuts: valley_text::speech::Cuts) -> Cut {
         let Some(from) = from.checked_sub(self.base) else { return Cut::Wait };
         let start = from / self.frame_len;
         let Some(dbs) = self.frame_dbs.get(start..) else { return Cut::Wait };
-        if let Some(frames) = should_cut_frames(dbs) {
+        if let Some(frames) = valley_text::speech::cut_frames(dbs, cuts) {
             let end = ((start + frames) * self.frame_len).min(self.samples.len());
             if end > from {
                 // 切点附近快语速、轻声时容易吞字。缓冲里还留着上一段最后一小截（见 TakeSegment），
@@ -118,29 +122,32 @@ impl CaptureState {
 
 /// 黄金回放用：照录音线程 `TakeSegment` / `Stop` 的顺序喂入 16 kHz 样本，按生产规则切段。
 #[cfg(test)]
-pub(crate) struct ReplayCapture(CaptureState);
+pub(crate) struct ReplayCapture {
+    state: CaptureState,
+    cuts: valley_text::speech::Cuts,
+}
 
 #[cfg(test)]
 impl ReplayCapture {
-    pub(crate) fn new() -> Self {
-        Self(CaptureState::new(16000))
+    pub(crate) fn with_cuts(cuts: valley_text::speech::Cuts) -> Self {
+        Self { state: CaptureState::new(16000), cuts }
     }
 
     pub(crate) fn push(&mut self, pcm: &[f32]) {
-        self.0.push_mono(pcm);
+        self.state.push_mono(pcm);
     }
 
     pub(crate) fn take_segment(&mut self, from: usize) -> Cut {
-        let keep_from = from.saturating_sub(OVERLAP_FRAMES * self.0.frame_len);
-        if keep_from > self.0.base {
-            self.0.release_before(keep_from);
+        let keep_from = from.saturating_sub(OVERLAP_FRAMES * self.state.frame_len);
+        if keep_from > self.state.base {
+            self.state.release_before(keep_from);
         }
-        self.0.cut(from, 16000)
+        self.state.cut_with(from, 16000, self.cuts)
     }
 
     /// 返回还没释放的样本和它们的起始序号，同 `Recorder::stop_buffer`。
     pub(crate) fn stop(self) -> (Vec<f32>, usize) {
-        (self.0.samples, self.0.base)
+        (self.state.samples, self.state.base)
     }
 }
 

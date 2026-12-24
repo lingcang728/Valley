@@ -89,6 +89,58 @@ mod bridge {
     }
 
     #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_pushScreen(
+        mut env: JNIEnv,
+        _: JClass,
+        title: JString,
+        before: JString,
+        after: JString,
+        visible: JString,
+        ms: jint,
+    ) {
+        let snap = valley_text::screen::ScreenText {
+            title: string(&mut env, &title),
+            before: string(&mut env, &before),
+            after: string(&mut env, &after),
+            visible: string(&mut env, &visible),
+        };
+        if let Some(d) = CURRENT.lock().unwrap().as_mut() {
+            d.push_screen(snap, ms.max(0) as u32);
+        }
+    }
+
+    /// 仅返回脱敏后的字数统计，用于验证不同应用的读屏效果，不返回屏幕原文。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_probeScreen(
+        mut env: JNIEnv,
+        _: JClass,
+        title: JString,
+        before: JString,
+        after: JString,
+        visible: JString,
+    ) -> jstring {
+        let snap = valley_text::screen::ScreenText {
+            title: string(&mut env, &title),
+            before: string(&mut env, &before),
+            after: string(&mut env, &after),
+            visible: string(&mut env, &visible),
+        };
+        let raw_chars = snap.title.chars().count()
+            + snap.before.chars().count()
+            + snap.after.chars().count()
+            + snap.visible.chars().count();
+        let deep = valley_text::screen::deep_text(&snap, "");
+        reply(&env, serde_json::json!({
+            "raw_chars": raw_chars,
+            "deep_chars": deep.chars().count(),
+            "title_chars": snap.title.chars().count(),
+            "before_chars": snap.before.chars().count(),
+            "after_chars": snap.after.chars().count(),
+            "visible_chars": snap.visible.chars().count(),
+        }))
+    }
+
+    #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_cancel(_: JNIEnv, _: JClass) {
         CURRENT.lock().unwrap().take();
     }
