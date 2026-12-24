@@ -17,6 +17,7 @@ pub struct UiSyncState {
     pub last_sync_at: i64,
     pub last_error: String,
     pub pending: i64,
+    pub retry_at: i64,
     pub cursor: i64,
 }
 
@@ -36,6 +37,7 @@ fn current_ui_state(syncing: bool) -> UiSyncState {
         last_sync_at: s.last_sync_at,
         last_error: s.last_error,
         pending: s.pending,
+        retry_at: s.retry_at,
         cursor: s.cursor,
     }
 }

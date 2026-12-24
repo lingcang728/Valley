@@ -2,7 +2,8 @@
 //! 启用 Arm KleidiAI + Armv9.2 SME2（见 scripts/build-android.ps1），直接加速 Cohere 2.0 全部 Q4_K / Q8_0 矩阵权重。
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 use std::sync::Mutex;
 
 use valley_text::speech::collapse_asr_loops;
@@ -55,6 +56,7 @@ extern "C" {
     fn transcribe_model_load_params_init(p: *mut ModelLoadParams);
     fn transcribe_model_load_file(path: *const c_char, p: *const ModelLoadParams, out: *mut *mut c_void) -> c_int;
     fn transcribe_model_free(model: *mut c_void);
+    fn valley_repacked_buffer(model: *mut c_void, index: usize, size: *mut usize) -> *mut c_void;
     fn transcribe_session_params_init(p: *mut SessionParams);
     fn transcribe_session_init(model: *mut c_void, p: *const SessionParams, out: *mut *mut c_void) -> c_int;
     fn transcribe_session_free(session: *mut c_void);
@@ -251,6 +253,39 @@ impl Asr {
                 }
             }
             Ok(asr)
+        }
+    }
+
+    /// 手机待机后模型对象还在，权重却可能已被换出。只在录音时预读，不锁页、不保活。
+    pub fn prefetch(&mut self, stop: &AtomicBool) {
+        let swap_kb = std::fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines().find_map(|line| line.strip_prefix("VmSwap:"))?
+                .split_whitespace().next()?.parse::<usize>().ok()
+        }).unwrap_or(0);
+        if swap_kb < 64 * 1024 {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        const CHUNK: usize = 8 * 1024 * 1024;
+        // 只有识别线程拥有模型，整个调用期间不会卸载或改动缓冲区。
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE);
+            if page <= 0 { return; }
+            let page = page as usize;
+            for i in 0.. {
+                let mut size = 0;
+                let base = valley_repacked_buffer(self.model, i, &mut size);
+                if base.is_null() { break; }
+                let start = (base as usize).next_multiple_of(page);
+                let end = (base as usize + size) / page * page;
+                for addr in (start..end).step_by(CHUNK) {
+                    if stop.load(Ordering::Acquire) || Instant::now() >= deadline { return; }
+                    // 旧内核不支持时直接回到正常按需调页。
+                    if libc::madvise(addr as *mut _, CHUNK.min(end - addr), libc::MADV_POPULATE_READ) != 0 {
+                        return;
+                    }
+                }
+            }
         }
     }
 

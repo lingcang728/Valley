@@ -959,6 +959,7 @@ name = "valley-android"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

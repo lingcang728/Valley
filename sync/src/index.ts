@@ -51,7 +51,7 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === '/health' && req.method === 'GET') {
-      return json({ ok: true, service: 'valley-sync', version: '1.0' });
+      return json({ ok: true, service: 'valley-sync', version: '1.1' });
     }
     if (url.pathname !== '/sync') {
       return error(404, '没有这个接口');
@@ -74,7 +74,20 @@ export default {
     try {
       const result = await syncOnce(env.DB, device, body.cursor ?? 0, body.limit ?? 300, rows);
       return json(result);
-    } catch {
+    } catch (err) {
+      // 只返回固定分类，D1 异常原文可能带查询参数。
+      const reason = String(err) + (err instanceof Error ? String(err.cause ?? '') : '');
+      if (/daily row (read|write) limit|daily (read|write) quota/i.test(reason)) {
+        const seconds = 86400 - Math.floor(Date.now() / 1000) % 86400;
+        return new Response(JSON.stringify({ error: '今日同步额度已用完', code: 'daily_limit' }), {
+          status: 429, headers: { ...HEADERS, 'Retry-After': String(seconds) },
+        });
+      }
+      if (/overloaded|temporarily unavailable|timed out|D1_RESET/i.test(reason)) {
+        return error(503, '同步数据库繁忙');
+      }
+      if (/同步回执不完整/.test(reason)) return error(500, '同步回执不完整');
+      if (/D1_ERROR|SQLITE_/i.test(reason)) return error(500, '同步数据库操作失败');
       return error(500, '同步服务内部错误');
     }
   },

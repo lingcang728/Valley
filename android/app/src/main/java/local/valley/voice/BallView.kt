@@ -13,7 +13,8 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
-import kotlin.math.PI
+import android.view.animation.LinearInterpolator
+import android.widget.FrameLayout
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -24,7 +25,7 @@ import kotlin.math.sin
  * 点一下开始，再点一下结束；拖动换位置。没人碰就缩小、变淡、往边上靠。
  */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class BallView(context: Context, private val on: Callbacks) : View(context) {
+class BallView(context: Context, private val on: Callbacks) : FrameLayout(context) {
     interface Callbacks {
         fun tap()
         fun level(): Float
@@ -87,12 +88,38 @@ class BallView(context: Context, private val on: Callbacks) : View(context) {
         color = INK
     }
 
+    // 转圈单独交给硬件合成。推理期间不再逐帧重绘文字、渐变和球面。
+    private val spinner = object : View(context) {
+        private val arc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = MINT
+            strokeCap = Paint.Cap.ROUND
+            style = Paint.Style.STROKE
+            strokeWidth = 2f * d
+        }
+
+        override fun onDraw(c: Canvas) {
+            val r = (BALL_R - 1.6f) * d
+            val x = width / 2f
+            val y = height / 2f
+            c.drawArc(x - r, y - r, x + r, y + r, -90f, 80f, false, arc)
+        }
+    }
+
     init {
+        setWillNotDraw(false)
+        addView(spinner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         show(State.IDLE)
     }
 
     fun show(s: State) {
         state = s
+        spinner.animate().cancel()
+        spinner.visibility = if (s == State.WORKING) VISIBLE else INVISIBLE
+        if (s == State.WORKING) {
+            spinner.rotation = 0f
+            spinner.animate().rotationBy(360f * 300).setDuration(360_000L)
+                .setInterpolator(LinearInterpolator()).start()
+        }
         contentDescription = when (s) {
             State.IDLE -> "山谷，点一下开始说话"
             State.LISTENING -> "正在录音，点一下结束"
@@ -144,7 +171,8 @@ class BallView(context: Context, private val on: Callbacks) : View(context) {
 
     // 贴边的地方也是系统“侧滑返回”的地盘，不声明的话拖动会被系统抢走。
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        systemGestureExclusionRects = listOf(Rect(0, 0, r - l, b - t))
+        super.onLayout(changed, l, t, r, b)
+        if (changed) systemGestureExclusionRects = listOf(Rect(0, 0, r - l, b - t))
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -210,7 +238,10 @@ class BallView(context: Context, private val on: Callbacks) : View(context) {
             mark.draw(c)
         }
         if (listen > 0f) drawBars(c, listen)
-        if (work > 0f) drawWork(c, r, now, work)
+        if (work > 0f) {
+            label.alpha = (255 * work).toInt()
+            c.drawText("整理中", 0f, 4.3f * d, label)
+        }
         if (tick > 0f && state == State.IDLE) {
             line.color = MINT
             line.strokeWidth = 2.6f * d
@@ -236,7 +267,7 @@ class BallView(context: Context, private val on: Callbacks) : View(context) {
                 bars[i] += (to - bars[i]) * (dt / if (to > bars[i]) 45f else 130f).coerceAtMost(1f)
             }
         }
-        return state != State.IDLE || listen != listenTo || work != workTo
+        return state == State.LISTENING || listen != listenTo || work != workTo
     }
 
     private fun toward(v: Float, to: Float, by: Float) = if (abs(to - v) <= by) to else if (to > v) v + by else v - by
@@ -250,16 +281,6 @@ class BallView(context: Context, private val on: Callbacks) : View(context) {
             val h = 0.05f * d + 10.5f * d * bars[i]
             c.drawLine(x, -h, x, h, line)
         }
-    }
-
-    private fun drawWork(c: Canvas, r: Float, now: Long, alpha: Float) {
-        label.alpha = (255 * alpha * (0.82 + 0.18 * sin(now / 1000.0 * PI * 1.6))).toInt()
-        c.drawText("整理中", 0f, 4.3f * d, label)
-        line.color = MINT
-        line.alpha = (255 * alpha).toInt()
-        line.strokeWidth = 2 * d
-        val s = r - 1.6f * d
-        c.drawArc(-s, -s, s, s, now * 0.3f % 360f, 80f, false, line)
     }
 
     companion object {

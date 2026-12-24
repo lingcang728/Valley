@@ -60,6 +60,12 @@ class DictionaryTab(
         val app: String,
     )
 
+    private data class WordPage(
+        val words: List<WordItem>,
+        val contexts: List<ContextItem>,
+        val suggestions: List<SuggestionItem>,
+    )
+
     private var allWords: List<WordItem> = emptyList()
     private var allContexts: List<ContextItem> = emptyList()
     private var allSuggestions: List<SuggestionItem> = emptyList()
@@ -179,25 +185,28 @@ class DictionaryTab(
         io.execute {
             Core.ensureStoreSync(activity)
             val raw = runCatching { Core.getWords() }.getOrDefault("""{"error":"词典读取失败"}""")
+            val page = runCatching { parseWords(raw) }
             activity.runOnUiThread {
                 if (seq != reqSeq.get()) return@runOnUiThread
-                val err = parseWords(raw)
-                if (err.isNotEmpty()) {
-                    statusBanner.text = err
+                val data = page.getOrNull()
+                if (data == null) {
+                    statusBanner.text = "词典读取失败"
                     statusBanner.visibility = View.VISIBLE
-                } else {
-                    statusBanner.visibility = View.GONE
+                    return@runOnUiThread
                 }
+                statusBanner.visibility = View.GONE
+                allWords = data.words
+                allContexts = data.contexts
+                allSuggestions = data.suggestions
                 renderPending()
                 applyFilter()
             }
         }
     }
 
-    private fun parseWords(raw: String): String {
-        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return "词典数据解析失败"
-        val err = obj.optString("error")
-        if (err.isNotEmpty()) return err
+    private fun parseWords(raw: String): WordPage {
+        val obj = JSONObject(raw)
+        check(obj.optString("error").isEmpty())
         val wArr = obj.optJSONArray("words") ?: JSONArray()
         val words = ArrayList<WordItem>(wArr.length())
         for (i in 0 until wArr.length()) {
@@ -215,7 +224,7 @@ class DictionaryTab(
                 ),
             )
         }
-        allWords = words.sortedBy { it.canonical.lowercase() }
+        words.sortBy { it.canonical.lowercase() }
 
         val cArr = obj.optJSONArray("contexts") ?: JSONArray()
         val contexts = ArrayList<ContextItem>(cArr.length())
@@ -232,7 +241,6 @@ class DictionaryTab(
                 ),
             )
         }
-        allContexts = contexts
 
         val sArr = obj.optJSONArray("suggestions") ?: JSONArray()
         val suggestions = ArrayList<SuggestionItem>(sArr.length())
@@ -244,12 +252,11 @@ class DictionaryTab(
                     wrong = s.optString("wrong"),
                     right = s.optString("right"),
                     count = s.optInt("count", 1),
-                    app = s.optString("app"),
+                    app = UiKit.appName(activity, s.optString("app")),
                 ),
             )
         }
-        allSuggestions = suggestions
-        return ""
+        return WordPage(words, contexts, suggestions)
     }
 
     private fun renderPending() {

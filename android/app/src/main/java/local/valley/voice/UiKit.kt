@@ -458,6 +458,27 @@ object UiKit {
             bottomMargin = context.px(bottom)
         }
 
+    /** 仅在后台解析显示名。没有包可见权限时省略未知包名，不额外申请应用列表权限。 */
+    fun appName(context: Context, raw: String): String {
+        val name = raw.trim().substringAfterLast('\\').substringAfterLast('/')
+        if (name.endsWith(".exe", ignoreCase = true)) return name.dropLast(4)
+        return when (name) {
+            "", "null" -> ""
+            "com.heytap.quicksearchbox", "com.oppo.quicksearchbox" -> "全局搜索"
+            "local.valley.voice" -> "山谷"
+            "com.tencent.mm" -> "微信"
+            "com.tencent.mobileqq" -> "QQ"
+            "com.openai.chatgpt" -> "ChatGPT"
+            "com.deepseek.chat" -> "DeepSeek"
+            "com.android.chrome" -> "Chrome"
+            else -> if ('.' !in name) name else runCatching {
+                val pm = context.packageManager
+                val info = pm.getApplicationInfo(name, android.content.pm.PackageManager.ApplicationInfoFlags.of(0))
+                pm.getApplicationLabel(info).toString().takeUnless { it == name }.orEmpty()
+            }.getOrDefault("")
+        }
+    }
+
     fun formatDuration(ms: Long): String {
         val min = (ms / 60_000.0).let { kotlin.math.round(it).toLong() }
         if (min < 60) return "$min 分钟"

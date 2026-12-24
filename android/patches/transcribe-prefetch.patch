@@ -1,0 +1,34 @@
+--- a/src/transcribe-load-common.h
++++ b/src/transcribe-load-common.h
+@@ -115,6 +115,9 @@
+     // True when `t`'s data lives in the file mapping.
+     bool is_mapped(const ggml_tensor * t) const noexcept;
+     bool is_repacked(const ggml_tensor * t) const noexcept;
++    ggml_backend_buffer_t repack_buffer(size_t i) const noexcept {
++        return i < repack_buffers_.size() ? repack_buffers_[i] : nullptr;
++    }
+     const MappedFile & mapped_file() const noexcept { return file_; }
+ 
+   private:
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -45,6 +45,19 @@
+ namespace transcribe::cohere_v2 {
+ 
+ extern const Arch arch;
++
++// The caller runs on the model owner thread. The range is borrowed until model_free.
++extern "C" TRANSCRIBE_API void * valley_repacked_buffer(transcribe_model * model, size_t i, size_t * size) {
++    if (model == nullptr || model->arch != &arch || size == nullptr) {
++        return nullptr;
++    }
++    auto buffer = static_cast<CohereV2Model *>(model)->weight_storage.repack_buffer(i);
++    if (buffer == nullptr) {
++        return nullptr;
++    }
++    *size = ggml_backend_buffer_get_size(buffer);
++    return ggml_backend_buffer_get_base(buffer);
++}
+ 
+ static_assert(std::is_base_of_v<transcribe_model, CohereV2Model>);
+ static_assert(std::is_base_of_v<transcribe_session, CohereV2Session>);

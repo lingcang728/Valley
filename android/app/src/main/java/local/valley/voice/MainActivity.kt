@@ -39,6 +39,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
     private var model = ModelDownload.Now(ModelDownload.State.READY)
     private var activeTab = TAB_HISTORY
     private var resumed = false
+    private var followingSwipe = false
     private var backRegistered = false
 
     private lateinit var insightsTab: InsightsTab
@@ -94,9 +95,20 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             (getChildAt(0) as? RecyclerView)?.overScrollMode = View.OVER_SCROLL_NEVER
             adapter = TabPagerAdapter(pages)
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+                override fun onPageScrollStateChanged(state: Int) {
+                    when (state) {
+                        ViewPager2.SCROLL_STATE_DRAGGING -> followingSwipe = true
+                        ViewPager2.SCROLL_STATE_IDLE -> if (followingSwipe) {
+                            followingSwipe = false
+                            dock.setPageProgress(currentItem.toFloat())
+                        }
+                    }
+                }
+
                 override fun onPageScrolled(position: Int, positionOffset: Float, positionOffsetPixels: Int) {
                     if (::dock.isInitialized) {
-                        dock.setPageProgress(position + positionOffset)
+                        if (followingSwipe) dock.setPageProgress(position + positionOffset)
+                        else dock.invalidateBlur()
                     }
                 }
 
@@ -178,7 +190,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         store.onChange(this, true)
         model = download.now()
         refreshSetupAll()
-        refreshActiveTab()
+        if (activeTab != TAB_SETTINGS) refreshActiveTab()
         historyTab.setActive(activeTab == TAB_HISTORY, isResumed = true)
         syncBackRegistration()
         main.removeCallbacks(watchModel)
@@ -189,7 +201,15 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         }
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PairScanner.PICK && resultCode == RESULT_OK) {
+            data?.data?.let { settingsTab.scanner.readImage(it) }
+        }
+    }
+
     override fun onPause() {
+        settingsTab.scanner.stop()
         resumed = false
         store.onChange(this, false)
         main.removeCallbacks(watchModel)
@@ -213,6 +233,11 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
+        if (code == PairScanner.CAMERA) {
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) settingsTab.scanner.openCamera()
+            else BottomSheet.showHelp(this, "没有相机权限", "可以通过「从图片识别」完成配对。")
+            return
+        }
         refreshSetupAll()
     }
 
@@ -225,10 +250,9 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             "words_rev" -> {
                 if (activeTab == TAB_DICT) dictTab.refreshData()
             }
-            "sync_rev", "sync_enabled", "sync_auto", "sync_token", "key" -> {
-                settingsTab.refresh(model)
-            }
-            else -> refreshSetupAll()
+            "sync_rev" -> if (activeTab == TAB_SETTINGS) settingsTab.refreshSyncState()
+            "sync_enabled", "sync_auto", "sync_token", "key" -> settingsTab.refresh(model)
+            "keep_model_loaded" -> settingsTab.refreshRuntimeSoon()
         }
     }
 
@@ -272,13 +296,18 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         val clamped = idx.coerceIn(0, 3)
         if (!initial && clamped == activeTab) return
         activeTab = clamped
-        if (!fromPager && pager.currentItem != activeTab) {
-            pager.setCurrentItem(activeTab, !initial)
+        // 手指横滑时只跟随实际页偏移。点按或拖底栏时由滑块自己落位，忽略翻页动画的中间帧。
+        if (!fromPager) {
+            followingSwipe = false
+            if (pager.currentItem != activeTab) {
+                val adjacent = kotlin.math.abs(pager.currentItem - activeTab) == 1
+                pager.setCurrentItem(activeTab, !initial && adjacent && pager.scrollState == ViewPager2.SCROLL_STATE_IDLE)
+            }
         }
-        dock.setSelectedIndex(activeTab, animate = !initial && !fromPager)
+        dock.setSelectedIndex(activeTab, followSwipe = followingSwipe)
         dock.invalidateBlur()
         historyTab.setActive(activeTab == TAB_HISTORY, resumed)
-        refreshActiveTab()
+        if (resumed) refreshActiveTab()
         syncBackRegistration()
     }
 
@@ -286,7 +315,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         insightsTab.refreshSetup(model)
         historyTab.refreshSetup(model)
         dictTab.refreshSetup(model)
-        settingsTab.refresh(model)
+        if (activeTab == TAB_SETTINGS) settingsTab.refresh(model)
     }
 
     private fun refreshActiveTab() {

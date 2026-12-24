@@ -49,6 +49,8 @@ object Core {
     // 云同步 JNI
     external fun syncNow(endpoint: String, token: String): String
     external fun syncState(): String
+    external fun lanOffer(manifest: String): String
+    external fun lanFinish(delta: String): String
 
     // DeepSeek 连通测速与历史卡片单条翻译 JNI（不占 STORE/DICT 锁）
     external fun testApi(base: String, key: String, model: String): String
@@ -125,16 +127,16 @@ object Core {
 
     /** 键盘弹出或服务启动时提前预装模型；开启常驻模式时不设释放定时器。 */
     fun preloadIfIdle(context: Context) {
-        main.removeCallbacks(release)
-        val model = model(context) ?: return
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastPreloadMs < 15_000L) return
         lastPreloadMs = now
         background.execute {
+            val model = model(context) ?: return@execute
             ensureStoreSync(context)
             val st = runCatching { JSONObject(modelRuntimeState()).optString("state") }.getOrDefault("")
             if (st == "unloaded") {
                 load(model.path)
+                main.post { if (lastPreloadMs == now) rest(context.applicationContext) }
             }
         }
     }
@@ -142,6 +144,7 @@ object Core {
     /** 开口那一刻就初始化词典并装模型，和说话同时进行。 */
     fun warm(context: Context, onDictError: ((String) -> Unit)? = null) {
         main.removeCallbacks(release)
+        lastPreloadMs = 0L
         val model = model(context) ?: return
         background.execute {
             val err = ensureStoreSync(context)

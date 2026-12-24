@@ -11,8 +11,8 @@ android {
         // 往别的应用里写字用的 AccessibilityService.InputMethod 从 Android 13 才有。
         minSdk = 33
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 6
+        versionName = "0.4.2"
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -34,6 +34,7 @@ android {
 }
 
 dependencies {
+    implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.dynamicanimation:dynamicanimation:1.0.0")
     implementation("androidx.viewpager2:viewpager2:1.1.0")

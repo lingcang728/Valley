@@ -18,7 +18,8 @@
 - 手机整理风格与桌面一致：`com.openai.chatgpt`、`ai.x.grok`、`com.google.android.apps.bard` / `com.google.android.googlequicksearchbox`、`com.deepseek.chat`、`com.larus.doubaom` 走指令风格（`agent`），微信 / QQ / Telegram / 钉钉 / 飞书走聊天风格（`chat`），其余走默认风格。
 - 悬浮球默认只在键盘弹出时出现（用户定），开关在主界面。
 - 模型首次打开自动下载（用户定），和桌面 `scripts/models.json` 同一个文件、同一个校验值；交给系统下载服务，默认只走 Wi-Fi，校验过才启用。
-- 不做设备配对，做单人私人令牌跨设备云同步（阶段三）。界面用原生 View（仅引入 `androidx.recyclerview` / `androidx.viewpager2` / `androidx.dynamicanimation` 三个官方轻量 View 库，不用 Compose 和 WebView）；深浅双主题对齐桌面 `styles.css`（「晨雾青谷 / 沉稳岩灰」，克制低饱和深松青 `#2F7D62` / `#56A587`，去荧光薄荷绿与暗绿底块）；底部导航采用原生 API 33+ `RenderNode` + `RenderEffect.createBlurEffect` 悬浮毛玻璃可拖动胶囊 `FloatingBlurDock`（仅 0.25× 裁剪降采样 60dp 投影区、按需刷新零静置开销、单遍绘制零重影、拖动动量弹簧落位）；接入 Android 13+ 预测性返回，字体跟随系统并强化 `tnum` 等宽数字与字重阶梯；历史页改 `RecyclerView` 后台预解析与紧凑单行元信息、词典页改 M3 Inset-Grouped 连续分组列表，仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
+- 支持单台手机扫码配对，手机同一局域网优先直连电脑，离开后走已开启的私人云同步。界面用原生 View（交互使用 `androidx.recyclerview` / `androidx.viewpager2` / `androidx.dynamicanimation` 三个官方轻量 View 库，ZXing Core 仅负责本地解码二维码，不用 Compose 和 WebView）；深浅双主题对齐桌面 `styles.css`（「晨雾青谷 / 沉稳岩灰」，克制低饱和深松青 `#2F7D62` / `#56A587`，去荧光薄荷绿与暗绿底块）；底部导航采用原生 API 33+ `RenderNode` + `RenderEffect.createBlurEffect` 悬浮毛玻璃可拖动胶囊 `FloatingBlurDock`（仅 0.25× 裁剪降采样 60dp 投影区、按需刷新零静置开销、单遍绘制零重影、拖动动量弹簧落位）；接入 Android 13+ 预测性返回，字体跟随系统并强化 `tnum` 等宽数字与字重阶梯；历史页改 `RecyclerView` 后台预解析与紧凑单行元信息、词典页改 M3 Inset-Grouped 连续分组列表，仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
+- 2026-12-24 真机优化。录音开头检查进程换出量，超过 64 MiB 时，在识别线程按 8 MiB 分块预读重排后的模型权重，最多 2 秒，停麦或取消时停止，内核不支持即跳过。悬浮球整理转圈单独做旋转动画。滑页时底栏只跟实际页偏移，点按和拖动时只走底栏弹簧。历史正文下提供 48dp 翻译和复制按钮，包名转为可读应用名。
 - 构建：`scripts/build-android.ps1 -Install`。
 
 ## 识别与整理
@@ -75,7 +76,11 @@
 - **个人用词合成单一文件 `words.json`**（改掉 2026-12-23「三文件原格式不变」的旧决定）：统一收编词条（`id = norm_key(canonical)`、`canonical`、`aliases`、`state` = 启用/待确认/忽略、`updated`、`deleted`、`device`）、语境提示组与待确认建议。改名等于删旧加新；删除词条真正留墓碑并移出匹配器（修复旧版导入词删不掉的问题）。首次启动时从旧三文件（`dictionary-v2.json`、`learned.json`、`vocab.json`）自动转换，旧文件原样留作备份不删除（2026-12-24 已在本机 942 条历史原文上验证转换前后替换 0 差异、语义召回 0 差异，18/18 黄金回放通过）。前端废弃的 `triage.ts` 与 `dictSync.ts` 已删除。
 - **保留的备份与目录属性**：2026-12-24 迁移前已在线备份至 `%APPDATA%\local.valley.voice\backup-sync-20261224`。数据目录是仓库 `data/` 的 Junction：`%APPDATA%\local.valley.voice` → `<repo>\data\settings`，`%LOCALAPPDATA%\local.valley.voice` → `<repo>\data\local`，属于现役数据，**绝不能当残留删除**。
 
-## 私人云同步（阶段三 2026-12-24，`sync/` + `valley-store::sync`）
+## 手机直连与私人云同步（2026-12-24，`sync/` + `valley-store::sync`）
+
+- **手机直连**。电脑版「设置 → 系统与关于 → 手机直连」显示一次性二维码，3 分钟有效，手机设置扫码或从图片读取，确认后替换此前配对。二维码包含电脑私网 IPv4 地址、证书指纹和一次性票据。直连仅接受同网段私网来源，使用 TCP 38471 和 TLS 1.3，校验证书指纹后再交换凭据。电脑凭据由 Windows DPAPI 保护，手机凭据由 AndroidKeyStore 加密。任何一端可解除自身配对，电脑可撤销来访授权。电脑 IP 改变时可重新配对。
+- **同步路径**。已配对时手机优先通过 Wi-Fi 直连，失败后回到已启用的云端。直连交换历史、删除墓碑和词典各行的更新时间及来源设备，双向补齐差异，沿用云端冲突规则。直连不修改云端游标、待传队列和恢复时间。手动云同步与云端限额恢复任务单独走云端。
+- **限额与重试**。本地词典入队进度和队列同事务保存，避免每次分页把已确认行存回原队列。服务端相同内容、版本和设备的重复推送不改行或递增序号。D1 日额度耗尽返回 429 和 Retry-After，保留待传数据；安卓自动同步开启时由系统登记到期联网续传任务。
 
 - **服务端**：独立 Cloudflare Worker `valley-sync` + 独立 D1 数据库 `valley`（APAC），绑定自定义域名 `https://valley.lingcang.page`，关闭 `workers.dev` 与可观测性日志（`[observability] enabled = false`），代码不打印任何用户原文与令牌。
 - **鉴权与隐私**：只提供 `GET /health` 与 `POST /sync` 两个端点；`POST /sync` 必须带 `Authorization: Bearer <SYNC_TOKEN>`（恒定时间比对，缺错返 401）。只同步山谷历史（`source IN ('valley','phone')`）、删除墓碑与个人词典（`word` / `context` / `suggestion`）；不同步 Typeless 历史、音频、DeepSeek API Key、模型与设置。删除记录时云端清空 `data` 仅保留空墓碑。客户端同步令牌不写进 `localStorage`（桌面存本地 `config.json`，安卓用 `AndroidKeyStore` 加密存放）。

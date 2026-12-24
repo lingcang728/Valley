@@ -72,7 +72,9 @@ const UPSERT_SQL = `
     device_id = excluded.device_id,
     deleted = excluded.deleted,
     seq = excluded.seq
-  WHERE ${WINS}`;
+  WHERE ${WINS}
+    AND (excluded.updated_at <> rows.updated_at OR excluded.device_id <> rows.device_id
+         OR excluded.deleted <> rows.deleted OR excluded.data <> rows.data)`;
 
 const ACK_SQL = `
   SELECT CAST(j.key AS INTEGER) AS slot, r.seq AS seq,
@@ -129,7 +131,7 @@ export async function syncOnce(
     try {
       const [, , result] = await db.batch([
         db.prepare(UPSERT_SQL).bind(param),
-        db.prepare("UPDATE counter SET value = value + json_array_length(?1) WHERE name = 'seq'").bind(param),
+        db.prepare("UPDATE counter SET value = (SELECT MAX(seq) FROM rows) WHERE name = 'seq' AND value < (SELECT MAX(seq) FROM rows)"),
         db.prepare(ACK_SQL).bind(param),
       ]);
       const { results } = result as { results: { slot: number; seq: number; status: 'applied' | 'conflict' }[] };
@@ -238,10 +240,6 @@ export async function syncOnce(
     }
   }
 
-  if (!more) {
-    const top = await db.prepare("SELECT value FROM counter WHERE name = 'seq'").first<{ value: number }>();
-    cursor = Math.max(cursor, top?.value ?? 0);
-  }
-
+  // 只推进到本页实际扫描到的序号，避免跳过分页查询之后另一设备刚提交的改动。
   return { ok: true, acks, rows: outRows, cursor, more };
 }

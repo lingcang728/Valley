@@ -50,7 +50,8 @@ mod bridge {
                             }
                             res
                         },
-                        |a, pcm| a.transcribe(pcm),
+                        Asr::prefetch,
+                        Asr::transcribe,
                     );
                 })
                 .expect("识别线程");
@@ -533,6 +534,33 @@ mod bridge {
             }
             Err(e) => Err(e),
         };
+        reply_res(&env, res)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_lanOffer(mut env: JNIEnv, _: JClass, input: JString) -> jstring {
+        let raw = string(&mut env, &input);
+        let res = with_store(|s| {
+            let peer = serde_json::from_str(&raw).map_err(|_| "电脑版本列表无效".to_string())?;
+            let local = valley_store::sync::lan::Replica { dir: &s.data_dir, owner: &s.owner, device: &s.device };
+            local.offer(peer)
+        });
+        reply_res(&env, res)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_lanFinish(mut env: JNIEnv, _: JClass, input: JString) -> jstring {
+        let raw = string(&mut env, &input);
+        let res = with_store(|s| {
+            let delta = serde_json::from_str(&raw).map_err(|_| "电脑直连数据无效".to_string())?;
+            let local = valley_store::sync::lan::Replica { dir: &s.data_dir, owner: &s.owner, device: &s.device };
+            let report = local.finish(delta)?;
+            if report.words_changed { s.reload_words_from_disk()?; }
+            Ok(report)
+        });
+        if res.as_ref().is_ok_and(|r| r.words_changed) {
+            sync_dict_from_store();
+        }
         reply_res(&env, res)
     }
 

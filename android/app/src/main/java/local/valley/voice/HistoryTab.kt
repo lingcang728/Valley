@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicLong
  * 历史页（原生安卓 M3 重构）：
  * - 紧凑单行顶栏（标题 + 计数 + 来源切换 + 日历图标）+ 纤薄搜索栏 + 轻量时间过滤芯片，告别 40% 屏高三明治堆叠；
  * - 全面迁移至 `RecyclerView` + 后台预解析 `UiEntry`（滚动期零 JSON 解析 / 零 SimpleDateFormat 分配）+ 局部刷新；
- * - 卡片彻底去除「胶囊汤」（单行清爽 `tnum` 元信息 + 轻文字「翻译 / 复制」），展开查看原话、耗时、收词与删除。
+ * - 正文下方并排放置翻译、复制，点正文展开原话、耗时、收词与删除。
  */
 class HistoryTab(
     private val activity: Activity,
@@ -309,7 +309,7 @@ class HistoryTab(
                 MotionEvent.ACTION_MOVE -> {
                     if (armed && e.y - startY > slop * 4f) {
                         armed = false
-                        if (store.syncEnabled && store.syncToken.isNotBlank()) {
+                        if (store.paired || store.syncEnabled && store.hasSyncToken) {
                             pullStatus.text = "正在同步…"
                             pullStatus.setTextColor(activity.getColor(R.color.accent_ink_soft))
                             pullStatus.visibility = View.VISIBLE
@@ -476,6 +476,7 @@ class HistoryTab(
         val arr = obj.optJSONArray("items") ?: return emptyList<UiEntry>() to tot
         val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val clockFmt = SimpleDateFormat("HH:mm", Locale.CHINA)
+        val appNames = mutableMapOf<String, String>()
         val out = ArrayList<UiEntry>(arr.length())
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
@@ -486,22 +487,23 @@ class HistoryTab(
             val draft = o.optString("draft")
             val metaJson = o.optString("meta_json")
             val meta = runCatching { if (metaJson.isNotEmpty()) JSONObject(metaJson) else null }.getOrNull()
-            val totalMs = meta?.optLong("total_ms", 0L) ?: 0L
+            val totalMs = meta?.optLong("commit_dispatch_ms")?.takeIf { it > 0 }
+                ?: meta?.optLong("total_ms", 0L) ?: 0L
             val totalSecStr = if (totalMs in 1..120_000) String.format(Locale.US, "%.1fs", totalMs / 1000.0) else ""
             val metaParts = buildList {
                 val app = meta?.optString("focus_app").orEmpty()
-                if (app.isNotEmpty()) add(app)
+                val appName = appNames.getOrPut(app) { UiKit.appName(activity, app) }
+                if (appName.isNotEmpty()) add("用于 $appName")
                 val asrMs = meta?.optLong("asr_ms", 0L) ?: 0L
                 val polishMs = meta?.optLong("polish_ms", 0L) ?: 0L
-                if (asrMs > 0 || polishMs > 0) {
-                    add("识别 ${String.format(Locale.US, "%.1fs", asrMs / 1000.0)} · 整理 ${String.format(Locale.US, "%.1fs", polishMs / 1000.0)}")
-                }
+                if (asrMs > 0) add("识别 ${String.format(Locale.US, "%.1fs", asrMs / 1000.0)}")
+                if (polishMs > 0) add("整理 ${String.format(Locale.US, "%.1fs", polishMs / 1000.0)}")
                 val sc = meta?.optInt("screen_chars", 0) ?: 0
-                if (sc > 0) add("屏幕 $sc 字")
+                if (sc > 0) add("参考屏幕 $sc 字")
                 val usage = meta?.optJSONObject("deep_usage")
                 if (usage != null) {
                     val cost = usage.optDouble("cost_yuan", -1.0)
-                    if (cost >= 0.0) add("约 ${UiKit.formatYuan(cost)}")
+                    if (cost > 0.0) add("费用 ${UiKit.formatYuan(cost)}")
                 }
             }
             val bodyStripped = stripPunct(body)
@@ -518,7 +520,7 @@ class HistoryTab(
                     clockStr = clockFmt.format(dObj),
                     durStr = "${ms / 60_000}:${String.format(Locale.US, "%02d", (ms / 1000) % 60)}",
                     totalSecStr = totalSecStr,
-                    metaSummary = metaParts.joinToString(" · "),
+                    metaSummary = metaParts.chunked(3).joinToString("\n") { it.joinToString(" · ") },
                     body = body,
                     raw = raw,
                     draft = draft,
@@ -808,8 +810,8 @@ class HistoryTab(
         if (prevId.isNotEmpty() && prevId != e.id) notifyEntryChanged(prevId)
         notifyEntryChanged(e.id)
 
-        val key = store.apiKey
         translateIo.execute {
+            val key = store.apiKey
             val raw = runCatching {
                 Core.translateText("https://api.deepseek.com", key, "deepseek-flash", sourceText, lang.zh, lang.nativeName)
             }.getOrDefault("""{"ok":false,"message":"翻译异常，请重试"}""")
@@ -1114,27 +1116,37 @@ class HistoryTab(
                 setPadding(0, 0, 0, activity.px(10))
             }
             val card = UiKit.card(activity, radiusDp = 16).apply {
-                setPadding(activity.px(15), activity.px(12), activity.px(13), activity.px(13))
+                setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
             }
-            // 清爽单行元信息 + 无边框轻操作（告别 6 枚胶囊挤一行）
+            // 元信息独占一行，窄屏和大字号下不与按钮争宽度。
             val metaLine = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted, weight = 400).apply {
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             }
-            val translateBtn = UiKit.textAction(activity, "翻译", R.color.muted)
-            val copyBtn = UiKit.textAction(activity, "复制", R.color.muted)
-            val topRow = UiKit.row(activity).apply {
-                addView(metaLine, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(4) })
-                addView(translateBtn)
-                addView(copyBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(2) })
-            }
-            card.addView(topRow)
+            card.addView(metaLine, UiKit.wide(activity))
 
             val bodyView = UiKit.label(activity, "", UiKit.FS_LABEL, R.color.ink).apply {
                 setLineSpacing(0f, 1.38f)
                 setPadding(0, activity.px(6), activity.px(2), 0)
             }
             card.addView(bodyView, UiKit.wide(activity))
+
+            fun action(label: String, primary: Boolean): TextView {
+                val color = if (primary) R.color.accent_ink else R.color.ink
+                return UiKit.label(activity, label, UiKit.FS_BODY, color, bold = true).apply {
+                    minHeight = activity.px(48)
+                    gravity = Gravity.CENTER
+                    background = UiKit.ripple(activity, if (primary) R.color.accent else R.color.surface_high, 14, !primary)
+                    setPadding(activity.px(6), activity.px(6), activity.px(6), activity.px(6))
+                }
+            }
+            val translateBtn = action("翻译", false)
+            val copyBtn = action("复制", true)
+            val actions = UiKit.row(activity).apply {
+                addView(translateBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(copyBtn, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(10) })
+            }
+            card.addView(actions, UiKit.wide(activity, top = 12))
 
             val trBox = UiKit.well(activity, radiusDp = 12).apply {
                 setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
@@ -1154,9 +1166,9 @@ class HistoryTab(
             }
             trBox.addView(trContentView)
             val trActionRow = UiKit.row(activity).apply { setPadding(0, activity.px(8), 0, 0) }
-            val trCopyBtn = UiKit.pill(activity, "复制译文") {}
+            val trCopyBtn = action("复制译文", true)
             val trRetryBtn = UiKit.pill(activity, "重试", primary = true) {}
-            trActionRow.addView(trCopyBtn)
+            trActionRow.addView(trCopyBtn, UiKit.wide(activity))
             trActionRow.addView(trRetryBtn)
             trBox.addView(trActionRow)
             card.addView(trBox, UiKit.wide(activity, top = 10))
@@ -1171,14 +1183,15 @@ class HistoryTab(
                 UiKit.label(activity, "识别原话", UiKit.FS_META, R.color.muted, bold = true),
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
             )
-            val rawCopyBtn = UiKit.textAction(activity, "复制原话", R.color.accent_ink_soft)
+            val rawCopyBtn = UiKit.pill(activity, "复制原话") {}.apply { minHeight = activity.px(44) }
             rawHeaderRow.addView(rawCopyBtn)
             val rawView = UiKit.label(activity, "", UiKit.FS_HINT, R.color.ink).apply { setLineSpacing(0f, 1.3f) }
             val draftLabel = UiKit.label(activity, "词典纠错后", UiKit.FS_META, R.color.muted, bold = true).apply {
                 setPadding(0, activity.px(8), 0, activity.px(2))
             }
             val draftView = UiKit.label(activity, "", UiKit.FS_HINT, R.color.ink).apply { setLineSpacing(0f, 1.3f) }
-            val metaView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.faint, weight = 400).apply {
+            val metaView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted, weight = 400).apply {
+                setLineSpacing(0f, 1.28f)
                 setPadding(0, activity.px(8), 0, 0)
             }
             val bottomRow = UiKit.row(activity).apply { setPadding(0, activity.px(10), 0, 0) }
@@ -1261,14 +1274,13 @@ class HistoryTab(
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                 )
             }
-            if (e.totalSecStr.isNotEmpty()) sb.append(" · ").append(e.totalSecStr)
+            if (e.totalSecStr.isNotEmpty()) sb.append(" · 等待 ").append(e.totalSecStr)
             if (e.kind == "faithful") sb.append(" · 原话")
             h.metaLine.text = sb
 
-            h.translateBtn.text = if (tr != null) "收起" else "翻译"
-            h.translateBtn.setTextColor(activity.getColor(if (tr != null) R.color.accent_ink_soft else R.color.muted))
+            h.translateBtn.text = if (tr != null) "收起译文" else "翻译"
+            h.translateBtn.setTextColor(activity.getColor(if (tr != null) R.color.accent_ink_soft else R.color.ink))
             h.copyBtn.text = if (copiedId == e.id) "已复制" else "复制"
-            h.copyBtn.setTextColor(activity.getColor(if (copiedId == e.id) R.color.accent_ink_soft else R.color.muted))
 
             h.bodyView.text = if (e.body.isEmpty()) "（无文字）" else UiKit.highlight(activity, e.body, query)
             h.bodyView.maxLines = if (expanded) Int.MAX_VALUE else 4

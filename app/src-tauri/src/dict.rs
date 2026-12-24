@@ -110,11 +110,26 @@ pub fn init() {
     st.rebuild();
 }
 
+/// 局域网合并仅在本地落盘时持写锁，收发数据在锁外完成。
+pub(crate) fn exchange_lan(
+    replica: &valley_store::sync::lan::Replica<'_>,
+    incoming: valley_store::sync::lan::Delta,
+) -> Result<(valley_store::sync::SyncReport, valley_store::sync::lan::Delta), String> {
+    let mut st = cell().write().unwrap();
+    st.ensure_loaded()?;
+    let result = replica.exchange(incoming)?;
+    if result.0.words_changed {
+        st.file = valley_store::words::load_file(replica.dir, replica.device, false)?;
+        st.rebuild();
+    }
+    Ok(result)
+}
+
 /// 云同步拉取更新 `words.json` 后调用，免重启热重建词典匹配器。
 #[allow(dead_code)]
 pub fn reload_from_disk() -> Result<WordsFile, String> {
-    let file = valley_store::words::load_file(&crate::config::dir(), &device_id(), false)?;
     let mut st = cell().write().unwrap();
+    let file = valley_store::words::load_file(&crate::config::dir(), &device_id(), false)?;
     st.file = file.clone();
     st.load_error = None;
     st.rebuild();

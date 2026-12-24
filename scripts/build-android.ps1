@@ -16,13 +16,26 @@ function Run([string]$exe, [string[]]$argv) {
 }
 
 $names = 'ggml\src\libggml-base.so', 'ggml\src\libggml-cpu.so', 'ggml\src\libggml.so', 'src\libtranscribe.so'
-if ($names | Where-Object { -not (Test-Path "$out\$_") }) {
-    if (-not (Test-Path $src)) {
-        Run git @('clone', '--depth', '1', '--branch', 'v0.6.0', 'https://github.com/handy-computer/transcribe.cpp.git', $src)
-        Run git @('-C', $src, 'apply', '--ignore-whitespace', "$root\android\patches\transcribe-cpu-repack.patch")
+if (-not (Test-Path $src)) {
+    Run git @('clone', '--depth', '1', '--branch', 'v0.6.0', 'https://github.com/handy-computer/transcribe.cpp.git', $src)
+}
+# 已有重排补丁的构建缓存也要升级。用补丁自身判断，避免复用缺少新增入口的旧 so。
+function Test-AppliedPatch([string]$file) {
+    $ErrorActionPreference = 'Continue'
+    & git -C $src apply --reverse --check --ignore-whitespace $file 2>$null
+    return $LASTEXITCODE -eq 0
+}
+$prefetch = "$root\android\patches\transcribe-prefetch.patch"
+if (-not (Test-AppliedPatch $prefetch)) {
+    $repack = "$root\android\patches\transcribe-cpu-repack.patch"
+    if (-not (Test-AppliedPatch $repack)) {
+        Run git @('-C', $src, 'apply', '--ignore-whitespace', $repack)
     }
-    $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake'
-    $env:PATH = "$vs\CMake\bin;$vs\Ninja;$env:PATH"
+    Run git @('-C', $src, 'apply', '--ignore-whitespace', $prefetch)
+}
+$vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake'
+$env:PATH = "$vs\CMake\bin;$vs\Ninja;$env:PATH"
+if (-not (Test-Path "$out\build.ninja")) {
     $kleidiArgs = @()
     $cachedKleidi = "$cache\transcribe-android-kleidi\_deps\kleidiai-src"
     if (Test-Path "$cachedKleidi\CMakeLists.txt") {
@@ -35,8 +48,8 @@ if ($names | Where-Object { -not (Test-Path "$out\$_") }) {
         '-DANDROID_STL=c++_static', '-DTRANSCRIBE_BUILD_SHARED=ON', '-DTRANSCRIBE_BUILD_TESTS=OFF', '-DGGML_NATIVE=OFF',
         '-DGGML_CPU_KLEIDIAI=ON',
         '-DGGML_CPU_ARM_ARCH=armv9.2-a+dotprod+i8mm+bf16+fp16+sve+sve2+sme+sme2') + $kleidiArgs)
-    Run cmake @('--build', $out, '-j', '6', '--target', 'transcribe-cli')
 }
+Run cmake @('--build', $out, '-j', '2', '--target', 'transcribe-cli')
 New-Item -ItemType Directory -Force $libs | Out-Null
 foreach ($n in $names) { Run "$llvm\llvm-strip.exe" @('-o', "$libs\$(Split-Path $n -Leaf)", "$out\$n") }
 

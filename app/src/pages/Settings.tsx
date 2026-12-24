@@ -1171,6 +1171,7 @@ const AUDIO_MODES: SegmentItem<'off' | 'last'>[] = [
 interface UiSyncState {
   syncing: boolean
   last_sync_at: number
+  retry_at?: number
   last_error: string
   pending: number
   cursor: number
@@ -1184,6 +1185,74 @@ function formatSyncTime(ms: number): string {
   return sameDay
     ? d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
     : d.toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+}
+
+interface LanState { paired: boolean; last: number; listening: boolean }
+
+function PhoneLink() {
+  const [state, setState] = useState<LanState>()
+  const [qr, setQr] = useState('')
+  const [confirm, setConfirm] = useState(false)
+
+  useEffect(() => {
+    if (!isTauri()) return
+    void invoke<LanState>('lan_status').then(setState).catch(() => {})
+    const off = listen<LanState>('lan-state', ({ payload }) => {
+      setState(payload)
+      setQr('')
+      setConfirm(false)
+    })
+    return () => { void off.then(f => f()) }
+  }, [])
+
+  useEffect(() => {
+    if (!qr) return
+    const timer = window.setTimeout(() => setQr(''), 180000)
+    return () => {
+      window.clearTimeout(timer)
+      void invoke('lan_cancel').catch(() => {})
+    }
+  }, [qr])
+
+  const pair = async () => {
+    if (qr) { setQr(''); return }
+    try {
+      setQr(await invoke<string>('lan_pair'))
+    } catch (e) { toast(String(e)) }
+  }
+
+  const forget = async () => {
+    if (!confirm) { setConfirm(true); return }
+    try {
+      await invoke('lan_forget')
+      setState(await invoke<LanState>('lan_status'))
+      setConfirm(false)
+    } catch (e) { toast(String(e)) }
+  }
+
+  return (
+    <>
+      <Row label="手机直连" help="手机和电脑在同一局域网时，优先直接同步历史和词典。离开局域网后，开启云同步的设备会通过云端补传。一次配对一台手机，重新配对会替换旧手机。">
+        {state?.paired && !qr && (
+          <ActionButton size="sm" onClick={() => void forget()}>{confirm ? '确认解除' : '解除配对'}</ActionButton>
+        )}
+        <ActionButton size="sm" onClick={() => { setConfirm(false); void pair() }}>
+          {qr ? '取消配对' : state?.paired ? '重新配对' : '显示配对码'}
+        </ActionButton>
+      </Row>
+      {qr ? (
+        <div className="well my-2.5 flex flex-col items-center gap-2 px-4 py-4 text-body text-ink">
+          <img width={228} height={228} src={qr} alt="山谷手机配对二维码" />
+          <span>打开手机山谷，在设置里点「扫码配对」</span>
+          <span className="text-hint text-muted">同一局域网可用，3 分钟后失效</span>
+        </div>
+      ) : state?.paired && (
+        <div className="text-hint text-muted py-2">
+          {state.last ? `上次直连 ${formatSyncTime(state.last)}` : '手机已配对，等待连接'}
+        </div>
+      )}
+    </>
+  )
 }
 
 function SystemBody({
@@ -1256,6 +1325,7 @@ function SystemBody({
       <Row label="开机自启动" help="登录 Windows 后山谷自动在托盘里启动，不弹窗口。">
         <CardSwitch ariaLabel="开机自启动" checked={config.autostart} onChange={(v) => void patch({ autostart: v })} />
       </Row>
+      <PhoneLink />
       <Row label="云同步" help="通过私人令牌同步山谷历史与词典（valley.lingcang.page），不同步 DeepSeek Key、设置、录音和 Typeless 历史。">
         <CardSwitch
           ariaLabel="云同步"
@@ -1281,7 +1351,9 @@ function SystemBody({
             <span className={syncState.last_error ? 'text-danger' : 'text-muted'}>
               {syncState.syncing
                 ? '正在同步…'
-                : syncState.last_error
+                : syncState.retry_at && syncState.retry_at > Date.now()
+                  ? `云端待传 ${syncState.pending} 条，${formatSyncTime(syncState.retry_at)} 后可续传`
+                  : syncState.last_error
                   ? syncState.last_error
                   : `上次同步：${formatSyncTime(syncState.last_sync_at)}${syncState.pending > 0 ? ` · 待传 ${syncState.pending} 条` : ''}`}
             </span>

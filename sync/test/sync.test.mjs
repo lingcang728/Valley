@@ -53,6 +53,8 @@ const dup = await sync('pc-1', r1.cursor, [
   { tbl: 'history', id: 'v-1000', data: { source: 'valley', body: '你好山谷' }, updatedAt: 1000 },
 ]);
 assert.equal(dup.acks[0].status, 'applied');
+assert.equal(dup.cursor, r1.cursor);
+assert.equal(dup.acks[0].seq, r1.acks[0].seq);
 assert.equal(mem.db.prepare('SELECT count(*) AS n FROM rows').get().n, 4);
 
 // 4. LWW 冲突解决：晚的赢；时间相同比 device_id；旧时间戳冲突时把远端胜者带回
@@ -109,5 +111,12 @@ for (;;) {
 }
 assert.ok(allPulled.some((r) => r.id === 'p-1' && r.data.body === '手机说的'));
 assert.ok(allPulled.some((r) => r.id === 'v-1000' && r.deleted === true && r.data === null));
+
+const unavailable = await worker.fetch(new Request('https://offline.invalid/sync', {
+  method: 'POST', headers: H, body: JSON.stringify({ deviceId: 'phone', rows: [] }),
+}), { ...env, DB: { prepare() { throw new Error("D1_ERROR: Your account has exceeded D1's free tier daily row write limit. private"); } } });
+assert.equal(unavailable.status, 429);
+assert.ok(Number(unavailable.headers.get('Retry-After')) > 0);
+assert.deepEqual(await unavailable.json(), { error: '今日同步额度已用完', code: 'daily_limit' });
 
 console.log('valley-sync worker tests: ALL PASSED');

@@ -17,6 +17,7 @@ pub mod learn;
 mod perf;
 pub mod polish;
 mod shake;
+mod lan;
 pub mod sync;
 #[cfg(windows)]
 pub mod typeless;
@@ -1718,7 +1719,13 @@ fn open_settings(app: &AppHandle) {
 
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| open_settings(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.get(1).is_some_and(|v| v == "--pair-phone") {
+                let _ = lan::export_pair(app);
+            } else {
+                open_settings(app);
+            }
+        }))
         .invoke_handler(tauri::generate_handler![
             history::history_page,
             history::history_insights,
@@ -1728,6 +1735,10 @@ pub fn run() {
             history::history_download,
             history::history_delete,
             history::history_sync,
+            lan::lan_status,
+            lan::lan_pair,
+            lan::lan_cancel,
+            lan::lan_forget,
             sync::sync_status,
             sync::sync_trigger,
             sync::sync_now,
@@ -1779,6 +1790,10 @@ pub fn run() {
             let cfg = config::get();
             history::start(handle.clone());
             sync::start(handle.clone());
+            lan::start(handle.clone());
+            if std::env::args_os().nth(1).is_some_and(|v| v == "--pair-phone") {
+                let _ = lan::export_pair(&handle);
+            }
             apply_bindings(&cfg);
             win::set_mouse(cfg.shake_ball);
             win::set_autostart(cfg.autostart);

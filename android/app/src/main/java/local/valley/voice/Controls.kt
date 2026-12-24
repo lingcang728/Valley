@@ -350,7 +350,6 @@ class FloatingBlurDock(
     private var pressed = false
     private var lastHoverIdx = selectedIndex
     private var lastMoveTime = 0L
-    private var velocityDpMs = 0.0
     private var velocityTracker: VelocityTracker? = null
 
     private val leftHolder = FloatValueHolder(0f)
@@ -413,7 +412,7 @@ class FloatingBlurDock(
         strokeWidth = 1.85f * d
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 11.5f * resources.displayMetrics.scaledDensity
+        textSize = min(12f * resources.displayMetrics.scaledDensity, 16f * d)
         textAlign = Paint.Align.CENTER
         typeface = UiKit.weight(500)
     }
@@ -449,7 +448,7 @@ class FloatingBlurDock(
 
     /** 供 `ViewPager2.onPageScrolled` 实时同步滑块与背景模糊。 */
     fun setPageProgress(positionOffset: Float) {
-        if (dragging || stops.isEmpty()) return
+        if (pressed || stops.isEmpty()) return
         cancelMotionSprings()
         val maxIdx = (stops.size - 1).coerceAtLeast(0).toFloat()
         val clamped = positionOffset.coerceIn(0f, maxIdx)
@@ -464,22 +463,13 @@ class FloatingBlurDock(
         invalidate()
     }
 
-    fun setSelectedIndex(index: Int, animate: Boolean = true) {
-        val clamped = index.coerceIn(0, (titles.size - 1).coerceAtLeast(0))
-        selectedIndex = clamped
-        lastHoverIdx = clamped
-        if (stops.isEmpty()) {
-            invalidate()
-            return
-        }
-        val target = stops[clamped]
-        if (!animate) {
-            cancelMotionSprings()
-            thumbLeftDp = target.left.toFloat()
-            thumbWidthDp = target.width.toFloat()
-            invalidate()
-            return
-        }
+    fun setSelectedIndex(index: Int, followSwipe: Boolean) {
+        val next = index.coerceIn(titles.indices)
+        // 底栏释放时已经启动了含松手速度的弹簧，同一项的回调不能重新启动它。
+        if (next == selectedIndex) return
+        selectedIndex = next
+        if (pressed || followSwipe || stops.isEmpty()) return
+        val target = stops[next]
         springThumbTo(target.left.toFloat(), target.width.toFloat(), 0f)
     }
 
@@ -613,9 +603,10 @@ class FloatingBlurDock(
         val thumbCenterDp = thumbLeftDp + thumbWidthDp / 2f
 
         val iconSize = 19f * d
-        val iconTop = 10f * d
         val fm = labelPaint.fontMetrics
-        val labelY = h - 11.5f * d - (fm.ascent + fm.descent) / 2f
+        val gap = 3f * d
+        val iconTop = (h - iconSize - gap - (fm.descent - fm.ascent)) / 2f
+        val labelY = iconTop + iconSize + gap - fm.ascent
 
         stops.forEachIndexed { i, s ->
             val near = (1f - abs(thumbCenterDp - s.center.toFloat()) / max(1f, s.width.toFloat())).coerceIn(0f, 1f)
@@ -636,7 +627,8 @@ class FloatingBlurDock(
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (stops.isEmpty()) return false
         val padPx = padDp * d
-        val now = SystemClock.uptimeMillis()
+        if (!pressed && e.actionMasked != MotionEvent.ACTION_DOWN) return true
+        val now = e.eventTime
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 cancelMotionSprings()
@@ -645,7 +637,6 @@ class FloatingBlurDock(
                 downX = e.x
                 downY = e.y
                 lastMoveTime = now
-                velocityDpMs = 0.0
                 dragging = false
                 pressed = true
                 lastHoverIdx = selectedIndex
@@ -665,18 +656,16 @@ class FloatingBlurDock(
                 val dx = e.x - downX
                 val dy = e.y - downY
                 if (!dragging) {
-                    if (abs(dx) > touchSlop * 0.45f) {
-                        dragging = true
-                        animateLift(1f)
-                    } else if (abs(dy) > touchSlop * 2.2f) {
+                    if (max(abs(dx), abs(dy)) <= touchSlop) return true
+                    if (abs(dx) <= abs(dy)) {
                         cancelDrag()
-                        return false
-                    } else {
                         return true
                     }
+                    dragging = true
+                    animateLift(1f)
                 }
                 velocityTracker?.computeCurrentVelocity(1000)
-                velocityDpMs = ((velocityTracker?.xVelocity ?: 0f) / d) / 1000.0
+                val velocityDpMs = ((velocityTracker?.xVelocity ?: 0f) / d) / 1000.0
                 lastMoveTime = now
 
                 val centerDp = ((e.x - padPx) / d + dragOffsetDp).toDouble()
@@ -699,7 +688,7 @@ class FloatingBlurDock(
                 velocityTracker?.recycle()
                 velocityTracker = null
 
-                val releaseVel = if (dragging && now - lastMoveTime <= SegmentStops.VELOCITY_STALE_MS) velocityDpMs else 0.0
+                val releaseVel = if (dragging && now - lastMoveTime <= SegmentStops.VELOCITY_STALE_MS) vxDpSec / 1000.0 else 0.0
                 val targetStop = if (dragging) {
                     val centerDp = ((e.x - padPx) / d + dragOffsetDp).toDouble()
                     SegmentStops.snapStop(stops, centerDp, releaseVel)
@@ -715,14 +704,19 @@ class FloatingBlurDock(
                 val changed = targetStop.index != selectedIndex
                 selectedIndex = targetStop.index
                 lastHoverIdx = targetStop.index
-                springThumbTo(targetStop.left.toFloat(), targetStop.width.toFloat(), if (releaseVel != 0.0) vxDpSec else 0f)
+                val remaining = targetStop.left.toFloat() - thumbLeftDp
+                val speed = if (releaseVel != 0.0 && remaining * vxDpSec > 0f) {
+                    val limit = abs(remaining) * 16f
+                    vxDpSec.coerceIn(-limit, limit)
+                } else 0f
+                springThumbTo(targetStop.left.toFloat(), targetStop.width.toFloat(), speed)
                 if (changed) {
                     if (!wasDragging) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     onSelect(targetStop.index)
                 }
                 return true
             }
-            MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
                 cancelDrag()
                 return true
             }

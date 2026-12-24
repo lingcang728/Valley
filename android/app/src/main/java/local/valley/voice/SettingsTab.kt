@@ -41,6 +41,28 @@ class SettingsTab(
     private lateinit var tokenState: TextView
     private lateinit var syncStatusView: TextView
     private lateinit var syncNowBtn: TextView
+    private lateinit var lanStatus: TextView
+    private lateinit var pairButton: TextView
+    private lateinit var localSync: TextView
+    val scanner = PairScanner(activity, io) { qr ->
+        val host = qr.getJSONArray("hosts").getString(0)
+        BottomSheet.showConfirm(
+            activity, "与这台电脑配对？",
+            "确认这是你电脑山谷显示的二维码（$host）。配对后会双向同步历史和词典，不传录音与密钥。",
+            "配对并同步", danger = false,
+        ) {
+            lanStatus.text = "正在连接电脑…"
+            SyncManager.pair(activity, qr) { result ->
+                if (!activity.isDestroyed) {
+                    refreshSyncState()
+                    result.onFailure { e ->
+                        BottomSheet.showHelp(activity, "直连失败",
+                            if (e is IllegalStateException) e.message.orEmpty() else "请确认两端处于同一 Wi-Fi，并重新生成配对码。")
+                    }
+                }
+            }
+        }
+    }
     private lateinit var syncToggle: Toggle
     private lateinit var syncAutoToggle: Toggle
     private lateinit var modelBox: LinearLayout
@@ -128,6 +150,41 @@ class SettingsTab(
         })
 
         // 2. 云同步
+        page.addView(sectionLabel("电脑直连"), UiKit.wide(activity, top = 16, bottom = 6))
+        page.addView(UiKit.card(activity).apply {
+            lanStatus = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted).apply {
+                setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
+            }
+            addView(lanStatus)
+            val actions = UiKit.row(activity).apply {
+                setPadding(activity.px(14), activity.px(8), activity.px(14), activity.px(12))
+            }
+            pairButton = UiKit.pill(activity, "扫码配对") {
+                if (!store.paired) scanner.show() else {
+                    BottomSheet.showConfirm(activity, "解除电脑配对？", "仅移除本机连接凭据。保留两端历史、词典和云端队列。", "解除配对") {
+                        store.lanPeer = ""
+                        store.lanLast = 0
+                        refreshSyncState()
+                    }
+                }
+            }.apply { minHeight = activity.px(44) }
+            localSync = UiKit.pill(activity, "立即同步", primary = true) {
+                localSync.isEnabled = false
+                SyncManager.triggerNow(activity, manual = true) { result ->
+                    if (!activity.isDestroyed) {
+                        refreshSyncState()
+                        if (result.isFailure && store.lanLast == 0L) {
+                            BottomSheet.showHelp(activity, "电脑暂时未连接", "请确认已连接同一 Wi-Fi，电脑上的山谷正在运行。电脑网络地址变化后可重新配对。")
+                        }
+                    }
+                }
+            }.apply { minHeight = activity.px(44) }
+            actions.addView(pairButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            actions.addView(localSync, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(10) })
+            addView(actions)
+            refreshLan()
+        })
+
         page.addView(sectionLabel("云同步"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             val (masterRow, mToggle) = switchRow(
@@ -145,7 +202,7 @@ class SettingsTab(
                 store.syncEnabled = on
                 if (on) SyncManager.clearAuthError()
                 refreshSyncState()
-                if (on && store.syncAuto && store.syncToken.isNotBlank()) {
+                if (on && store.syncAuto && store.hasSyncToken) {
                     SyncManager.triggerNow(activity, manual = false)
                 }
             }
@@ -156,7 +213,7 @@ class SettingsTab(
             val (autoRow, aToggle) = switchRow(activity, "自动同步", store.syncAuto) { on ->
                 store.syncAuto = on
                 refreshSyncState()
-                if (on && store.syncEnabled && store.syncToken.isNotBlank()) {
+                if (on && store.syncEnabled && store.hasSyncToken) {
                     SyncManager.triggerNow(activity, manual = false)
                 }
             }
@@ -176,7 +233,7 @@ class SettingsTab(
                     syncStatusView.setTextColor(activity.getColor(R.color.danger))
                     return@pill
                 }
-                if (store.syncToken.isBlank()) {
+                if (!store.hasSyncToken) {
                     syncStatusView.text = "请先填写同步令牌"
                     syncStatusView.setTextColor(activity.getColor(R.color.danger))
                     return@pill
@@ -184,7 +241,7 @@ class SettingsTab(
                 syncNowBtn.isEnabled = false
                 syncStatusView.text = "正在同步…"
                 syncStatusView.setTextColor(activity.getColor(R.color.muted))
-                SyncManager.triggerNow(activity, manual = true) {
+                SyncManager.triggerNow(activity, manual = true, cloudOnly = true) {
                     syncNowBtn.isEnabled = true
                     refreshSyncState()
                 }
@@ -268,8 +325,8 @@ class SettingsTab(
             activity.getColor(if (missing == 0) R.color.accent_soft else R.color.danger_soft),
         )
 
-        keyState.text = if (store.apiKey.isEmpty()) "未填  ›" else "已保存  ›"
-        tokenState.text = if (store.syncToken.isEmpty()) "未填  ›" else "已保存  ›"
+        keyState.text = if (!store.hasApiKey) "未填  ›" else "已保存  ›"
+        tokenState.text = if (!store.hasSyncToken) "未填  ›" else "已保存  ›"
         syncToggle.setChecked(store.syncEnabled)
         syncAutoToggle.setChecked(store.syncAuto)
 
@@ -284,7 +341,7 @@ class SettingsTab(
                 BottomSheet.showHelp(
                     activity,
                     "模型常驻内存",
-                    "开启后识别模型在服务启动时自动预热并持续留在内存中，断断续续说话每次都能走热启动秒出字（仅在系统内存极度吃紧时自动让出）。\n\n关闭后，10 分钟不用会自动释放约 1.8 GB 内存，下次开口需重新冷装载（8 核并行约 3.4 秒）。",
+                    "开启后识别模型在服务启动时自动预热。系统可能暂时换出部分数据，山谷会在录音时按需预读。\n\n关闭后，10 分钟不用会自动释放约 1.8 GB 内存，下次开口需重新冷装载（8 核并行约 3.4 秒）。",
                 )
             },
         ) { on ->
@@ -294,8 +351,6 @@ class SettingsTab(
             } else if (!on) {
                 Core.rest(activity)
             }
-            main.removeCallbacks(pollRuntime)
-            main.postDelayed(pollRuntime, 350L)
         }
         modelBox.addView(keepRow)
         modelBox.addView(UiKit.line(activity))
@@ -327,13 +382,18 @@ class SettingsTab(
                 append(" · 识别 ").append(fmtSec(t.asrMs))
                 if (t.loadMs > 0) append("（冷装载 ").append(fmtSec(t.loadMs)).append("）")
                 if (t.polishMs > 0) append(" · 整理 ").append(fmtSec(t.polishMs))
-                append(" · 上屏 ").append(fmtSec(t.commitDispatchMs))
+                append(" · 停麦后共 ").append(fmtSec(t.commitDispatchMs))
                 append(" · 读回 ").append(
                     when (t.readbackStatus) {
                         "verified" -> "已核实"
                         "unreadable" -> "不可读回"
                         "rejected" -> "拒收"
-                        else -> t.readbackStatus
+                        "no_input" -> "无输入框"
+                        "secret_blocked" -> "密码框"
+                        "switched_input" -> "输入框已切换"
+                        "error" -> "识别出错"
+                        "empty" -> "未检测到语音"
+                        else -> "未核实"
                     },
                 )
             }
@@ -356,6 +416,11 @@ class SettingsTab(
         "$mb MB"
     }
 
+    fun refreshRuntimeSoon() {
+        main.removeCallbacks(pollRuntime)
+        main.postDelayed(pollRuntime, 350L)
+    }
+
     private fun refreshModelRuntime() {
         main.removeCallbacks(pollRuntime)
         io.execute {
@@ -367,7 +432,7 @@ class SettingsTab(
             val (pssMb, rssMb) = runCatching { Core.processMemoryMb() }.getOrDefault(0 to 0)
             val memMb = if (pssMb > 0) pssMb else rssMb
             val label = when (st) {
-                "loaded" -> if (loadMs > 0) "已驻留 · 装载 ${fmtSec(loadMs)}" else "已驻留内存"
+                "loaded" -> if (loadMs > 0) "已加载 · 上次 ${fmtSec(loadMs)}" else "已加载"
                 "loading" -> "正在并行装载…"
                 else -> "未装载"
             }
@@ -421,7 +486,26 @@ class SettingsTab(
         }
     }
 
+    private val refreshAfterQuota = Runnable {
+        if (!activity.isDestroyed) refreshSyncState()
+    }
+
+    private fun refreshLan() {
+        val paired = store.paired
+        val last = store.lanLast
+        pairButton.text = if (paired) "解除配对" else "扫码配对"
+        localSync.visibility = if (paired) View.VISIBLE else View.GONE
+        localSync.isEnabled = !SyncManager.syncing
+        lanStatus.text = when {
+            !paired -> "同一 Wi-Fi 下与电脑直接同步历史和词典"
+            last > 0L -> "上次直连 " + SimpleDateFormat("M月d日 HH:mm:ss", Locale.CHINA).format(Date(last))
+            store.syncEnabled -> "电脑已配对 · 直连不可用时走云端"
+            else -> "电脑已配对 · 等待直连"
+        }
+    }
+
     fun refreshSyncState() {
+        refreshLan()
         io.execute {
             Core.ensureStoreSync(activity)
             val raw = runCatching { Core.syncState() }.getOrDefault("{}")
@@ -429,12 +513,19 @@ class SettingsTab(
             val lastAt = o.optLong("last_sync_at", 0L)
             val lastErr = o.optString("last_error")
             val pending = o.optLong("pending", 0L)
+            val retryAt = o.optLong("retry_at")
             activity.runOnUiThread {
+                val waiting = store.syncEnabled && retryAt > System.currentTimeMillis()
                 val (text, isErr) = when {
                     SyncManager.syncing -> "正在同步…" to false
                     !store.syncEnabled -> "云同步已关闭" to false
-                    store.syncToken.isBlank() -> "请先填写同步令牌" to true
+                    !store.hasSyncToken -> "请先填写同步令牌" to true
                     SyncManager.authFailed -> "令牌不对，请更新同步令牌后重试" to true
+                    waiting -> {
+                        val time = SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(retryAt))
+                        val action = if (store.syncAuto) "后自动续传" else "后可手动同步"
+                        "今日额度已用完 · 待传 $pending 条\n$time$action" to false
+                    }
                     lastErr.isNotEmpty() -> {
                         val extra = if (pending > 0) " · 待传 $pending 条" else ""
                         "$lastErr$extra" to true
@@ -449,7 +540,13 @@ class SettingsTab(
                 }
                 syncStatusView.text = text
                 syncStatusView.setTextColor(activity.getColor(if (isErr) R.color.danger else R.color.muted))
-                syncNowBtn.isEnabled = !SyncManager.syncing
+                syncNowBtn.isEnabled = !SyncManager.syncing && !waiting
+                syncNowBtn.text = if (waiting) "等待恢复" else "立即同步"
+                syncNowBtn.alpha = if (waiting) 0.55f else 1f
+                syncStatusView.removeCallbacks(refreshAfterQuota)
+                if (waiting && syncStatusView.isAttachedToWindow) {
+                    syncStatusView.postDelayed(refreshAfterQuota, (retryAt - System.currentTimeMillis()).coerceAtLeast(1L))
+                }
             }
         }
     }
@@ -465,7 +562,7 @@ class SettingsTab(
 
             val keyInput = EditText(activity).apply {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                hint = if (store.apiKey.isEmpty()) "输入 sk-… 密钥" else "输入新密钥以替换"
+                hint = if (!store.hasApiKey) "输入 sk-… 密钥" else "输入新密钥以替换"
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
@@ -484,7 +581,7 @@ class SettingsTab(
             val testBtn = UiKit.pill(activity, "测试连通", primary = true) {}
             val saveBtn = UiKit.pill(activity, "保存密钥") {}
             val delBtn = UiKit.pill(activity, "删除", danger = true) {}
-            delBtn.visibility = if (store.apiKey.isNotEmpty()) View.VISIBLE else View.GONE
+            delBtn.visibility = if (store.hasApiKey) View.VISIBLE else View.GONE
 
             keyInput.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -582,7 +679,7 @@ class SettingsTab(
             )
             val input = EditText(activity).apply {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                hint = if (store.syncToken.isEmpty()) "输入云同步私人令牌" else "已加密保存，输入新的会替换"
+                hint = if (!store.hasSyncToken) "输入云同步私人令牌" else "已加密保存，输入新的会替换"
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.faint))
@@ -598,7 +695,7 @@ class SettingsTab(
 
             body.addView(
                 UiKit.row(activity).apply {
-                    if (store.syncToken.isNotEmpty()) {
+                    if (store.hasSyncToken) {
                         addView(UiKit.pill(activity, "清空", danger = true) {
                             store.syncToken = ""
                             SyncManager.clearAuthError()

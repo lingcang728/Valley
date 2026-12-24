@@ -28,6 +28,7 @@ type Decoded = Result<DecodedPiece, String>;
 pub enum Job {
     Load(String, Sender<Result<u64, String>>),
     Unload,
+    Prefetch(Arc<AtomicBool>),
     Decode {
         pcm: Vec<f32>,
         enqueued_at: Instant,
@@ -37,7 +38,12 @@ pub enum Job {
 }
 
 /// 识别线程的主循环。`open` 装模型，返回的闭包识别一段；模型不在时 Decode 按记住的路径自己装。
-pub fn worker<R>(jobs: Receiver<Job>, open: impl Fn(&str) -> Result<R, String>, mut run: impl FnMut(&mut R, &[f32]) -> Result<String, String>) {
+pub fn worker<R>(
+    jobs: Receiver<Job>,
+    open: impl Fn(&str) -> Result<R, String>,
+    prefetch: impl Fn(&mut R, &AtomicBool),
+    mut run: impl FnMut(&mut R, &[f32]) -> Result<String, String>,
+) {
     let mut path = String::new();
     let mut engine: Option<R> = None;
     for job in jobs {
@@ -58,6 +64,13 @@ pub fn worker<R>(jobs: Receiver<Job>, open: impl Fn(&str) -> Result<R, String>, 
                 let _ = reply.send(Ok(t.elapsed().as_millis() as u64));
             }
             Job::Unload => engine = None,
+            Job::Prefetch(stop) => {
+                if let Some(engine) = engine.as_mut() {
+                    if !stop.load(Ordering::Acquire) {
+                        prefetch(engine, &stop);
+                    }
+                }
+            }
             Job::Decode { pcm, enqueued_at, cancelled, reply } => {
                 if cancelled.load(Ordering::Acquire) {
                     continue;
@@ -135,6 +148,7 @@ pub struct Dictation {
     checked: usize,
     parts: Vec<(Receiver<Decoded>, bool)>,
     cancelled: Arc<AtomicBool>,
+    stop_prefetch: Arc<AtomicBool>,
     screen: ScreenText,
     screen_reads: u32,
     screen_ms: u32,
@@ -143,7 +157,10 @@ pub struct Dictation {
 
 impl Dictation {
     pub fn new(jobs: Sender<Job>) -> Self {
+        let stop_prefetch = Arc::new(AtomicBool::new(false));
+        let _ = jobs.send(Job::Prefetch(stop_prefetch.clone()));
         Self {
+            stop_prefetch,
             jobs,
             pcm: Vec::with_capacity(RATE as usize * 60),
             from: 0,
@@ -169,6 +186,9 @@ impl Dictation {
             return;
         }
         self.checked = self.pcm.len();
+        if self.pcm.len() - self.from <= Cuts::PHONE.segment * (RATE as usize / 50) {
+            return;
+        }
         if let Some(n) = cut_segment(&self.pcm[self.from..], RATE, Cuts::PHONE) {
             self.submit(self.from + n);
         }
@@ -176,6 +196,7 @@ impl Dictation {
 
     /// 送去识别 `from..end`，往前多带 1.2 秒，切口处的字才有上下文。
     fn submit(&mut self, end: usize) {
+        self.stop_prefetch.store(true, Ordering::Release);
         let lead = overlap_samples(RATE).min(self.from);
         let (reply, rx) = mpsc::channel();
         let pcm = self.pcm[self.from - lead..end].to_vec();
@@ -191,6 +212,7 @@ impl Dictation {
 
     /// 停麦后立刻提交尾段识别，让后台读屏收尾与最后一段识别并行，消除串行等待。
     pub fn flush_tail(&mut self) {
+        self.stop_prefetch.store(true, Ordering::Release);
         if self.released_at.is_none() {
             self.released_at = Some(Instant::now());
         }
@@ -311,6 +333,7 @@ impl Dictation {
 
 impl Drop for Dictation {
     fn drop(&mut self) {
+        self.stop_prefetch.store(true, Ordering::Release);
         self.cancelled.store(true, Ordering::Release);
     }
 }
@@ -321,7 +344,7 @@ mod tests {
 
     fn start(run: impl FnMut(&mut (), &[f32]) -> Result<String, String> + Send + 'static) -> Sender<Job> {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || worker(rx, |_| Ok(()), run));
+        std::thread::spawn(move || worker(rx, |_| Ok(()), |_, _| {}, run));
         tx
     }
 

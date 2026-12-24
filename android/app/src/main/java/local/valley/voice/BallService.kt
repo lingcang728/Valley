@@ -81,6 +81,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         store.onChange(this, true)
         thread(name = "valley-store-init") {
             Core.ensureStoreSync(this@BallService)
+            SyncManager.restoreRetry(applicationContext)
             if (store.keepModelLoaded && Core.model(this@BallService) != null) {
                 Core.preloadIfIdle(this@BallService)
             }
@@ -167,7 +168,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (phase != Phase.IDLE) return
-        val critical = level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        // UI_HIDDEN (20) 只是离开界面，不能当成 RUNNING_CRITICAL (15)。
+        val critical = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         val nonResidentBg = !::store.isInitialized || (!store.keepModelLoaded && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         if (critical || nonResidentBg) {
             Log.i(TAG, "onTrimMemory level=$level releasing model")
@@ -197,14 +200,14 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             ball = null
             return
         }
-        if (typing && phase == Phase.IDLE && Core.model(this) != null) {
-            Core.preloadIfIdle(this)
-        }
+        if (typing && phase == Phase.IDLE && ball == null) Core.preloadIfIdle(this)
         val screen = wm.maximumWindowMetrics.bounds
         val half = px(BallView.WINDOW) / 2
         var cy = (screen.height() * store.ballY).toInt()
         // 别压在键盘上。键盘收起后按记住的位置回去。
         if (typing) cy = minOf(cy, keyboard.top - half - px(6))
+        val oldX = ballAt.x
+        val oldY = ballAt.y
         ballAt.y = cy.coerceIn(px(48), screen.height() - px(120)) - half
         ballAt.x = if (store.ballRight) screen.width() - half * 2 else 0
         val b = ball
@@ -212,8 +215,10 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             ball = BallView(this, this).also {
                 it.right = store.ballRight
                 wm.addView(it, ballAt)
+                if (phase == Phase.WORKING) it.show(BallView.State.WORKING)
+                if (phase == Phase.RECORDING) it.show(BallView.State.LISTENING)
             }
-        } else if (b.isAttachedToWindow) {
+        } else if (b.isAttachedToWindow && (oldX != ballAt.x || oldY != ballAt.y || b.right != store.ballRight)) {
             b.right = store.ballRight
             wm.updateViewLayout(b, ballAt)
         }
@@ -275,8 +280,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             say("麦克风打不开")
             return
         }
-        if (store.deep && store.readScreen && store.apiKey.isNotBlank()) {
-            screen.start()
+        if (store.deep && store.readScreen && store.hasApiKey) {
+            screen.start { store.apiKey.isNotBlank() }
         }
         phase = Phase.RECORDING
         recordingStartedAt = System.currentTimeMillis()
@@ -300,12 +305,6 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         val target = target()
         val startedAt = if (recordingStartedAt > 0L) recordingStartedAt else System.currentTimeMillis()
         val deepMode = store.deep
-        val how = JSONObject()
-            .put("deep", deepMode)
-            .put("base", "https://api.deepseek.com")
-            .put("model", "deepseek-flash")
-            .put("key", store.apiKey)
-            .put("style", styleFor(target.app))
         thread(name = "valley-finish") {
             val tMic0 = SystemClock.elapsedRealtime()
             mic.stop()
@@ -318,6 +317,12 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             screen.stopAndAwait(ScreenReader.STOP_WAIT_MS)
             val screenWaitMs = SystemClock.elapsedRealtime() - tScr0
 
+            val how = JSONObject()
+                .put("deep", deepMode)
+                .put("base", "https://api.deepseek.com")
+                .put("model", "deepseek-flash")
+                .put("key", if (deepMode) store.apiKey else "")
+                .put("style", styleFor(target.app))
             val out = Outcome(Core.finish(how.toString()))
             Core.logDebugOutcome(this@BallService, target.app, out)
 
@@ -504,7 +509,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         (h * android.content.res.Resources.getSystem().displayMetrics.density).toInt(),
         LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         // 不抢焦点，输入框和键盘保持原样。
-        LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_LAYOUT_IN_SCREEN or LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        LayoutParams.FLAG_HARDWARE_ACCELERATED or LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_LAYOUT_IN_SCREEN or LayoutParams.FLAG_LAYOUT_NO_LIMITS,
         PixelFormat.TRANSLUCENT,
     ).apply {
         gravity = Gravity.TOP or Gravity.LEFT

@@ -13,6 +13,7 @@ use valley_text::dict::{SyncContextGroup, SyncSuggestion, WordEntry, WordState, 
 
 use crate::history;
 use crate::words;
+pub mod lan;
 
 pub const DEFAULT_ENDPOINT: &str = "https://valley.lingcang.page";
 const PUSH_BATCH: usize = 100;
@@ -31,6 +32,8 @@ pub struct SyncConfig {
 pub struct SyncState {
     pub last_sync_at: i64,
     pub last_error: String,
+    #[serde(default)]
+    pub retry_at: i64,
     pub pending: i64,
     pub cursor: i64,
 }
@@ -91,7 +94,7 @@ pub struct SyncRequest {
     pub rows: Vec<WireRowIn>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct SyncResponse {
     #[serde(default)]
     pub ok: bool,
@@ -103,6 +106,8 @@ pub struct SyncResponse {
     pub cursor: i64,
     #[serde(default)]
     pub more: bool,
+    #[serde(skip)]
+    pub retry_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,7 +183,8 @@ pub fn read_state(data_dir: &Path, owner: &str, device: &str) -> Result<SyncStat
     Ok(read_state_db(&db))
 }
 
-/// 扫描 `words.json` 中由本设备写入且 `updated > words_acked_ts` 的记录，自动补入 `sync_outbox`。
+/// 将本机词典快照中尚未登记的改动补入队列。入队进度与队列同事务落盘，
+/// 网络回执只负责移除对应行，翻页、查看状态和断网重试都不会复活已确认的批次。
 /// 解决「`words.json` 写盘成功但 `sync_outbox` 入队失败或中途掉电」导致的漏传风险；
 /// 只扫描 `row.device == device`，绝不回传远端拉取的行。
 pub fn reconcile_local_words_outbox(
@@ -189,20 +195,21 @@ pub fn reconcile_local_words_outbox(
     if device.is_empty() {
         return Ok(0);
     }
-    let acked_ts: i64 = get_meta(db, "words_acked_ts").parse().unwrap_or(0);
+    let enqueued_ts = get_meta(db, "words_enqueued_ts").parse::<i64>()
+        .or_else(|_| get_meta(db, "words_acked_ts").parse()).unwrap_or(0);
     let mut missing: Vec<(&'static str, &str, i64)> = Vec::new();
     for w in &words_file.words {
-        if w.device == device && w.updated > acked_ts {
+        if w.device == device && w.updated > enqueued_ts {
             missing.push(("word", &w.id, w.updated));
         }
     }
     for c in &words_file.contexts {
-        if c.device == device && c.updated > acked_ts {
+        if c.device == device && c.updated > enqueued_ts {
             missing.push(("context", &c.id, c.updated));
         }
     }
     for s in &words_file.suggestions {
-        if s.device == device && s.updated > acked_ts {
+        if s.device == device && s.updated > enqueued_ts {
             missing.push(("suggestion", &s.id, s.updated));
         }
     }
@@ -222,36 +229,15 @@ pub fn reconcile_local_words_outbox(
                 .map_err(|e| format!("补录词典队列失败：{e}"))?;
         }
     }
+    let latest = missing.iter().map(|row| row.2).max().unwrap_or(enqueued_ts);
+    // 同步与设置页可能同时补录，旧快照不能把进度倒退。
+    tx.execute(
+        "INSERT INTO sync_meta(key,value) VALUES('words_enqueued_ts',?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(sync_meta.value AS INTEGER) < ?1",
+        [latest],
+    ).map_err(|e| format!("写词典入队进度失败：{e}"))?;
     tx.commit().map_err(|e| format!("提交补录词典队列失败：{e}"))?;
     Ok(missing.len())
-}
-
-fn max_local_words_ts(words_file: &WordsFile, device: &str) -> i64 {
-    if device.is_empty() {
-        return 0;
-    }
-    let mw = words_file
-        .words
-        .iter()
-        .filter(|w| w.device == device)
-        .map(|w| w.updated)
-        .max()
-        .unwrap_or(0);
-    let mc = words_file
-        .contexts
-        .iter()
-        .filter(|c| c.device == device)
-        .map(|c| c.updated)
-        .max()
-        .unwrap_or(0);
-    let ms = words_file
-        .suggestions
-        .iter()
-        .filter(|s| s.device == device)
-        .map(|s| s.updated)
-        .max()
-        .unwrap_or(0);
-    mw.max(mc).max(ms)
 }
 
 pub fn read_state_db(db: &Connection) -> SyncState {
@@ -264,6 +250,7 @@ pub fn read_state_db(db: &Connection) -> SyncState {
     SyncState {
         last_sync_at,
         last_error,
+        retry_at: get_meta(db, "retry_at").parse().unwrap_or(0),
         pending,
         cursor,
     }
@@ -337,6 +324,7 @@ pub fn sync_http(data_dir: &Path, cfg: &SyncConfig) -> Result<SyncReport, String
 
 fn post_sync_http(url: &str, token: &str, req: &SyncRequest) -> Result<SyncResponse, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(15)))
         .max_idle_connections(0)
         .build()
@@ -348,15 +336,23 @@ fn post_sync_http(url: &str, token: &str, req: &SyncRequest) -> Result<SyncRespo
         .header("Authorization", &format!("Bearer {token}"))
         .send_json(req);
     match res {
-        Ok(mut resp) => resp
-            .body_mut()
-            .read_json::<SyncResponse>()
-            .map_err(|e| format!("同步返回格式异常：{e}")),
-        Err(ureq::Error::StatusCode(401)) => Err("令牌不对".into()),
-        Err(ureq::Error::StatusCode(code)) if code >= 500 => {
-            Err(format!("同步服务暂时不可用（HTTP {code}）"))
-        }
-        Err(ureq::Error::StatusCode(code)) => Err(format!("同步请求被拒绝（HTTP {code}）")),
+        Ok(mut resp) => match resp.status().as_u16() {
+            200 => resp.body_mut().read_json::<SyncResponse>().map_err(|e| format!("同步返回格式异常：{e}")),
+            401 => Err("令牌不对".into()),
+            429 => {
+                let seconds = resp.headers().get("retry-after").and_then(|h| h.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok()).unwrap_or(60).clamp(1, 86_400);
+                let daily = resp.body_mut().read_json::<serde_json::Value>()
+                    .is_ok_and(|v| v["code"] == "daily_limit");
+                if daily {
+                    Ok(SyncResponse { retry_secs: Some(seconds), ..Default::default() })
+                } else {
+                    Err("同步请求过于频繁，请稍后重试".into())
+                }
+            }
+            code if code >= 500 => Err(format!("同步服务暂时不可用（HTTP {code}）")),
+            code => Err(format!("同步请求被拒绝（HTTP {code}）")),
+        },
         Err(ureq::Error::Timeout(_)) => Err("同步超时，连不上服务器".into()),
         Err(_) => Err("连不上同步服务器".into()),
     }
@@ -375,16 +371,22 @@ pub fn sync_with_transport(
         .map_err(|e| format!("历史库打开失败：{e}"))?;
 
     bootstrap_outbox_if_needed(&mut db, &words_file)?;
+    const QUOTA: &str = "今日云同步额度已用完";
+    let retry_at = get_meta(&db, "retry_at").parse::<i64>().unwrap_or(0);
+    if retry_at > crate::now_ms() {
+        return Err(QUOTA.into());
+    }
+    if retry_at != 0 {
+        set_meta(&db, "retry_at", "0")?;
+    }
 
     let mut report = SyncReport::default();
     let mut cursor: i64 = get_meta(&db, "cursor").parse().unwrap_or(0);
-    let mut snapshot_words_ts: i64 = 0;
 
     for _page in 0..MAX_PAGES_PER_RUN {
         // 每轮推送前重新读盘并补录可能漏入队的本机词典改动，确保写盘成功但入队失败/掉电的改动自动补传。
         words_file = words::load_file(data_dir, device, false)?;
-        let _ = reconcile_local_words_outbox(&mut db, &words_file, device);
-        snapshot_words_ts = snapshot_words_ts.max(max_local_words_ts(&words_file, device));
+        reconcile_local_words_outbox(&mut db, &words_file, device)?;
         let batch = load_outbox_batch(&db, &words_file, PUSH_BATCH)?;
         let sent_keys: Vec<(String, String, i64)> = batch.iter().map(|b| (b.tbl.clone(), b.id.clone(), b.outbox_updated)).collect();
         let wire_rows: Vec<WireRowIn> = batch.into_iter().map(|b| b.wire).collect();
@@ -396,7 +398,14 @@ pub fn sync_with_transport(
             rows: wire_rows,
         };
         let resp = match transport(&req) {
-            Ok(r) => r,
+            Ok(r) if r.retry_secs.is_some() => {
+                let retry_at = crate::now_ms() + (r.retry_secs.unwrap_or(60) as i64 + 2) * 1000;
+                set_meta(&db, "retry_at", &retry_at.to_string())?;
+                set_meta(&db, "last_error", QUOTA)?;
+                return Err(QUOTA.into());
+            }
+            Ok(r) if r.ok => r,
+            Ok(_) => return Err("同步返回结果无效".into()),
             Err(e) => {
                 let _ = set_meta(&db, "last_error", &e);
                 return Err(e);
@@ -429,11 +438,13 @@ pub fn sync_with_transport(
                 .rows
                 .iter()
                 .any(|r| matches!(r.tbl.as_str(), "word" | "context" | "suggestion"));
+            // 直连和云端都在本地写事务内重新读词典、合并并落盘，避免两条通道覆盖彼此。
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("应用远端改动事务失败：{e}"))?;
             if has_word_rows {
                 words_file = words::load_file(data_dir, device, false)?;
             }
             let mut page_words_dirty = false;
-            let tx = db.transaction().map_err(|e| format!("应用远端改动事务失败：{e}"))?;
             for row in &resp.rows {
                 match row.tbl.as_str() {
                     "history" => {
@@ -460,11 +471,11 @@ pub fn sync_with_transport(
                 }
                 report.pulled += 1;
             }
-            tx.commit().map_err(|e| format!("提交远端历史改动失败：{e}"))?;
             if page_words_dirty {
                 words::write_atomic(data_dir, &words_file)?;
                 report.words_changed = true;
             }
+            tx.commit().map_err(|e| format!("提交远端历史改动失败：{e}"))?;
         }
 
         if resp.cursor > cursor {
@@ -483,20 +494,6 @@ pub fn sync_with_transport(
                 .any(|a| matches!(a.status.as_str(), "applied" | "conflict"));
         if !resp.more && (remaining == 0 || !made_progress) {
             break;
-        }
-    }
-
-    let remaining_word_outbox: i64 = db
-        .query_row(
-            "SELECT count(*) FROM sync_outbox WHERE tbl IN ('word','context','suggestion')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(1);
-    if remaining_word_outbox == 0 && snapshot_words_ts > 0 {
-        let prev_acked: i64 = get_meta(&db, "words_acked_ts").parse().unwrap_or(0);
-        if snapshot_words_ts > prev_acked {
-            let _ = set_meta(&db, "words_acked_ts", &snapshot_words_ts.to_string());
         }
     }
 
@@ -904,6 +901,7 @@ mod tests {
                 rows: pulled,
                 cursor: self.seq,
                 more: false,
+                retry_secs: None,
             }
         }
     }
@@ -1150,6 +1148,64 @@ mod tests {
     }
 
     #[test]
+    fn daily_limit_preserves_queue_and_resumes_after_retry_at() {
+        let dir = std::env::temp_dir().join(format!("valley-limit-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        words::migrate_if_needed(&dir, "phone").unwrap();
+        let mut wf = words::load_file(&dir, "phone", false).unwrap();
+        words::save_word(&mut wf, "RetryTest", vec![], WordState::Active, None, "phone").unwrap();
+        words::write_atomic(&dir, &wf).unwrap();
+        let limited = sync_with_transport(&dir, "owner", "phone", |_| {
+            Ok(SyncResponse { retry_secs: Some(3600), ..Default::default() })
+        });
+        assert!(limited.unwrap_err().contains("额度"));
+        let first = read_state(&dir, "owner", "phone").unwrap();
+        assert!(first.pending > 0 && first.retry_at > crate::now_ms());
+        assert!(sync_with_transport(&dir, "owner", "phone", |_| panic!("提前发送")).is_err());
+        let db = history::open(&dir.join("history.sqlite3"), "owner", "phone", false).unwrap();
+        set_meta(&db, "retry_at", "1").unwrap();
+        drop(db);
+        let mut server = FakeServer::default();
+        let report = sync_with_transport(&dir, "owner", "phone", |req| Ok(server.handle(req))).unwrap();
+        assert_eq!(report.pending, 0);
+        assert_eq!(read_state(&dir, "owner", "phone").unwrap().retry_at, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictionary_pages_survive_http_500_and_status_reads_without_requeue() {
+        let dir = std::env::temp_dir().join(format!("valley-pages-{}", crate::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut server = FakeServer::default();
+        sync_with_transport(&dir, "owner", "phone", |req| Ok(server.handle(req))).unwrap();
+        let mut wf = words::load_file(&dir, "phone", false).unwrap();
+        for i in 0..269 {
+            words::save_word(&mut wf, &format!("BatchTerm{i}"), vec![], WordState::Active, None, "phone").unwrap();
+        }
+        words::write_atomic(&dir, &wf).unwrap();
+        let mut sizes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let failure = sync_with_transport(&dir, "owner", "phone", |req| {
+            sizes.push(req.rows.len());
+            if sizes.len() == 2 { return Err("HTTP 500".into()); }
+            for row in &req.rows { assert!(seen.insert(row.id.clone())); }
+            Ok(server.handle(req))
+        });
+        assert_eq!(failure.unwrap_err(), "HTTP 500");
+        assert_eq!(read_state(&dir, "owner", "phone").unwrap().pending, 169);
+        let report = sync_with_transport(&dir, "owner", "phone", |req| {
+            sizes.push(req.rows.len());
+            for row in &req.rows { assert!(seen.insert(row.id.clone())); }
+            Ok(server.handle(req))
+        }).unwrap();
+        assert_eq!(sizes, [100, 100, 100, 69]);
+        assert_eq!(seen.len(), 269);
+        assert_eq!(report.pending, 0);
+        assert_eq!(read_state(&dir, "owner", "phone").unwrap().pending, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reconcile_recovers_missing_outbox_after_words_write_without_looping_remote() {
         let root = std::env::temp_dir().join(format!("valley-reconcile-{}", crate::new_id()));
         let dir = root.join("phone");
@@ -1190,7 +1246,7 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                Ok(SyncResponse { ok: true, acks, rows, cursor: 100, more: false })
+                Ok(SyncResponse { ok: true, acks, rows, cursor: 100, more: false, retry_secs: None })
             })
         };
 

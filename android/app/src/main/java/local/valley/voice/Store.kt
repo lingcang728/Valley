@@ -87,6 +87,10 @@ class Store(context: Context) {
         get() = prefs.getFloat("ball_y", 0.5f)
         set(v) = prefs.edit().putFloat("ball_y", v).apply()
 
+    // 界面与调度只判断是否已保存，真正使用前在后台解密。
+    val hasApiKey: Boolean get() = prefs.contains("key")
+    val hasSyncToken: Boolean get() = prefs.contains("sync_token")
+
     var apiKey: String
         get() = prefs.getString("key", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
         set(v) = prefs.edit().putString("key", v.trim().ifEmpty { null }?.let(::seal)).apply()
@@ -113,6 +117,15 @@ class Store(context: Context) {
     var syncToken: String
         get() = prefs.getString("sync_token", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
         set(v) = prefs.edit().putString("sync_token", v.trim().ifEmpty { null }?.let(::seal)).apply()
+
+    val paired: Boolean get() = prefs.contains("lan_peer")
+    var lanPeer: String
+        get() = prefs.getString("lan_peer", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
+        set(value) = prefs.edit().putString("lan_peer", value.takeIf { it.isNotBlank() }?.let(::seal)).apply()
+
+    var lanLast: Long
+        get() = prefs.getLong("lan_last", 0L)
+        set(value) = prefs.edit().putLong("lan_last", value).apply()
 
     var syncRevision: Long
         get() = prefs.getLong("sync_rev", 0L)

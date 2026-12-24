@@ -49,16 +49,17 @@ class ScreenReader(private val service: AccessibilityService) {
     }
     @Volatile private var current: Session? = null
 
-    fun start() {
+    fun start(canRead: () -> Boolean) {
         current?.stop()
         val session = Session()
         current = session
         worker.execute {
             val started = SystemClock.elapsedRealtime()
             try {
+                if (!canRead()) return@execute
                 while (!session.stopped && SystemClock.elapsedRealtime() - started < MAX_DURATION_MS) {
                     val snap = runCatching { readOnce() }.getOrNull()
-                    if (snap != null && (!session.stopped || session.reads == 0)) {
+                    if (snap != null && current === session && (!session.stopped || session.reads == 0)) {
                         runCatching {
                             Core.pushScreen(snap.title, snap.before, snap.after, snap.visible, snap.ms)
                         }
@@ -79,11 +80,11 @@ class ScreenReader(private val service: AccessibilityService) {
     /** 停下并等第一遍读屏（如果还没读完），最多等 waitMs 毫秒。 */
     fun stopAndAwait(waitMs: Long = STOP_WAIT_MS) {
         val session = current ?: return
-        current = null
         session.stop()
         if (session.reads == 0 && waitMs > 0) {
             runCatching { session.firstDone.await(waitMs, TimeUnit.MILLISECONDS) }
         }
+        if (current === session) current = null
     }
 
     fun cancel() {
