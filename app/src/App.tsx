@@ -1,7 +1,10 @@
 import { Component, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { lessMotion, type ThemeOrigin } from '@alightjs/core'
 import { IconProvider, SegmentTrack, type SegmentItem } from '@alightjs/react'
+import { HugeiconsIcon } from '@hugeicons/react'
+import { Cancel01Icon, MinusSignIcon, SquareIcon } from '@hugeicons/core-free-icons'
 import { AlightIcon } from '@/components/AlightIcons'
 import { ToastHost } from '@/components/Toast'
 import { isTauri } from '@/lib/config'
@@ -179,19 +182,32 @@ export function App() {
     return () => removeEventListener('hashchange', on)
   }, [])
 
+  const startDrag = (e: React.MouseEvent<HTMLElement>) => {
+    if (!isTauri() || e.button !== 0) return
+    if ((e.target as HTMLElement).closest('button, a, input, [role="tablist"], .al-segment-track')) return
+    if (e.detail === 2) {
+      void getCurrentWindow().toggleMaximize().catch(() => {})
+      return
+    }
+    void getCurrentWindow().startDragging().catch(() => {})
+  }
+
   return (
     <IconProvider icon={AlightIcon}>
       <div className="shell">
-        <header className="topbar">
-          <div className="flex items-center gap-2.5 justify-self-start select-none">
+        {/* 独立于 topbar 的同级毛玻璃底层：既对背后滚动正文做真高斯模糊分层，又不阻断 Alight SegmentTrack 的液态玻璃折射透镜。 */}
+        <div className="topbar-frost" aria-hidden="true" />
+
+        <header className="topbar" data-tauri-drag-region onMouseDown={startDrag}>
+          <div className="flex items-center gap-2.5 justify-self-start select-none" data-tauri-drag-region>
             <img
               src="/valley-icon.svg"
               alt=""
               aria-hidden="true"
-              className="size-8 shrink-0"
+              className="size-8 shrink-0 pointer-events-none"
               draggable={false}
             />
-            <span className="text-label font-semibold tracking-tight text-ink">山谷</span>
+            <span className="text-label font-semibold tracking-tight text-ink pointer-events-none">山谷</span>
           </div>
 
           <SegmentTrack
@@ -202,16 +218,47 @@ export function App() {
             onChange={go}
           />
 
-          <div ref={themeWrapRef} className="justify-self-end">
-            <SegmentTrack
-              variant="glass"
-              iconOnly
-              compact
-              ariaLabel="外观"
-              items={THEMES}
-              value={theme}
-              onChange={pickTheme}
-            />
+          <div className="flex items-center gap-2 justify-self-end" data-tauri-drag-region>
+            <div ref={themeWrapRef}>
+              <SegmentTrack
+                variant="glass"
+                iconOnly
+                compact
+                ariaLabel="外观"
+                items={THEMES}
+                value={theme}
+                onChange={pickTheme}
+              />
+            </div>
+
+            {isTauri() && (
+              <div className="win-controls" role="group" aria-label="窗口控制">
+                <button
+                  type="button"
+                  className="win-btn"
+                  aria-label="最小化"
+                  onClick={() => void getCurrentWindow().minimize().catch(() => {})}
+                >
+                  <HugeiconsIcon icon={MinusSignIcon} size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="win-btn"
+                  aria-label="最大化或还原"
+                  onClick={() => void getCurrentWindow().toggleMaximize().catch(() => {})}
+                >
+                  <HugeiconsIcon icon={SquareIcon} size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="win-btn win-btn-close"
+                  aria-label="关闭到托盘"
+                  onClick={() => void getCurrentWindow().close().catch(() => {})}
+                >
+                  <HugeiconsIcon icon={Cancel01Icon} size={14} />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 

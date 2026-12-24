@@ -330,6 +330,35 @@
     height: 100dvh;
   }
 
+  .topbar-frost {
+    position: fixed;
+    inset: 0 0 auto;
+    z-index: 30;
+    height: 66px;
+    pointer-events: none;
+    background: linear-gradient(
+      180deg,
+      rgb(243 246 244 / 0.88) 0%,
+      rgb(243 246 244 / 0.76) 80%,
+      rgb(243 246 244 / 0.62) 100%
+    );
+    -webkit-backdrop-filter: blur(26px) saturate(1.55);
+    backdrop-filter: blur(26px) saturate(1.55);
+    border-bottom: 1px solid rgb(20 46 38 / 0.08);
+    box-shadow: 0 8px 24px -16px rgb(20 46 38 / 0.16);
+  }
+
+  html[data-theme='dark'] .topbar-frost {
+    background: linear-gradient(
+      180deg,
+      rgb(21 24 27 / 0.90) 0%,
+      rgb(21 24 27 / 0.78) 80%,
+      rgb(21 24 27 / 0.66) 100%
+    );
+    border-bottom: 1px solid rgb(255 255 255 / 0.08);
+    box-shadow: 0 10px 28px -14px rgb(0 0 0 / 0.62);
+  }
+
   .topbar {
     position: fixed;
     inset: 0 0 auto;
@@ -338,12 +367,48 @@
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
     gap: 12px;
-    height: 68px;
-    padding: 10px 24px 0;
-    pointer-events: none;
+    height: 66px;
+    padding: 0 18px 0 22px;
   }
-  .topbar > * {
-    pointer-events: auto;
+
+  .win-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-left: 4px;
+    padding-left: 8px;
+    border-left: 1px solid var(--color-line);
+  }
+
+  .win-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    color: var(--color-muted);
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .win-btn:hover {
+    background-color: rgb(20 46 38 / 0.08);
+    color: var(--color-ink);
+  }
+
+  html[data-theme='dark'] .win-btn:hover {
+    background-color: rgb(255 255 255 / 0.10);
+    color: var(--color-ink);
+  }
+
+  .win-btn-close:hover {
+    background-color: rgb(196 61 88 / 0.16);
+    color: var(--color-danger);
+  }
+
+  html[data-theme='dark'] .win-btn-close:hover {
+    background-color: rgb(217 107 127 / 0.22);
+    color: var(--color-danger);
   }
 
   .page-stage {
