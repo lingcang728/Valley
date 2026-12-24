@@ -6,8 +6,15 @@
     <color name="thumb">#32383E</color>
     <color name="ink">#E8EDEC</color>
     <color name="muted">#909DA3</color>
-    <color name="line">#13FFFFFF</color>
+    <color name="faint">#667379</color>
+    <color name="line">#16FFFFFF</color>
     <color name="accent">#2C7A5F</color>
     <color name="accent_ink">#EAF3EF</color>
+    <color name="accent_soft">#2B2C7A5F</color>
+    <color name="accent_ink_soft">#57A688</color>
+    <color name="amber_soft">#2AEAB308</color>
+    <color name="amber_ink">#E2B15B</color>
     <color name="danger">#D96B7F</color>
+    <color name="danger_soft">#26D96B7F</color>
+    <color name="bar_bg">#1B1F22</color>
 </resources>

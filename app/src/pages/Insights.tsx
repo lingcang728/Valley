@@ -78,6 +78,13 @@ const SOURCES: SegmentItem<Source>[] = [
   { value: 'typeless', label: 'Typeless' },
 ]
 
+type DeviceScope = 'all' | 'valley' | 'phone'
+const DEVICE_SCOPES: SegmentItem<DeviceScope>[] = [
+  { value: 'all', label: '全部' },
+  { value: 'valley', label: '电脑' },
+  { value: 'phone', label: '手机' },
+]
+
 const WEEKS = 53
 const WEEKDAYS = ['一', '二', '三', '四', '五', '六', '日']
 const SHADES = [0, 26, 48, 74, 100]
@@ -127,6 +134,7 @@ export function InsightsPage() {
   const [typelessInstalled, setTypelessInstalled] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const [source, setSource] = useState<Source>('valley')
+  const [deviceScope, setDeviceScope] = useState<DeviceScope>('all')
   const [revision, setRevision] = useState(0)
 
   useEffect(() => {
@@ -155,10 +163,16 @@ export function InsightsPage() {
     return () => { live = false }
   }, [revision])
 
+  const matchDevice = useMemo(
+    () => (s: DayStat['source']) =>
+      deviceScope === 'all' ? (s === 'valley' || s === 'phone') : s === deviceScope,
+    [deviceScope],
+  )
+
   const days = useMemo(() => {
     const map = new Map<string, DayStat>()
     for (const d of data ?? []) {
-      const match = source === 'typeless' ? d.source === 'typeless' : (d.source === 'valley' || d.source === 'phone')
+      const match = source === 'typeless' ? d.source === 'typeless' : matchDevice(d.source)
       if (!match) continue
       const prev = map.get(d.day)
       if (!prev) {
@@ -175,8 +189,27 @@ export function InsightsPage() {
       }
     }
     return map
-  }, [data, source])
-  const valley = useMemo(() => (data ?? []).filter(d => d.source === 'valley' || d.source === 'phone'), [data])
+  }, [data, source, matchDevice])
+  const valley = useMemo(() => {
+    const map = new Map<string, DayStat>()
+    for (const d of data ?? []) {
+      if (!matchDevice(d.source)) continue
+      const prev = map.get(d.day)
+      if (!prev) {
+        map.set(d.day, { ...d })
+      } else {
+        prev.count += d.count
+        prev.chars += d.chars
+        prev.ms += d.ms
+        prev.api_calls += d.api_calls
+        prev.prompt += d.prompt
+        prev.hit += d.hit
+        prev.completion += d.completion
+        prev.cost += d.cost
+      }
+    }
+    return [...map.values()]
+  }, [data, matchDevice])
   const hasTypelessData = useMemo(() => (data ?? []).some(d => d.source === 'typeless' && d.count > 0), [data])
 
   const totals = useMemo(() => {
@@ -196,8 +229,18 @@ export function InsightsPage() {
         <h2 className="text-section font-semibold text-ink">洞察</h2>
         <Help title="洞察">{HELP}</Help>
         {streak.cur > 0 && <Tag tone="green">连续 {streak.cur} 天</Tag>}
-        {hasTypelessData && (
-          <div className="ml-auto">
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {source === 'valley' && (
+            <SegmentTrack
+              variant="inset"
+              compact
+              ariaLabel="设备来源"
+              items={DEVICE_SCOPES}
+              value={deviceScope}
+              onChange={setDeviceScope}
+            />
+          )}
+          {hasTypelessData && (
             <SegmentTrack
               variant="inset"
               compact
@@ -206,8 +249,8 @@ export function InsightsPage() {
               value={source}
               onChange={setSource}
             />
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       {error && (
@@ -244,7 +287,17 @@ export function InsightsPage() {
           index={3}
           label="听写次数"
           value={data ? count(totals.n) : '…'}
-          meta={todayStat?.count ? `今日 ${count(todayStat.count)} 次` : source === 'valley' ? '山谷记录' : 'Typeless 记录'}
+          meta={
+            todayStat?.count
+              ? `今日 ${count(todayStat.count)} 次`
+              : source === 'typeless'
+                ? 'Typeless 记录'
+                : deviceScope === 'valley'
+                  ? '电脑记录'
+                  : deviceScope === 'phone'
+                    ? '手机记录'
+                    : '山谷记录'
+          }
           roll
         />
       </div>

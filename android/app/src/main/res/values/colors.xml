@@ -6,10 +6,17 @@
     <color name="thumb">#FFFFFF</color>
     <color name="ink">#17231F</color>
     <color name="muted">#5C6E67</color>
+    <color name="faint">#869891</color>
     <color name="line">#14142E26</color>
     <color name="accent">#2C8A68</color>
     <color name="accent_ink">#FFFFFF</color>
+    <color name="accent_soft">#1E2C8A68</color>
+    <color name="accent_ink_soft">#1E6B4F</color>
+    <color name="amber_soft">#22D97706</color>
+    <color name="amber_ink">#9A5B06</color>
     <color name="danger">#C43D58</color>
+    <color name="danger_soft">#1CC43D58</color>
+    <color name="bar_bg">#F8FAF9</color>
     <color name="mark_gap">#1C2124</color>
     <color name="icon_ground">#1C2124</color>
 </resources>

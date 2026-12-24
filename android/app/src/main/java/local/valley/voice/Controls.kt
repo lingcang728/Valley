@@ -10,20 +10,28 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlin.math.ceil
+import kotlin.math.max
 
-/** 两段切换器，能点也能按住滑过去。 */
+/** 多段切换器，能点也能按住滑过去；按字宽自适应，兼容大字体与 2～4 段。 */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-class Segment(context: Context, private val labels: List<String>, private var index: Int, private val pick: (Int) -> Unit) : View(context) {
+class Segment(
+    context: Context,
+    private val labels: List<String>,
+    private var index: Int,
+    private val compact: Boolean = false,
+    private val pick: (Int) -> Unit,
+) : View(context) {
     private val d = resources.displayMetrics.density
     private var at = index.toFloat()
     private var anim: ValueAnimator? = null
     private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = context.getColor(R.color.inset) }
     private val thumb = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = context.getColor(R.color.thumb)
-        setShadowLayer(3 * d, 0f, d, 0x26000000)
+        setShadowLayer(3 * d, 0f, d, 0x22000000)
     }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 15 * resources.displayMetrics.scaledDensity
+        textSize = (if (compact) 13.5f else 15f) * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
@@ -32,26 +40,51 @@ class Segment(context: Context, private val labels: List<String>, private var in
         describe()
     }
 
-    override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((68 * d * labels.size + 6 * d).toInt(), (40 * d).toInt())
+    fun setSelectedIndex(newIndex: Int) {
+        val clamped = newIndex.coerceIn(0, (labels.size - 1).coerceAtLeast(0))
+        if (clamped == index) return
+        index = clamped
+        at = clamped.toFloat()
+        anim?.cancel()
+        describe()
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val minCell = (if (compact) 48f else 64f) * d
+        val maxText = labels.maxOfOrNull { text.measureText(it) } ?: 0f
+        val padX = (if (compact) 18f else 24f) * d
+        val cellW = max(minCell, maxText + padX)
+        val desiredW = ceil(cellW * labels.size + 6 * d).toInt()
+        val fontH = text.fontMetrics.let { it.bottom - it.top }
+        val desiredH = max(ceil((if (compact) 36f else 40f) * d).toInt(), ceil(fontH + 16 * d).toInt())
+        val w = resolveSize(desiredW, widthMeasureSpec)
+        val h = resolveSize(desiredH, heightMeasureSpec)
+        setMeasuredDimension(w, h)
+    }
 
     override fun onDraw(c: Canvas) {
         val h = height.toFloat()
+        val pad = 3 * d
         c.drawRoundRect(0f, 0f, width.toFloat(), h, h / 2, h / 2, track)
-        val cell = (width - 6 * d) / labels.size
-        val x = 3 * d + at * cell
-        c.drawRoundRect(x, 3 * d, x + cell, h - 3 * d, h / 2, h / 2, thumb)
+        val cell = (width - pad * 2) / labels.size.coerceAtLeast(1)
+        val x = pad + at * cell
+        c.drawRoundRect(x, pad, x + cell, h - pad, (h - pad * 2) / 2, (h - pad * 2) / 2, thumb)
+        val fm = text.fontMetrics
+        val baseline = h / 2f - (fm.ascent + fm.descent) / 2f
         labels.forEachIndexed { i, s ->
             val near = 1f - kotlin.math.abs(at - i).coerceAtMost(1f)
             text.color = mix(context.getColor(R.color.muted), context.getColor(R.color.ink), near)
-            c.drawText(s, 3 * d + cell * (i + 0.5f), h / 2 + text.textSize * 0.36f, text)
+            c.drawText(s, pad + cell * (i + 0.5f), baseline, text)
         }
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val cell = (width - 6 * d) / labels.size
-        val i = ((e.x - 3 * d) / cell).toInt().coerceIn(0, labels.size - 1)
+        val pad = 3 * d
+        val cell = ((width - pad * 2) / labels.size.coerceAtLeast(1)).coerceAtLeast(1f)
+        val i = ((e.x - pad) / cell).toInt().coerceIn(0, labels.size - 1)
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> parent.requestDisallowInterceptTouchEvent(true)
+            MotionEvent.ACTION_DOWN -> parent?.requestDisallowInterceptTouchEvent(true)
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> select(i)
         }
         return true
@@ -65,7 +98,7 @@ class Segment(context: Context, private val labels: List<String>, private var in
         pick(i)
         anim?.cancel()
         anim = ValueAnimator.ofFloat(at, i.toFloat()).apply {
-            duration = 240
+            duration = 220
             interpolator = Ease.out
             addUpdateListener {
                 at = it.animatedValue as Float
@@ -76,12 +109,17 @@ class Segment(context: Context, private val labels: List<String>, private var in
     }
 
     private fun describe() {
-        contentDescription = labels[index]
+        contentDescription = labels.getOrElse(index) { "" }
     }
 }
 
 @SuppressLint("ViewConstructor")
-class Toggle(context: Context, private var on: Boolean, private val label: String, private val flip: (Boolean) -> Unit) : View(context) {
+class Toggle(
+    context: Context,
+    private var on: Boolean,
+    private val label: String,
+    private val flip: (Boolean) -> Unit,
+) : View(context) {
     private val d = resources.displayMetrics.density
     private var at = if (on) 1f else 0f
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -92,15 +130,26 @@ class Toggle(context: Context, private var on: Boolean, private val label: Strin
             on = !on
             performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             flip(on)
-            ValueAnimator.ofFloat(at, if (on) 1f else 0f).apply {
-                duration = 220
-                interpolator = Ease.out
-                addUpdateListener { a ->
-                    at = a.animatedValue as Float
-                    invalidate()
-                }
-                start()
+            animateTo(if (on) 1f else 0f)
+        }
+    }
+
+    fun setChecked(checked: Boolean) {
+        if (on == checked) return
+        on = checked
+        at = if (on) 1f else 0f
+        invalidate()
+    }
+
+    private fun animateTo(target: Float) {
+        ValueAnimator.ofFloat(at, target).apply {
+            duration = 220
+            interpolator = Ease.out
+            addUpdateListener { a ->
+                at = a.animatedValue as Float
+                invalidate()
             }
+            start()
         }
     }
 

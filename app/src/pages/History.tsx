@@ -103,7 +103,14 @@ interface EntryMeta {
   deep_usage?: ApiUsage | null
 }
 
-type HistoryFilter = 'valley' | 'typeless' | 'pairs' | 'issues'
+type SourceFilter = 'valley' | 'desktop' | 'phone'
+type HistoryFilter = SourceFilter | 'typeless' | 'pairs' | 'issues'
+
+const SOURCE_FILTERS: SegmentItem<SourceFilter>[] = [
+  { value: 'valley', label: '全部' },
+  { value: 'desktop', label: '电脑' },
+  { value: 'phone', label: '手机' },
+]
 
 const BATCH_SIZE = 24
 
@@ -291,9 +298,9 @@ function EntryRow({
 
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-hint font-semibold text-brand-strong">
+            <Tag tone={imported ? 'blue' : e.source === 'phone' ? 'green' : 'neutral'}>
               {imported ? 'Typeless' : e.source === 'phone' ? '手机' : '电脑'}
-            </span>
+            </Tag>
             <span className="text-meta text-muted">{kinds[e.kind] ?? e.kind}</span>
             {appName && styleLabel && <Tag tone="green">{appName} · {styleLabel}</Tag>}
             {!styleLabel && appName && showLab && <Tag>{appName}</Tag>}
@@ -666,6 +673,7 @@ function CollectDialog({
 
 export function History({ live = true }: { live?: boolean }) {
   const [labOpen, setLabOpen] = useStored<boolean>('history.labOpen', false)
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('valley')
   const [labFilter, setLabFilter] = useState<HistoryFilter>('valley')
   const [query, setQuery] = useState('')
   const [items, setItems] = useState<Entry[]>([])
@@ -697,7 +705,7 @@ export function History({ live = true }: { live?: boolean }) {
     return () => window.clearInterval(timer)
   }, [live, stopPlayer])
 
-  const activeFilter: HistoryFilter = labOpen ? labFilter : 'valley'
+  const activeFilter: HistoryFilter = labOpen ? labFilter : sourceFilter
   const hasMore = items.length < total
 
   useEffect(() => {
@@ -830,6 +838,16 @@ export function History({ live = true }: { live?: boolean }) {
         <Tag>{total.toLocaleString()} 条</Tag>
 
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          {!labOpen && (
+            <SegmentTrack
+              variant="inset"
+              compact
+              ariaLabel="记录来源"
+              items={SOURCE_FILTERS}
+              value={sourceFilter}
+              onChange={setSourceFilter}
+            />
+          )}
           <TextInput
             className="w-56"
             size="sm"

@@ -29,6 +29,16 @@ class Store(context: Context) {
         get() = prefs.getBoolean("read_screen", true)
         set(v) = prefs.edit().putBoolean("read_screen", v).apply()
 
+    /** 手动把说错的词改对时自动记住（默认开，与桌面一致）。 */
+    var learnAuto: Boolean
+        get() = prefs.getBoolean("learn_auto", true)
+        set(v) = prefs.edit().putBoolean("learn_auto", v).apply()
+
+    /** 外观模式：system / light / dark。 */
+    var themeMode: String
+        get() = prefs.getString("theme_mode", "system").orEmpty().ifBlank { "system" }
+        set(v) = prefs.edit().putString("theme_mode", v).apply()
+
     var onlyWhileTyping: Boolean
         get() = prefs.getBoolean("only_typing", true)
         set(v) = prefs.edit().putBoolean("only_typing", v).apply()

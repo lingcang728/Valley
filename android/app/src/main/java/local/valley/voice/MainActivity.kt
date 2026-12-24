@@ -2,315 +2,226 @@ package local.valley.voice
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
-import android.content.res.ColorStateList
 import android.os.Bundle
-import android.provider.Settings
-import android.text.InputType
-import android.text.TextUtils
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
-import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
 
-/** 唯一的一页：没准备好时告诉你还差什么，准备好了就是试一句、几个开关、最近说过的话。 */
+/**
+ * 四页原生主界面：洞察 / 历史 / 词典 / 设置（底部导航，默认打开「历史」）。
+ * 保持原生 View 零额外框架依赖；切页保留滚动位置与页面状态，仅在历史页停留时触发 15 秒云同步。
+ */
 class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListener {
     private lateinit var store: Store
-    private lateinit var setup: LinearLayout
-    private lateinit var status: TextView
-    private lateinit var recent: LinearLayout
-    private lateinit var keyState: TextView
     private lateinit var download: ModelDownload
-    private var model = ModelDownload.Now(ModelDownload.State.READY)
+    private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "valley-ui-io").apply { isDaemon = true } }
+    private val main = Handler(Looper.getMainLooper())
 
-    private val watch = object : Runnable {
+    private var model = ModelDownload.Now(ModelDownload.State.READY)
+    private var activeTab = TAB_HISTORY
+    private var resumed = false
+
+    private lateinit var insightsTab: InsightsTab
+    private lateinit var historyTab: HistoryTab
+    private lateinit var dictTab: DictionaryTab
+    private lateinit var settingsTab: SettingsTab
+    private lateinit var tabViews: List<View>
+    private lateinit var navIcons: List<UiKit.NavIcon>
+    private lateinit var navLabels: List<TextView>
+
+    private val watchModel = object : Runnable {
         override fun run() {
             val now = download.now()
             if (now != model) {
                 model = now
-                refreshSetup()
+                refreshSetupAll()
             }
-            if (now.state != ModelDownload.State.READY) status.postDelayed(this, 1000)
+            if (now.state != ModelDownload.State.READY) {
+                main.postDelayed(this, 1000L)
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         store = Store(this)
+        UiKit.applyThemeMode(this, store.themeMode)
+        super.onCreate(savedInstanceState)
         download = ModelDownload(this)
-        val page = column().apply { setPadding(px(20), px(12), px(20), px(40)) }
-        page.addView(header())
-        setup = column()
-        page.addView(setup)
-        page.addView(tryBox(), wide(top = 20))
-        page.addView(options(), wide(top = 14))
-        recent = column()
-        page.addView(recent, wide(top = 28))
-        setContentView(ScrollView(this).apply {
-            isFillViewport = true
-            clipToPadding = false
-            addView(page)
-            setOnApplyWindowInsetsListener { v, insets ->
-                val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
-                v.setPadding(b.left, b.top, b.right, b.bottom)
-                insets
-            }
-        })
+        activeTab = savedInstanceState?.getInt(STATE_TAB, TAB_HISTORY) ?: TAB_HISTORY
+
+        val root = UiKit.column(this).apply {
+            setBackgroundColor(getColor(R.color.canvas))
+        }
+        val contentHost = FrameLayout(this)
+
+        insightsTab = InsightsTab(this, io, ::restartModel)
+        historyTab = HistoryTab(this, store, io, ::restartModel)
+        dictTab = DictionaryTab(this, store, io, ::restartModel)
+        settingsTab = SettingsTab(this, store, io, ::restartModel)
+        tabViews = listOf(insightsTab.root, historyTab.root, dictTab.root, settingsTab.root)
+        tabViews.forEach { contentHost.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+
+        root.addView(contentHost, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        root.addView(buildBottomBar())
+
+        setContentView(root)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
+            v.setPadding(b.left, b.top, b.right, b.bottom)
+            insets
+        }
+
+        selectTab(activeTab, initial = true)
+
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_TAB, activeTab)
+    }
+
     override fun onResume() {
         super.onResume()
+        resumed = true
         store.onChange(this, true)
         model = download.now()
-        refresh()
-        status.post(watch)
+        refreshSetupAll()
+        refreshActiveTab()
+        historyTab.setActive(activeTab == TAB_HISTORY, isResumed = true)
+        main.removeCallbacks(watchModel)
+        main.post(watchModel)
         SyncManager.triggerNow(this)
     }
 
     override fun onPause() {
+        resumed = false
         store.onChange(this, false)
-        status.removeCallbacks(watch)
+        main.removeCallbacks(watchModel)
+        historyTab.setActive(false, isResumed = false)
         super.onPause()
     }
 
+    override fun onDestroy() {
+        io.shutdown()
+        super.onDestroy()
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
-        if (hasFocus) refresh()
-    }
-
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) = refresh()
-
-    override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) = refresh()
-
-    // ------------------------------------------------------------------ 各块
-
-    private fun header() = row().apply {
-        setPadding(0, px(8), 0, 0)
-        addView(ImageView(this@MainActivity).apply { setImageResource(R.drawable.mark) }, LinearLayout.LayoutParams(px(40), px(22)))
-        addView(label("山谷", 26f, R.color.ink, bold = true).apply { setPadding(px(12), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        status = label("", 15f, R.color.muted)
-        addView(status)
-    }
-
-    private fun refresh() {
-        refreshSetup()
-        keyState.text = if (store.apiKey.isEmpty()) "未填" else "已填"
-        showRecent()
-    }
-
-    private fun refreshSetup() {
-        val steps = buildList<View> {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                add(item("允许使用麦克风", pill("允许") { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1) }))
-            }
-            if (!enabled()) add(item("打开悬浮球", pill("去打开") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }))
-            if (model.state != ModelDownload.State.READY) add(modelItem())
-        }
-        status.text = if (steps.isEmpty()) "可以用了" else "还差 ${steps.size} 步"
-        status.setTextColor(getColor(if (steps.isEmpty()) R.color.accent else R.color.danger))
-        setup.removeAllViews()
-        if (steps.isNotEmpty()) {
-            val box = card()
-            steps.forEachIndexed { i, step ->
-                if (i > 0) box.addView(line())
-                box.addView(step)
-            }
-            setup.addView(box, wide(top = 20))
+        if (hasFocus) {
+            refreshSetupAll()
         }
     }
 
-    private fun modelItem() = when (model.state) {
-        ModelDownload.State.RUNNING -> item("正在下载识别模型", label("${model.percent}%", 15f, R.color.muted))
-        ModelDownload.State.CHECKING -> item("正在核对识别模型", label("快好了", 15f, R.color.muted))
-        ModelDownload.State.WAITING_NETWORK -> item("识别模型下到 ${model.percent}%", label("等网络", 15f, R.color.muted))
-        ModelDownload.State.WAITING_WIFI -> item("识别模型 1.6 GB，等 Wi-Fi", pill("用流量下") { restart(metered = true) })
-        else -> item("识别模型${model.why}", pill("重新下载") { restart(metered = false) })
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
+        refreshSetupAll()
     }
 
-    private fun restart(metered: Boolean) {
+    override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
+        when (key) {
+            "history_rev" -> {
+                historyTab.loadFirstPage()
+                if (activeTab == TAB_INSIGHTS) insightsTab.refreshData()
+            }
+            "words_rev" -> {
+                if (activeTab == TAB_DICT) dictTab.refreshData()
+            }
+            "sync_rev", "sync_enabled", "sync_token", "key" -> {
+                settingsTab.refresh(model)
+            }
+            else -> refreshSetupAll()
+        }
+    }
+
+    private fun buildBottomBar(): View {
+        val wrap = UiKit.column(this).apply {
+            setBackgroundColor(getColor(R.color.bar_bg))
+        }
+        wrap.addView(UiKit.line(this, startDp = 0))
+        val bar = UiKit.row(this).apply {
+            minimumHeight = px(58)
+            setPadding(px(8), px(6), px(8), px(6))
+        }
+        val titles = listOf("洞察", "历史", "词典", "设置")
+        val icons = ArrayList<UiKit.NavIcon>(4)
+        val labels = ArrayList<TextView>(4)
+        titles.forEachIndexed { idx, title ->
+            val icon = UiKit.NavIcon(this, idx)
+            val lbl = UiKit.label(this, title, UiKit.FS_META, R.color.muted, bold = true).apply {
+                setPadding(0, px(2), 0, 0)
+            }
+            icons.add(icon)
+            labels.add(lbl)
+            val item = UiKit.column(this).apply {
+                gravity = Gravity.CENTER
+                background = UiKit.ripple(this@MainActivity, radiusDp = 12)
+                setPadding(px(4), px(4), px(4), px(4))
+                addView(icon)
+                addView(lbl)
+                setOnClickListener { selectTab(idx) }
+            }
+            bar.addView(item, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        navIcons = icons
+        navLabels = labels
+        wrap.addView(bar)
+        return wrap
+    }
+
+    private fun selectTab(idx: Int, initial: Boolean = false) {
+        if (!initial && idx == activeTab) return
+        activeTab = idx.coerceIn(0, 3)
+        tabViews.forEachIndexed { i, v ->
+            v.visibility = if (i == activeTab) View.VISIBLE else View.GONE
+        }
+        navIcons.forEachIndexed { i, ic -> ic.active = i == activeTab }
+        navLabels.forEachIndexed { i, tv ->
+            tv.setTextColor(getColor(if (i == activeTab) R.color.accent_ink_soft else R.color.muted))
+        }
+        historyTab.setActive(activeTab == TAB_HISTORY, resumed)
+        refreshActiveTab()
+    }
+
+    private fun refreshSetupAll() {
+        insightsTab.refreshSetup(model)
+        historyTab.refreshSetup(model)
+        dictTab.refreshSetup(model)
+        settingsTab.refresh(model)
+    }
+
+    private fun refreshActiveTab() {
+        when (activeTab) {
+            TAB_INSIGHTS -> insightsTab.refreshData()
+            TAB_HISTORY -> historyTab.loadFirstPage()
+            TAB_DICT -> dictTab.refreshData()
+            TAB_SETTINGS -> settingsTab.refresh(model)
+        }
+    }
+
+    private fun restartModel(metered: Boolean) {
         model = download.start(metered)
-        refreshSetup()
-        status.removeCallbacks(watch)
-        status.postDelayed(watch, 1000)
+        refreshSetupAll()
+        main.removeCallbacks(watchModel)
+        main.postDelayed(watchModel, 1000L)
     }
 
-    private fun tryBox() = card().apply {
-        val box = EditText(this@MainActivity).apply {
-            hint = "点这里打开键盘，再点悬浮球说话，说完再点一下"
-            background = null
-            textSize = 18f
-            gravity = Gravity.TOP
-            minLines = 4
-            maxLines = 9
-            setTextColor(getColor(R.color.ink))
-            setLineSpacing(0f, 1.2f)
-            setPadding(px(18), px(16), px(18), px(16))
-        }
-        addView(box, wide())
+    private companion object {
+        const val STATE_TAB = "active_tab"
+        const val TAB_INSIGHTS = 0
+        const val TAB_HISTORY = 1
+        const val TAB_DICT = 2
+        const val TAB_SETTINGS = 3
     }
-
-    private fun options() = card().apply {
-        addView(item("说完后", Segment(this@MainActivity, listOf("整理", "原话"), if (store.deep) 0 else 1) { store.deep = it == 0 }))
-        addView(line())
-        keyState = label("", 15f, R.color.muted).apply { setPadding(0, 0, px(4), 0) }
-        addView(item("DeepSeek Key", keyState).apply {
-            background = ripple()
-            setOnClickListener { askKey() }
-        })
-        addView(line())
-        addView(item("整理时参考屏幕文字", Toggle(this@MainActivity, store.readScreen, "整理时参考屏幕文字") { store.readScreen = it }))
-        addView(line())
-        addView(item("打字时才出现悬浮球", Toggle(this@MainActivity, store.onlyWhileTyping, "打字时才出现悬浮球") { store.onlyWhileTyping = it }))
-    }
-
-    private fun askKey() {
-        val box = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            hint = if (store.apiKey.isEmpty()) "sk-…" else "已保存，填新的会替换"
-        }
-        val pad = FrameLayout(this).apply {
-            setPadding(px(22), px(8), px(22), 0)
-            addView(box)
-        }
-        AlertDialog.Builder(this).setTitle("DeepSeek Key").setView(pad)
-            .setPositiveButton("保存") { _, _ -> if (box.text.isNotBlank()) store.apiKey = box.text.toString() }
-            .setNegativeButton("取消", null)
-            .apply { if (store.apiKey.isNotEmpty()) setNeutralButton("删掉") { _, _ -> store.apiKey = "" } }
-            .show()
-    }
-
-    private fun showRecent() {
-        thread(name = "valley-recent") {
-            Core.ensureStoreSync(this)
-            val json = runCatching { JSONObject(Core.listHistory("all", "", 0, 20)) }.getOrNull()
-            val arr = json?.optJSONArray("items")
-            val items = buildList {
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        add(Triple(o.optString("id"), o.optString("body"), o.optLong("started")))
-                    }
-                }
-            }
-            runOnUiThread {
-                recent.removeAllViews()
-                if (items.isEmpty()) return@runOnUiThread
-                recent.addView(row().apply {
-                    addView(label("最近", 18f, R.color.ink, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                })
-                val today = SimpleDateFormat("yyyyMMdd", Locale.CHINA)
-                items.forEach { (id, text, at) ->
-                    val pattern = if (today.format(Date(at)) == today.format(Date())) "HH:mm" else "M月d日 HH:mm"
-                    val time = SimpleDateFormat(pattern, Locale.CHINA).format(Date(at))
-                    recent.addView(card().apply {
-                        background = ripple(R.color.card)
-                        setPadding(px(18), px(14), px(18), px(14))
-                        addView(label(text, 16f, R.color.ink).apply {
-                            maxLines = 4
-                            ellipsize = TextUtils.TruncateAt.END
-                            setLineSpacing(0f, 1.2f)
-                        })
-                        val stamp = label(time, 13f, R.color.muted).apply { setPadding(0, px(6), 0, 0) }
-                        addView(stamp)
-                        setOnClickListener {
-                            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("山谷", text))
-                            stamp.text = "已复制"
-                            stamp.postDelayed({ stamp.text = time }, 1200)
-                        }
-                        setOnLongClickListener {
-                            AlertDialog.Builder(this@MainActivity)
-                                .setMessage("会从所有设备删除这条记录？")
-                                .setPositiveButton("删除") { _, _ ->
-                                    thread(name = "valley-del") {
-                                        Core.deleteHistory(id)
-                                        store.bumpHistory()
-                                        SyncManager.triggerAfter(this@MainActivity, 2000L)
-                                    }
-                                }
-                                .setNegativeButton("取消", null)
-                                .show()
-                            true
-                        }
-                    }, wide(top = 8))
-                }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ 小零件
-
-    private fun enabled() = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-        .split(':').any { it.startsWith("$packageName/") }
-
-    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-    private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-
-    private fun card() = column().apply {
-        background = shape(R.color.card)
-        clipToOutline = true
-    }
-
-    private fun shape(color: Int) = GradientDrawable().apply {
-        cornerRadius = px(20).toFloat()
-        setColor(getColor(color))
-        setStroke(px(1), getColor(R.color.line))
-    }
-
-    private fun ripple(ground: Int? = null) =
-        RippleDrawable(ColorStateList.valueOf(getColor(R.color.line)), ground?.let(::shape), GradientDrawable().apply { setColor(-1); if (ground != null) cornerRadius = px(20).toFloat() })
-
-    private fun line() = View(this).apply {
-        setBackgroundColor(getColor(R.color.line))
-        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, px(1)).apply { marginStart = px(18) }
-    }
-
-    private fun item(title: String, end: View) = row().apply {
-        minimumHeight = px(60)
-        setPadding(px(18), px(8), px(14), px(8))
-        addView(label(title, 16f, R.color.ink), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        addView(end)
-    }
-
-    private fun pill(text: String, run: () -> Unit) = label(text, 15f, R.color.accent_ink, bold = true).apply {
-        gravity = Gravity.CENTER
-        minHeight = px(40)
-        setPadding(px(18), 0, px(18), 0)
-        background = GradientDrawable().apply {
-            cornerRadius = px(20).toFloat()
-            setColor(getColor(R.color.accent))
-        }
-        setOnClickListener { run() }
-    }
-
-    private fun label(s: String, sp: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
-        text = s
-        textSize = sp
-        setTextColor(getColor(color))
-        if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-    }
-
-    private fun wide(top: Int = 0) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = px(top) }
 }

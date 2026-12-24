@@ -18,7 +18,7 @@
 - 手机整理风格与桌面一致：`com.openai.chatgpt`、`ai.x.grok`、`com.google.android.apps.bard` / `com.google.android.googlequicksearchbox`、`com.deepseek.chat`、`com.larus.doubaom` 走指令风格（`agent`），微信 / QQ / Telegram / 钉钉 / 飞书走聊天风格（`chat`），其余走默认风格。
 - 悬浮球默认只在键盘弹出时出现（用户定），开关在主界面。
 - 模型首次打开自动下载（用户定），和桌面 `scripts/models.json` 同一个文件、同一个校验值；交给系统下载服务，默认只走 Wi-Fi，校验过才启用。
-- 不做设备配对，做单人私人令牌跨设备云同步（阶段三）。界面用原生 View，不用 Compose 和 WebView。
+- 不做设备配对，做单人私人令牌跨设备云同步（阶段三）。界面用原生 View，不用 Compose 和 WebView；主界面拆分为四页底部导航（`洞察` / `历史` / `词典` / `设置`，默认先开「历史」，阶段四），配色与 6 阶字号（13～26 sp）对齐桌面，支持系统 / 浅色 / 深色三档切换，统计全部由 `valley-store` 计算，历史页复用 `ListView` 流式续载且仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
 - 构建：`scripts/build-android.ps1 -Install`。
 
 ## 识别与整理
