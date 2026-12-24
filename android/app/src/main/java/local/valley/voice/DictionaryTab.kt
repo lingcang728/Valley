@@ -73,7 +73,11 @@ class DictionaryTab(
     val root: View = buildView()
 
     private fun buildView(): View {
-        val container = UiKit.column(activity)
+        val container = UiKit.column(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        }
         val topBar = UiKit.column(activity).apply {
             setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(8))
         }

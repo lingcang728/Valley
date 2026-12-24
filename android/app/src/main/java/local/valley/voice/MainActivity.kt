@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -75,6 +77,9 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         root.addView(buildBottomBar())
 
         setContentView(root)
+        val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (isNight) 0 else lightMask, lightMask)
         root.setOnApplyWindowInsetsListener { v, insets ->
             val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
             v.setPadding(b.left, b.top, b.right, b.bottom)
@@ -160,7 +165,8 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         titles.forEachIndexed { idx, title ->
             val icon = UiKit.NavIcon(this, idx)
             val lbl = UiKit.label(this, title, UiKit.FS_META, R.color.muted, bold = true).apply {
-                setPadding(0, px(2), 0, 0)
+                gravity = Gravity.CENTER
+                setPadding(0, px(3), 0, 0)
             }
             icons.add(icon)
             labels.add(lbl)

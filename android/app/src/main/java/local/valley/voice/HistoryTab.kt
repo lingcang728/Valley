@@ -88,7 +88,11 @@ class HistoryTab(
     }
 
     private fun buildView(): View {
-        val container = UiKit.column(activity)
+        val container = UiKit.column(activity).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+        }
         val topBar = UiKit.column(activity).apply {
             setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(8))
         }
@@ -368,21 +372,32 @@ class HistoryTab(
                     setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
                 }
                 val topRow = UiKit.row(activity)
-                val timeView = UiKit.label(activity, "", UiKit.FS_META, R.color.muted)
+                val leftMeta = UiKit.row(activity).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val timeView = UiKit.label(activity, "", UiKit.FS_META, R.color.muted).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
                 val srcTag = UiKit.tag(activity, "")
-                val kindView = UiKit.label(activity, "", UiKit.FS_META, R.color.faint)
+                val kindView = UiKit.label(activity, "", UiKit.FS_META, R.color.faint).apply {
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
                 val speedTag = UiKit.tag(activity, "")
                 val copyBtn = UiKit.label(activity, "复制", UiKit.FS_META, R.color.accent_ink_soft, bold = true).apply {
+                    maxLines = 1
                     setPadding(activity.px(8), activity.px(4), activity.px(8), activity.px(4))
                 }
                 val expandBtn = UiKit.label(activity, "展开", UiKit.FS_META, R.color.muted, bold = true).apply {
-                    setPadding(activity.px(8), activity.px(4), activity.px(4), activity.px(4))
+                    maxLines = 1
+                    setPadding(activity.px(6), activity.px(4), activity.px(2), activity.px(4))
                 }
-                topRow.addView(timeView)
-                topRow.addView(srcTag, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) })
-                topRow.addView(kindView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) })
-                topRow.addView(speedTag, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) })
-                topRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                leftMeta.addView(srcTag)
+                leftMeta.addView(timeView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) })
+                leftMeta.addView(speedTag, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) })
+                leftMeta.addView(kindView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(6) })
+                topRow.addView(leftMeta, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(4) })
                 topRow.addView(copyBtn)
                 topRow.addView(expandBtn)
                 card.addView(topRow)

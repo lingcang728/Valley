@@ -8,6 +8,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -228,9 +229,12 @@ class InsightsTab(
             addView(
                 UiKit.label(activity, value, UiKit.FS_DISPLAY, if (brand) R.color.accent_ink_soft else R.color.ink, bold = true)
                     .apply {
-                        setPadding(0, activity.px(6), 0, activity.px(4))
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, activity.px(4), 0, activity.px(2))
                         maxLines = 1
+                        setAutoSizeTextTypeUniformWithConfiguration(15, 26, 1, TypedValue.COMPLEX_UNIT_SP)
                     },
+                LinearLayout.LayoutParams(MATCH_PARENT, activity.px(48)),
             )
             addView(UiKit.label(activity, meta, UiKit.FS_META, R.color.faint))
         }
@@ -263,12 +267,37 @@ class InsightsTab(
                 "$dateLabel · 没有记录"
             }
         }
+        val weekAxis = object : View(activity) {
+            private val d = resources.displayMetrics.density
+            private val cellPx = 11f * d
+            private val gapPx = 3f * d
+            private val topPad = 18f * d
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 11f * resources.displayMetrics.scaledDensity
+                color = activity.getColor(R.color.faint)
+            }
+            override fun onMeasure(w: Int, h: Int) {
+                setMeasuredDimension(ceil(18 * d).toInt(), ceil(topPad + 7 * (cellPx + gapPx) + 4 * d).toInt())
+            }
+            override fun onDraw(c: Canvas) {
+                val labels = arrayOf("一", "", "三", "", "五", "", "日")
+                val step = cellPx + gapPx
+                for (r in 0 until 7) {
+                    if (labels[r].isNotEmpty()) c.drawText(labels[r], 0f, topPad + r * step + cellPx * 0.85f, p)
+                }
+            }
+        }
         val scroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             addView(heatmap)
             post { fullScroll(View.FOCUS_RIGHT) }
         }
-        card.addView(scroll, UiKit.wide(activity, top = 10))
+        val heatRow = UiKit.row(activity).apply {
+            gravity = Gravity.TOP
+            addView(weekAxis)
+            addView(scroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }
+        card.addView(heatRow, UiKit.wide(activity, top = 10))
         card.addView(detail)
 
         // 图例
@@ -494,7 +523,7 @@ class InsightsTab(
         private val d = resources.displayMetrics.density
         private val cellPx = 11f * d
         private val gapPx = 3f * d
-        private val leftPad = 18f * d
+        private val leftPad = 4f * d
         private val topPad = 18f * d
         private val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -563,13 +592,7 @@ class InsightsTab(
         }
 
         override fun onDraw(c: Canvas) {
-            val weekLabels = arrayOf("一", "", "三", "", "五", "", "日")
             val step = cellPx + gapPx
-            for (r in 0 until 7) {
-                if (weekLabels[r].isNotEmpty()) {
-                    c.drawText(weekLabels[r], 0f, topPad + r * step + cellPx * 0.85f, textPaint)
-                }
-            }
             for ((col, lbl) in months) {
                 c.drawText(lbl, leftPad + col * step, topPad - 5 * d, textPaint)
             }

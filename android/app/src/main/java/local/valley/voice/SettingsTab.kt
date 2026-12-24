@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -41,6 +42,9 @@ class SettingsTab(
     private fun buildView(): View {
         val page = UiKit.column(activity).apply {
             setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(32))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         }
         val header = UiKit.row(activity).apply {
             addView(UiKit.label(activity, "设置", UiKit.FS_DISPLAY, R.color.ink, bold = true))
