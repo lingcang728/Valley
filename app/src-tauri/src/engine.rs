@@ -50,76 +50,7 @@ pub fn default_paths() -> (PathBuf, PathBuf) {
     )
 }
 
-/// 应用层重复循环保护：
-/// 1. 任何长度 2..=24 字符的连续重复 >= 3 次（如 `queenqueenqueen`、`这个这个这个这个`）立刻塌陷为 1 次；
-/// 2. 长度 >= 5 的连续拉丁词无空格紧挨着重复 >= 2 次（如 `typresstypress`）塌陷为 1 次。
-pub fn collapse_asr_loops(input: &str) -> String {
-    let mut chars: Vec<char> = input.chars().collect();
-    if chars.len() < 6 {
-        return input.to_string();
-    }
-    // 1. 通用 3 次及以上循环塌陷（从长周期往短周期扫，先把整句/整词循环压扁）
-    for period in (2..=24).rev() {
-        if chars.len() < period * 3 {
-            continue;
-        }
-        let mut out = Vec::with_capacity(chars.len());
-        let mut i = 0;
-        while i < chars.len() {
-            if i + period * 3 <= chars.len()
-                && chars[i..i + period] == chars[i + period..i + period * 2]
-                && chars[i..i + period] == chars[i + period * 2..i + period * 3]
-            {
-                let pat = &chars[i..i + period];
-                out.extend_from_slice(pat);
-                let mut j = i + period;
-                while j + period <= chars.len() && &chars[j..j + period] == pat {
-                    j += period;
-                }
-                i = j;
-            } else {
-                out.push(chars[i]);
-                i += 1;
-            }
-        }
-        chars = out;
-    }
-    // 2. 拉丁字母无空格贴连重复 2 次（>= 5 字母，如 typresstypress → typress），不伤英文正常叠词
-    for period in (5..=16).rev() {
-        if chars.len() < period * 2 {
-            continue;
-        }
-        let mut out = Vec::with_capacity(chars.len());
-        let mut i = 0;
-        while i < chars.len() {
-            if i + period * 2 <= chars.len()
-                && chars[i..i + period].iter().all(|c| c.is_ascii_alphabetic())
-                && chars[i..i + period]
-                    .iter()
-                    .zip(&chars[i + period..i + period * 2])
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-            {
-                let pat = &chars[i..i + period];
-                out.extend_from_slice(pat);
-                let mut j = i + period;
-                while j + period <= chars.len()
-                    && chars[j..j + period]
-                        .iter()
-                        .zip(pat)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                {
-                    j += period;
-                }
-                i = j;
-            } else {
-                out.push(chars[i]);
-                i += 1;
-            }
-        }
-        chars = out;
-    }
-    chars.into_iter().collect()
-}
+pub use valley_text::speech::collapse_asr_loops;
 
 // ------------------------------------------------------------------ 推理进程这一侧
 

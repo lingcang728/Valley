@@ -39,6 +39,7 @@ use decode::{Decoder, Pending};
 use engine::Style;
 use config::{Mode, Trigger};
 use win::{Focus, Key};
+use valley_text::speech::{decode_piece, Piece};
 
 /// 按住模式下短于这个时长当误触，不识别。
 const MIN_HOLD: Duration = Duration::from_millis(280);
@@ -468,12 +469,6 @@ struct Recording {
     last_raw: String,
 }
 
-struct Piece {
-    text: String,
-    ms: u64,
-    gain_db: f32,
-}
-
 impl Recording {
     /// 麦克风刚打开时的新录音，拿着 `BUSY`。其余字段由调用方按需填。
     fn new(cfg: config::Config, target: isize, opened: Instant) -> Self {
@@ -635,37 +630,6 @@ impl Finishing<'_> {
     fn decode(&mut self, pending: &Pending) -> Result<decode::Outcome, Cancelled> {
         Ok(self.wait(&pending.rx, false)?.unwrap_or_else(|| Err("识别线程已退出".into())))
     }
-}
-
-// Only an unambiguous silence may commit without a transcript. Keep the original
-// samples available for a second pass when the conditioned signal was rejected.
-fn decode_piece(
-    raw: &[f32],
-    mut decode: impl FnMut(&[f32]) -> Result<(String, u64), String>,
-) -> Result<Option<Piece>, String> {
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let prepared = audio::prepare_for_asr(raw);
-    if prepared.is_none() && !audio::possible_speech(raw) {
-        return Ok(None);
-    }
-    let start = Instant::now();
-    if let Some(prep) = prepared {
-        if let Ok((text, ms)) = decode(&prep.pcm) {
-            if !text.trim().is_empty() {
-                return Ok(Some(Piece { text, ms, gain_db: prep.gain_db }));
-            }
-        }
-    }
-    let (text, _) = decode(raw)?;
-    if text.trim().is_empty() {
-        if !audio::possible_speech(raw) {
-            return Ok(None);
-        }
-        return Err("有声音但未能识别".into());
-    }
-    Ok(Some(Piece { text, ms: start.elapsed().as_millis() as u64, gain_db: 0.0 }))
 }
 
 /// 两种模式都用 Clean：41 条个人长短集实测，Cohere 2.0 Clean 相对 Verbatim 在长段 8 胜 22 平 0 负、覆盖率与相似度双升且略快。

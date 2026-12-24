@@ -8,3 +8,4 @@ pub mod phonetic;
 pub mod pipeline;
 pub mod polish;
 pub mod screen;
+pub mod speech;
