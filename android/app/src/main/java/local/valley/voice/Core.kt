@@ -47,6 +47,10 @@ object Core {
     external fun syncNow(endpoint: String, token: String): String
     external fun syncState(): String
 
+    // 改词自动学词 JNI（共用 valley-text::learn）
+    external fun learnExtract(pasted: String, prefix: String, suffix: String, after: String): String
+    external fun recordCorrection(wrong: String, right: String, app: String, auto: Boolean): String
+
     private val background = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private val release = Runnable { background.execute { unload() } }

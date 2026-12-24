@@ -451,4 +451,47 @@ mod bridge {
         let res = with_store(|s| s.sync_state());
         reply_res(&env, res)
     }
+
+    // ------------------------------------------------------------------ 改词自动学词 JNI（共用 valley_text::learn）
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_learnExtract(
+        mut env: JNIEnv,
+        _: JClass,
+        pasted: JString,
+        prefix: JString,
+        suffix: JString,
+        after: JString,
+    ) -> jstring {
+        let pasted = valley_text::learn::norm_nl(&string(&mut env, &pasted));
+        let prefix = valley_text::learn::norm_nl(&string(&mut env, &prefix));
+        let suffix = valley_text::learn::norm_nl(&string(&mut env, &suffix));
+        let after = valley_text::learn::norm_nl(&string(&mut env, &after));
+        let val = match valley_text::learn::corrections_why(&pasted, &prefix, &suffix, &after) {
+            Ok(edits) => serde_json::json!({ "edits": edits, "why": "" }),
+            Err(why) => serde_json::json!({ "edits": [], "why": why }),
+        };
+        reply(&env, val)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_recordCorrection(
+        mut env: JNIEnv,
+        _: JClass,
+        wrong: JString,
+        right: JString,
+        app: JString,
+        auto: jni::sys::jboolean,
+    ) -> jstring {
+        let wrong = string(&mut env, &wrong);
+        let right = string(&mut env, &right);
+        let app = string(&mut env, &app);
+        let is_auto = auto != 0;
+        let res = with_store(|s| s.record_correction(&wrong, &right, &app, is_auto));
+        if let Ok((true, _)) = res {
+            sync_dict_from_store();
+        }
+        let val = res.map(|(saved, word)| serde_json::json!({ "saved": saved, "word": word }));
+        reply_res(&env, val)
+    }
 }

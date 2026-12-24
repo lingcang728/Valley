@@ -24,6 +24,32 @@ object MessageView {
         },
     )
 
+    /** 改词自动记住后的悬浮提示条，可选带「撤销」按钮（与桌面胶囊提示条一致）。 */
+    fun learnToast(context: Context, text: String, undo: (() -> Unit)?, close: () -> Unit): View {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ground(context, 22f)
+            setPadding(context.px(16), context.px(8), context.px(if (undo != null) 8 else 16), context.px(8))
+        }
+        row.addView(text(context, text, 14.5f, INK).apply {
+            maxWidth = context.px(250)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        if (undo != null) {
+            var undone = false
+            row.addView(button(context, "撤销", 0xFF8FD3B3.toInt()) { v ->
+                if (undone) return@button
+                undone = true
+                undo()
+                (v as TextView).text = "已撤销"
+                v.postDelayed(close, 650)
+            })
+        }
+        return padded(context, row)
+    }
+
     fun card(context: Context, text: String, why: String, copy: () -> Unit, close: () -> Unit): View {
         val box = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL

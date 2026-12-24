@@ -25,6 +25,7 @@ import android.view.WindowManager
 import android.view.WindowManager.LayoutParams
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.inputmethod.EditorInfo
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
@@ -42,6 +43,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private lateinit var store: Store
     private lateinit var mic: Mic
     private lateinit var screen: ScreenReader
+    private lateinit var learner: LearnWatcher
 
     private var ball: BallView? = null
     private val ballAt = window(BallView.WINDOW, BallView.WINDOW)
@@ -63,6 +65,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         store = Store(this)
         mic = Mic(this)
         screen = ScreenReader(this)
+        learner = LearnWatcher(this, store) { msg, undo ->
+            showMessage(MessageView.learnToast(this, msg, undo, ::dismissMessage), if (undo != null) 6000 else 4000)
+        }
         store.onChange(this, true)
         thread(name = "valley-store-init") { Core.ensureStoreSync(this@BallService) }
         if (BuildConfig.DEBUG) {
@@ -94,6 +99,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         probeReceiver = null
         if (::store.isInitialized) store.onChange(this, false)
         if (::screen.isInitialized) screen.cancel()
+        if (::learner.isInitialized) learner.stop()
         if (phase == Phase.RECORDING) {
             mic.stop()
             Core.cancel()
@@ -103,7 +109,29 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         super.onDestroy()
     }
 
-    override fun onCreateInputMethod(): InputMethod = InputMethod(this)
+    override fun onCreateInputMethod(): InputMethod = object : InputMethod(this@BallService) {
+        override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
+            super.onStartInput(attribute, restarting)
+            if (::learner.isInitialized) learner.onStartInput(attribute)
+        }
+
+        override fun onFinishInput() {
+            super.onFinishInput()
+            if (::learner.isInitialized) learner.onFinishInput()
+        }
+
+        override fun onUpdateSelection(
+            oldSelStart: Int,
+            oldSelEnd: Int,
+            newSelStart: Int,
+            newSelEnd: Int,
+            candidatesStart: Int,
+            candidatesEnd: Int,
+        ) {
+            super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+            if (::learner.isInitialized) learner.onSelectionChanged(candidatesStart, candidatesEnd)
+        }
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = settleSoon()
 
@@ -111,6 +139,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
         if (key == "only_typing") settleSoon()
+        if (key == "learn_auto" && !store.learnAuto && ::learner.isInitialized) learner.stop("开关已关")
     }
 
     override fun onInterrupt() {}
@@ -197,6 +226,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             return
         }
         dismissMessage()
+        learner.stop("开始新录音")
         Core.warm(this) { err ->
             if (err != lastDictError) {
                 lastDictError = err
@@ -288,12 +318,16 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
                 // 没填 Key 说一次就够，别每句都弹。
                 if (out.note.isNotEmpty() && out.note != lastNote) say(out.note)
                 lastNote = out.note
-                // 有的输入框会悄悄拒收。读得回来就核对，对不上就把字留给用户。
+                // 有的输入框会悄悄拒收。读得回来就核对，对不上就把字留给用户；写进去了就启动改词观察。
                 thread(name = "valley-verify") {
                     Thread.sleep(150)
                     val tail = out.text.filterNot(Char::isWhitespace).takeLast(12)
-                    val back = runCatching { connection.getSurroundingText(out.text.length + 8, 8, 0) }.getOrNull()?.text ?: return@thread
-                    if (tail !in back.filterNot(Char::isWhitespace)) main.post { card(out.text, "这个输入框没收下") }
+                    val back = runCatching { connection.getSurroundingText(out.text.length + 8, 8, 0) }.getOrNull()?.text
+                    if (back != null && tail !in back.filterNot(Char::isWhitespace)) {
+                        main.post { card(out.text, "这个输入框没收下") }
+                    } else if (back != null && store.learnAuto) {
+                        learner.startAfterCommit(now.app, now.field, out.text)
+                    }
                 }
             }
         }

@@ -184,6 +184,23 @@ impl StoreHandle {
         self.commit_words(next, &dirty)
     }
 
+    pub fn record_correction(
+        &mut self,
+        wrong: &str,
+        right: &str,
+        app: &str,
+        auto: bool,
+    ) -> Result<(bool, Option<String>), String> {
+        let dict = Dict::from_words(&self.words);
+        let mut next = self.words.clone();
+        let (changed, promoted, dirty) =
+            words::record_correction(&mut next, &dict, wrong, right, app, auto, &self.device);
+        if changed {
+            self.commit_words(next, &dirty)?;
+        }
+        Ok((changed, promoted))
+    }
+
     pub fn save_context_group(
         &mut self,
         id: Option<&str>,
@@ -255,6 +272,19 @@ mod tests {
         assert_eq!(page.items[0].source, "phone");
         handle.save_word("TestTerm", vec!["test term".into()], WordState::Active, None).unwrap();
         assert!(handle.words.words.iter().any(|w| w.id == "testterm" && !w.deleted));
+
+        // 验证手机端改词学词 + 撤销 + 热词典生效
+        let edits = valley_text::learn::corrections("今天用森克魔同步", "", "", "今天用SyncMagic同步");
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].auto);
+        let (changed, word) = handle
+            .record_correction(&edits[0].wrong, &edits[0].right, "com.tencent.mm", edits[0].auto)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(word.as_deref(), Some("SyncMagic"));
+        assert_eq!(Dict::from_words(&handle.words).apply("再用森克魔").0, "再用SyncMagic");
+        handle.undo_correction("森克魔", "SyncMagic").unwrap();
+        assert_eq!(Dict::from_words(&handle.words).apply("再用森克魔").0, "再用森克魔");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
