@@ -17,6 +17,12 @@
     <color name="danger">#C43D58</color>
     <color name="danger_soft">#1CC43D58</color>
     <color name="bar_bg">#F8FAF9</color>
+    <color name="dock_bg">#F0FFFFFF</color>
+    <color name="dock_stroke">#1A142E26</color>
+    <color name="dock_thumb">#DAEDE4</color>
+    <color name="dock_shadow">#1A1A4431</color>
+    <color name="mark_bg">#DAEDE4</color>
+    <color name="sheet_scrim">#52000000</color>
     <color name="mark_gap">#1C2124</color>
     <color name="icon_ground">#1C2124</color>
 </resources>

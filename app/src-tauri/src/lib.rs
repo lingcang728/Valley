@@ -247,19 +247,34 @@ fn show_toast(app: &AppHandle, near: isize, text: impl Into<String>, after: Dura
     hide_later(app, g, after);
 }
 
-/// 改词学词提示：自动入库的词带「撤销」按钮，多留 5.5 秒方便一键撤回。
+/// 改词学词提示：自动入库的词带「撤销」按钮（附精确凭据），多留 5.5 秒方便一键撤回。
 fn show_learned_toast(app: &AppHandle, near: isize, note: learn::Note) {
-    let (note_field, after) = match &note.undo {
-        Some((wrong, right)) => (format!("undo\u{1f}{wrong}\u{1f}{right}"), Duration::from_millis(5500)),
-        None => (String::new(), Duration::from_millis(2800)),
+    let (note_field, after) = if !note.receipts.is_empty() {
+        let payload = serde_json::to_string(&note.receipts).unwrap_or_default();
+        (format!("undo2\u{1f}{payload}"), Duration::from_millis(5500))
+    } else if let Some((wrong, right)) = &note.undo {
+        (format!("undo\u{1f}{wrong}\u{1f}{right}"), Duration::from_millis(5500))
+    } else {
+        (String::new(), Duration::from_millis(2800))
     };
     let g = show(app, near, Capsule { state: CapsuleState::Toast, text: note.text, note: note_field });
     hide_later(app, g, after);
 }
 
 #[tauri::command]
-fn undo_learned(app: AppHandle, wrong: String, right: String) -> Result<dict::WordsFile, String> {
-    let words = dict::undo_correction(&wrong, &right)?;
+fn undo_learned(
+    app: AppHandle,
+    wrong: Option<String>,
+    right: Option<String>,
+    receipts: Option<String>,
+) -> Result<dict::WordsFile, String> {
+    let words = if let Some(raw) = receipts.filter(|s| !s.trim().is_empty()) {
+        let parsed: Vec<dict::UndoWordOp> =
+            serde_json::from_str(&raw).map_err(|e| format!("撤销凭据格式错误：{e}"))?;
+        dict::undo_receipts(&parsed)?
+    } else {
+        dict::undo_correction(wrong.as_deref().unwrap_or(""), right.as_deref().unwrap_or(""))?
+    };
     let _ = app.emit("words-updated", words.clone());
     Ok(words)
 }

@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use valley_store::history::{self, HistoryPage, InsightsSummary, NewEntry};
+use valley_store::history::{self, HistoryDateBucket, HistoryPage, InsightsSummary, NewEntry};
 use valley_store::sync::{self, SyncConfig, SyncReport, SyncState};
-use valley_store::words::{self, DirtyRow};
+use valley_store::words::{self, DirtyRow, UndoStatus, UndoWordOp};
 use valley_text::dict::{Dict, WordState, WordsFile};
 
 pub struct StoreHandle {
@@ -63,22 +63,28 @@ impl StoreHandle {
             .map_err(|e| format!("历史库打开失败：{e}"))
     }
 
-    fn enqueue(&self, dirty: &[DirtyRow]) {
+    fn enqueue(&self, dirty: &[DirtyRow]) -> bool {
         if dirty.is_empty() {
-            return;
+            return true;
         }
-        if let Ok(db) = self.db() {
-            for r in dirty {
-                let _ = history::enqueue_outbox(&db, r.tbl, &r.id, r.updated);
-            }
+        match self.db() {
+            Ok(mut db) => history::enqueue_outbox_batch(&mut db, dirty).is_ok(),
+            Err(_) => false,
         }
     }
 
-    fn commit_words(&mut self, next: WordsFile, dirty: &[DirtyRow]) -> Result<WordsFile, String> {
+    /// 原子写入 `words.json` 并尝试同一事务登记 `sync_outbox`。
+    /// 返回 `(最新 WordsFile, 是否已立即进入同步队列)`；若入队失败，本地改动依然安全保留，
+    /// 下次同步或查询状态时 `sync::reconcile_local_words_outbox` 会自动补传。
+    fn commit_words_status(&mut self, next: WordsFile, dirty: &[DirtyRow]) -> Result<(WordsFile, bool), String> {
         words::write_atomic(&self.data_dir, &next)?;
         self.words = next;
-        self.enqueue(dirty);
-        Ok(self.words.clone())
+        let queued = self.enqueue(dirty);
+        Ok((self.words.clone(), queued))
+    }
+
+    fn commit_words(&mut self, next: WordsFile, dirty: &[DirtyRow]) -> Result<WordsFile, String> {
+        self.commit_words_status(next, dirty).map(|(w, _)| w)
     }
 
     pub fn migrate_notes_json(&self, notes_json: &str) -> Result<usize, String> {
@@ -126,9 +132,26 @@ impl StoreHandle {
     }
 
     pub fn list_history(&self, scope: &str, query: &str, offset: usize, limit: usize) -> Result<HistoryPage, String> {
+        self.list_history_filtered(scope, query, None, None, offset, limit)
+    }
+
+    pub fn list_history_filtered(
+        &self,
+        scope: &str,
+        query: &str,
+        start_ms: Option<i64>,
+        end_ms: Option<i64>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<HistoryPage, String> {
         let db = self.db()?;
-        history::list_valley_entries(&db, scope, query, offset, limit)
+        history::list_valley_entries_filtered(&db, scope, query, start_ms, end_ms, offset, limit)
             .map_err(|e| format!("历史查询失败：{e}"))
+    }
+
+    pub fn list_history_dates(&self, scope: &str, query: &str) -> Result<Vec<HistoryDateBucket>, String> {
+        let db = self.db()?;
+        history::list_valley_dates(&db, scope, query).map_err(|e| format!("日期索引查询失败：{e}"))
     }
 
     pub fn delete_history(&self, id: &str) -> Result<bool, String> {
@@ -184,21 +207,35 @@ impl StoreHandle {
         self.commit_words(next, &dirty)
     }
 
+    pub fn undo_receipts(&mut self, receipts: &[UndoWordOp]) -> Result<(UndoStatus, WordsFile, bool), String> {
+        let mut next = self.words.clone();
+        let (status, dirty) = words::undo_with_receipts(&mut next, receipts, &self.device);
+        match status {
+            UndoStatus::Reverted => {
+                let (saved, queued) = self.commit_words_status(next, &dirty)?;
+                Ok((UndoStatus::Reverted, saved, queued))
+            }
+            UndoStatus::Conflict => Ok((UndoStatus::Conflict, self.words.clone(), true)),
+            UndoStatus::Noop => Ok((UndoStatus::Noop, self.words.clone(), true)),
+        }
+    }
+
     pub fn record_correction(
         &mut self,
         wrong: &str,
         right: &str,
         app: &str,
         auto: bool,
-    ) -> Result<(bool, Option<String>), String> {
+    ) -> Result<(bool, Option<String>, Option<UndoWordOp>, bool), String> {
         let dict = Dict::from_words(&self.words);
         let mut next = self.words.clone();
-        let (changed, promoted, dirty) =
-            words::record_correction(&mut next, &dict, wrong, right, app, auto, &self.device);
-        if changed {
-            self.commit_words(next, &dirty)?;
-        }
-        Ok((changed, promoted))
+        let out = words::record_correction_receipt(&mut next, &dict, wrong, right, app, auto, &self.device);
+        let queued = if out.changed {
+            self.commit_words_status(next, &out.dirty)?.1
+        } else {
+            true
+        };
+        Ok((out.changed, out.learned_word, out.receipt, queued))
     }
 
     pub fn save_context_group(
@@ -273,18 +310,32 @@ mod tests {
         handle.save_word("TestTerm", vec!["test term".into()], WordState::Active, None).unwrap();
         assert!(handle.words.words.iter().any(|w| w.id == "testterm" && !w.deleted));
 
-        // 验证手机端改词学词 + 撤销 + 热词典生效
+        // 验证手机端改词学词 + 精确凭据撤销 + 热词典生效
         let edits = valley_text::learn::corrections("今天用森克魔同步", "", "", "今天用SyncMagic同步");
         assert_eq!(edits.len(), 1);
         assert!(edits[0].auto);
-        let (changed, word) = handle
+        let (changed, word, receipt, queued) = handle
             .record_correction(&edits[0].wrong, &edits[0].right, "com.tencent.mm", edits[0].auto)
             .unwrap();
-        assert!(changed);
+        assert!(changed && queued);
         assert_eq!(word.as_deref(), Some("SyncMagic"));
+        let receipt = receipt.expect("receipt for brand-new word");
         assert_eq!(Dict::from_words(&handle.words).apply("再用森克魔").0, "再用SyncMagic");
-        handle.undo_correction("森克魔", "SyncMagic").unwrap();
+        let (status, _, _) = handle.undo_receipts(&[receipt]).unwrap();
+        assert_eq!(status, UndoStatus::Reverted);
         assert_eq!(Dict::from_words(&handle.words).apply("再用森克魔").0, "再用森克魔");
+        assert!(handle.words.words.iter().find(|w| w.id == "syncmagic").unwrap().deleted);
+
+        // 验证已有无别名词条学词后撤销绝不误删原词
+        handle.save_word("NoAliasWord", vec![], WordState::Active, None).unwrap();
+        let (changed2, _, receipt2, _) = handle
+            .record_correction("没别名错", "NoAliasWord", "com.tencent.mm", true)
+            .unwrap();
+        assert!(changed2);
+        let (st2, _, _) = handle.undo_receipts(&[receipt2.unwrap()]).unwrap();
+        assert_eq!(st2, UndoStatus::Reverted);
+        let kept = handle.words.words.iter().find(|w| w.id == "noaliasword").unwrap();
+        assert!(!kept.deleted && kept.aliases.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

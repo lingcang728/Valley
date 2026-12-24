@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong
 class LearnWatcher(
     private val service: AccessibilityService,
     private val store: Store,
-    private val onToast: (text: String, undo: (() -> Unit)?) -> Unit,
+    private val onToast: (text: String, undo: (((MessageView.UndoResult) -> Unit) -> Unit)?) -> Unit,
 ) {
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "valley-learn").apply { isDaemon = true }
@@ -198,7 +198,10 @@ class LearnWatcher(
             val edits: JSONArray = extracted.optJSONArray("edits") ?: return@execute
             if (edits.length() == 0) return@execute
 
-            val notes = ArrayList<Pair<String, Pair<String, String>?>>()
+            val notes = ArrayList<Pair<String, JSONObject?>>()
+            val receipts = ArrayList<JSONObject>()
+            var saveFailed = false
+            var anyPendingSync = false
             for (i in 0 until edits.length()) {
                 if (seq.get() != myId || !store.learnAuto) return@execute
                 val e = edits.getJSONObject(i)
@@ -208,36 +211,68 @@ class LearnWatcher(
                 if (wrong.isBlank() || right.isBlank()) continue
                 val key = "${wrong.lowercase()}\u0000${right.lowercase()}"
                 if (!s.seen.add(key)) continue
-                val recRaw = runCatching { Core.recordCorrection(wrong, right, s.app, auto) }.getOrDefault("{}")
-                val rec = runCatching { JSONObject(recRaw) }.getOrNull() ?: continue
+                val recRaw = runCatching { Core.recordCorrection(wrong, right, s.app, auto) }.getOrDefault("""{"error":"保存异常"}""")
+                val rec = runCatching { JSONObject(recRaw) }.getOrNull()
+                if (rec == null || rec.optString("error").isNotEmpty()) {
+                    saveFailed = true
+                    continue
+                }
                 if (!rec.optBoolean("saved", false)) continue
+                if (!rec.optBoolean("sync_queued", true)) anyPendingSync = true
                 val promoted = if (rec.isNull("word")) "" else rec.optString("word")
+                val receipt = rec.optJSONObject("receipt")
                 if (promoted.isNotEmpty()) {
-                    notes.add("已将 $wrong 改为 $promoted" to (wrong to promoted))
+                    if (receipt != null) receipts.add(receipt)
+                    notes.add("已将 $wrong 改为 $promoted" to receipt)
                 } else {
                     notes.add("已记下 $wrong → $right，词典可确认" to null)
                 }
             }
-            if (notes.isEmpty()) return@execute
+            if (notes.isEmpty()) {
+                if (saveFailed) {
+                    main.post { onToast("学词保存失败，请在词典中重试", null) }
+                }
+                return@execute
+            }
             store.bumpWords()
             SyncManager.triggerAfter(service, 2000L)
 
-            main.post {
-                if (notes.size == 1) {
-                    val (msg, undoPair) = notes[0]
-                    val undoFn: (() -> Unit)? = undoPair?.let { (w, r) ->
-                        {
-                            worker.execute {
-                                Core.undoCorrection(w, r)
+            val undoFn: (((MessageView.UndoResult) -> Unit) -> Unit)? = if (receipts.isNotEmpty()) {
+                val payload = JSONArray().apply { receipts.forEach { put(it) } }.toString()
+                val handler: ((MessageView.UndoResult) -> Unit) -> Unit = { report ->
+                    worker.execute {
+                        Core.ensureStoreSync(service)
+                        val raw = runCatching { Core.undoReceipts(payload) }.getOrDefault("""{"error":"撤销失败"}""")
+                        val obj = runCatching { JSONObject(raw) }.getOrNull()
+                        val err = obj?.optString("error").orEmpty()
+                        val status = obj?.optString("status").orEmpty()
+                        val result = when {
+                            obj == null || err.isNotEmpty() ->
+                                MessageView.UndoResult(MessageView.UndoResultKind.FAILED, err.ifEmpty { "撤销保存失败" })
+                            status == "conflict" ->
+                                MessageView.UndoResult(MessageView.UndoResultKind.CONFLICT, "词条已被修改，请到词典确认")
+                            else -> {
                                 store.bumpWords()
                                 SyncManager.triggerAfter(service, 2000L)
+                                val queued = obj.optBoolean("sync_queued", true)
+                                MessageView.UndoResult(
+                                    MessageView.UndoResultKind.OK,
+                                    if (queued) "" else "本地已撤销（待下次同步）",
+                                )
                             }
                         }
+                        main.post { report(result) }
                     }
-                    onToast(msg, undoFn)
-                } else {
-                    onToast("已记录 ${notes.size} 处更正", null)
                 }
+                handler
+            } else {
+                null
+            }
+
+            main.post {
+                val baseMsg = if (notes.size == 1) notes[0].first else "已记录 ${notes.size} 处更正"
+                val finalMsg = if (anyPendingSync) "$baseMsg（本地已保存，待同步）" else baseMsg
+                onToast(finalMsg, undoFn)
             }
         }
     }

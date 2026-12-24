@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use valley_text::dict::{
     AliasEntry, Dict, LearnedStore, SyncContextGroup, SyncSuggestion, Vocab, WordEntry, WordState,
     WordsFile,
@@ -523,6 +523,62 @@ pub fn delete_word(
     Ok(dirty)
 }
 
+/// 记录变更前词条的快照，用于精确撤销而不误伤原有词条或覆盖后续编辑。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorWord {
+    pub canonical: String,
+    pub aliases: Vec<String>,
+    pub state: WordState,
+    pub deleted: bool,
+}
+
+/// 一次学词 / 收词操作的可撤销凭据（带写后版本号，支持并发冲突检测）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoWordOp {
+    pub word_id: String,
+    /// `None` 表示本次操作前词表中不存在该 id，撤销时软删除。
+    pub prior: Option<PriorWord>,
+    /// 本次新增的别名（用于展示与诊断）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_alias: Option<String>,
+    /// 本次写入后的 `updated` 版本号；撤销前若已被后续本地或云端改动覆盖，则拒绝盲目回写。
+    pub expected_updated: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_suggestion_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_suggestion_updated: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stripped_from: Vec<(String, String, i64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndoStatus {
+    Reverted,
+    Conflict,
+    Noop,
+}
+
+#[derive(Clone, Debug)]
+pub struct UndoOutcome {
+    pub status: UndoStatus,
+    pub dirty: Vec<DirtyRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecordCorrectionOutcome {
+    pub changed: bool,
+    pub learned_word: Option<String>,
+    pub dirty: Vec<DirtyRow>,
+    pub receipt: Option<UndoWordOp>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcceptSuggestionOutcome {
+    pub dirty: Vec<DirtyRow>,
+    pub receipt: Option<UndoWordOp>,
+}
+
 /// 记录手动改词：明确词条直接入词库并生效，不确定的进待确认建议。
 pub fn record_correction(
     file: &mut WordsFile,
@@ -533,12 +589,31 @@ pub fn record_correction(
     auto: bool,
     device: &str,
 ) -> (bool, Option<String>, Vec<DirtyRow>) {
+    let out = record_correction_receipt(file, dict, wrong, right, app, auto, device);
+    (out.changed, out.learned_word, out.dirty)
+}
+
+/// 记录手动改词并返回可精确撤销的凭据（保护已有词、忽略态与后续编辑）。
+pub fn record_correction_receipt(
+    file: &mut WordsFile,
+    dict: &Dict,
+    wrong: &str,
+    right: &str,
+    app: &str,
+    auto: bool,
+    device: &str,
+) -> RecordCorrectionOutcome {
     let wrong = wrong.trim();
     let right = right.trim();
     let wk = norm_key(wrong);
     let rk = norm_key(right);
     if wk.is_empty() || rk.is_empty() || wrong == right {
-        return (false, None, Vec::new());
+        return RecordCorrectionOutcome {
+            changed: false,
+            learned_word: None,
+            dirty: Vec::new(),
+            receipt: None,
+        };
     }
     if file.words.iter().any(|w| {
         !w.deleted
@@ -546,7 +621,12 @@ pub fn record_correction(
             && w.canonical == right
             && (w.id == wk || w.aliases.iter().any(|a| norm_key(a) == wk))
     }) {
-        return (false, None, Vec::new());
+        return RecordCorrectionOutcome {
+            changed: false,
+            learned_word: None,
+            dirty: Vec::new(),
+            receipt: None,
+        };
     }
 
     let eligible = auto && !dict.is_canonical(wrong);
@@ -555,16 +635,30 @@ pub fn record_correction(
     let mut dirty = Vec::new();
 
     if eligible {
+        let mut dismissed_sid = None;
+        let mut dismissed_ts = None;
         if let Some(s) = file.suggestions.iter_mut().find(|s| s.id == sid && !s.deleted) {
             s.deleted = true;
             s.updated = bump_ts(s.updated);
             s.device = device.to_string();
+            dismissed_sid = Some(s.id.clone());
+            dismissed_ts = Some(s.updated);
             dirty.push(DirtyRow { tbl: "suggestion", id: s.id.clone(), updated: s.updated });
         }
-        if let Some(w_dirty) = promote_word(file, right, wrong, device) {
+        let receipt = if let Some((w_dirty, mut rec)) = promote_word_receipt(file, right, wrong, device) {
+            rec.dismissed_suggestion_id = dismissed_sid;
+            rec.dismissed_suggestion_updated = dismissed_ts;
             dirty.push(w_dirty);
-        }
-        return (true, Some(right.to_owned()), dirty);
+            Some(rec)
+        } else {
+            None
+        };
+        return RecordCorrectionOutcome {
+            changed: !dirty.is_empty(),
+            learned_word: if receipt.is_some() { Some(right.to_owned()) } else { None },
+            dirty,
+            receipt,
+        };
     }
 
     if let Some(s) = file.suggestions.iter_mut().find(|s| s.id == sid) {
@@ -596,44 +690,73 @@ pub fn record_correction(
         );
         dirty.push(DirtyRow { tbl: "suggestion", id: sid, updated });
     }
-    (true, None, dirty)
+    RecordCorrectionOutcome {
+        changed: true,
+        learned_word: None,
+        dirty,
+        receipt: None,
+    }
 }
 
-fn promote_word(file: &mut WordsFile, canonical: &str, alias: &str, device: &str) -> Option<DirtyRow> {
+fn promote_word_receipt(
+    file: &mut WordsFile,
+    canonical: &str,
+    alias: &str,
+    device: &str,
+) -> Option<(DirtyRow, UndoWordOp)> {
     let ck = norm_key(canonical);
     if ck.is_empty() {
         return None;
     }
+    let trimmed_alias = alias.trim();
     if let Some(existing) = file.words.iter_mut().find(|w| w.id == ck) {
+        let prior = PriorWord {
+            canonical: existing.canonical.clone(),
+            aliases: existing.aliases.clone(),
+            state: existing.state,
+            deleted: existing.deleted,
+        };
         let revive = existing.deleted || existing.state != WordState::Active;
+        let rename_case = existing.canonical != canonical;
         if existing.deleted {
             existing.aliases.clear();
         }
         existing.deleted = false;
         existing.state = WordState::Active;
         existing.canonical = canonical.to_string();
-        let add = !alias.trim().is_empty()
-            && !same_form(alias, &existing.canonical)
-            && !existing.aliases.iter().any(|a| same_form(a, alias));
+        let add = !trimmed_alias.is_empty()
+            && !same_form(trimmed_alias, &existing.canonical)
+            && !existing.aliases.iter().any(|a| same_form(a, trimmed_alias));
         if add {
-            existing.aliases.push(alias.to_string());
+            existing.aliases.push(trimmed_alias.to_string());
         }
-        if revive || add {
+        if revive || add || rename_case {
             existing.updated = bump_ts(existing.updated);
             existing.device = device.to_string();
-            return Some(DirtyRow {
+            let row = DirtyRow {
                 tbl: "word",
                 id: existing.id.clone(),
                 updated: existing.updated,
-            });
+            };
+            let receipt = UndoWordOp {
+                word_id: existing.id.clone(),
+                prior: Some(prior),
+                added_alias: if add { Some(trimmed_alias.to_string()) } else { None },
+                expected_updated: existing.updated,
+                dismissed_suggestion_id: None,
+                dismissed_suggestion_updated: None,
+                stripped_from: Vec::new(),
+            };
+            return Some((row, receipt));
         }
         return None;
     }
-    let aliases = if alias.trim().is_empty() || same_form(alias, canonical) {
-        Vec::new()
+    let added_alias = if trimmed_alias.is_empty() || same_form(trimmed_alias, canonical) {
+        None
     } else {
-        vec![alias.trim().to_string()]
+        Some(trimmed_alias.to_string())
     };
+    let aliases = added_alias.iter().cloned().collect();
     let updated = now_ms().max(1);
     file.words.insert(
         0,
@@ -647,7 +770,17 @@ fn promote_word(file: &mut WordsFile, canonical: &str, alias: &str, device: &str
             device: device.to_string(),
         },
     );
-    Some(DirtyRow { tbl: "word", id: ck, updated })
+    let row = DirtyRow { tbl: "word", id: ck.clone(), updated };
+    let receipt = UndoWordOp {
+        word_id: ck,
+        prior: None,
+        added_alias,
+        expected_updated: updated,
+        dismissed_suggestion_id: None,
+        dismissed_suggestion_updated: None,
+        stripped_from: Vec::new(),
+    };
+    Some((row, receipt))
 }
 
 pub fn accept_suggestion(
@@ -656,6 +789,15 @@ pub fn accept_suggestion(
     right: &str,
     device: &str,
 ) -> Result<Vec<DirtyRow>, String> {
+    Ok(accept_suggestion_receipt(file, wrong, right, device)?.dirty)
+}
+
+pub fn accept_suggestion_receipt(
+    file: &mut WordsFile,
+    wrong: &str,
+    right: &str,
+    device: &str,
+) -> Result<AcceptSuggestionOutcome, String> {
     let wrong = wrong.trim();
     let right = clean_term(right, "标准写法")?;
     if wrong.chars().count() > 80 || wrong.contains(['\n', '\r']) {
@@ -665,27 +807,48 @@ pub fn accept_suggestion(
     let rk = norm_key(&right);
     let mut dirty = Vec::new();
     let sid = suggestion_id(wrong, &right);
+    let mut dismissed_sid = None;
+    let mut dismissed_ts = None;
     for s in file.suggestions.iter_mut().filter(|s| s.id == sid && !s.deleted) {
         s.deleted = true;
         s.updated = bump_ts(s.updated);
         s.device = device.to_string();
+        dismissed_sid = Some(s.id.clone());
+        dismissed_ts = Some(s.updated);
         dirty.push(DirtyRow { tbl: "suggestion", id: s.id.clone(), updated: s.updated });
     }
+    let mut stripped_from = Vec::new();
     if !wk.is_empty() && wk != rk {
         for w in file.words.iter_mut().filter(|w| !w.deleted && w.id != rk) {
-            let before = w.aliases.len();
-            w.aliases.retain(|a| norm_key(a) != wk);
-            if w.aliases.len() != before {
+            let mut removed: Vec<String> = Vec::new();
+            w.aliases.retain(|a| {
+                if norm_key(a) == wk {
+                    removed.push(a.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed.is_empty() {
                 w.updated = bump_ts(w.updated);
                 w.device = device.to_string();
+                for alias in removed {
+                    stripped_from.push((w.id.clone(), alias, w.updated));
+                }
                 dirty.push(DirtyRow { tbl: "word", id: w.id.clone(), updated: w.updated });
             }
         }
     }
-    if let Some(d) = promote_word(file, &right, wrong, device) {
+    let receipt = if let Some((d, mut rec)) = promote_word_receipt(file, &right, wrong, device) {
+        rec.dismissed_suggestion_id = dismissed_sid;
+        rec.dismissed_suggestion_updated = dismissed_ts;
+        rec.stripped_from = stripped_from;
         dirty.push(d);
-    }
-    Ok(dirty)
+        Some(rec)
+    } else {
+        None
+    };
+    Ok(AcceptSuggestionOutcome { dirty, receipt })
 }
 
 pub fn dismiss_suggestion(
@@ -705,7 +868,121 @@ pub fn dismiss_suggestion(
     dirty
 }
 
-/// 撤销刚学会的一条：去掉别名；若原本是新建的词且已无别名，则整条软删除。
+/// 按精确凭据撤销一次学词 / 收词改动：
+/// - 只撤销本次改动，绝不误删原本存在的词条（即便原词原本没有别名）；
+/// - 恢复原本状态（Active / Review / Ignored / deleted）与被顺带清理的建议/别名；
+/// - 若该词条在学词之后已被本地编辑或远端同步覆盖，返回 `UndoStatus::Conflict` 且不改动文件；
+/// - 重复撤销同一个凭据返回 `UndoStatus::Noop`（幂等）。
+pub fn undo_with_receipt(
+    file: &mut WordsFile,
+    receipt: &UndoWordOp,
+    device: &str,
+) -> UndoOutcome {
+    let Some(w) = file.words.iter_mut().find(|w| w.id == receipt.word_id) else {
+        return UndoOutcome {
+            status: if receipt.prior.is_none() { UndoStatus::Noop } else { UndoStatus::Conflict },
+            dirty: Vec::new(),
+        };
+    };
+
+    let already_matches_prior = match &receipt.prior {
+        None => w.deleted,
+        Some(p) => {
+            w.canonical == p.canonical
+                && w.aliases == p.aliases
+                && w.state == p.state
+                && w.deleted == p.deleted
+        }
+    };
+    if already_matches_prior {
+        return UndoOutcome { status: UndoStatus::Noop, dirty: Vec::new() };
+    }
+    if w.updated != receipt.expected_updated {
+        return UndoOutcome { status: UndoStatus::Conflict, dirty: Vec::new() };
+    }
+
+    let mut dirty = Vec::new();
+    match &receipt.prior {
+        None => {
+            w.deleted = true;
+            w.aliases.clear();
+        }
+        Some(p) => {
+            w.canonical = p.canonical.clone();
+            w.aliases = p.aliases.clone();
+            w.state = p.state;
+            w.deleted = p.deleted;
+        }
+    }
+    w.updated = bump_ts(w.updated);
+    w.device = device.to_string();
+    dirty.push(DirtyRow { tbl: "word", id: w.id.clone(), updated: w.updated });
+
+    if let (Some(sid), Some(expected_s_ts)) = (
+        receipt.dismissed_suggestion_id.as_deref(),
+        receipt.dismissed_suggestion_updated,
+    ) {
+        if let Some(s) = file.suggestions.iter_mut().find(|s| s.id == sid) {
+            if s.deleted && s.updated == expected_s_ts {
+                s.deleted = false;
+                s.updated = bump_ts(s.updated);
+                s.device = device.to_string();
+                dirty.push(DirtyRow { tbl: "suggestion", id: s.id.clone(), updated: s.updated });
+            }
+        }
+    }
+
+    for (other_id, alias, expected_other_ts) in &receipt.stripped_from {
+        if let Some(ow) = file.words.iter_mut().find(|ow| ow.id == *other_id) {
+            if !ow.deleted && ow.updated == *expected_other_ts {
+                if !ow.aliases.iter().any(|a| same_form(a, alias)) {
+                    ow.aliases.push(alias.clone());
+                }
+                ow.updated = bump_ts(ow.updated);
+                ow.device = device.to_string();
+                dirty.push(DirtyRow { tbl: "word", id: ow.id.clone(), updated: ow.updated });
+            }
+        }
+    }
+
+    UndoOutcome { status: UndoStatus::Reverted, dirty }
+}
+
+/// 批量按逆序撤销多条学词凭据（用于同一次更正出现多词的场景）。
+/// 只有没有任何冲突的条目才会被撤销；若出现冲突会全部回滚并返回冲突数量，避免部分覆盖。
+pub fn undo_with_receipts(
+    file: &mut WordsFile,
+    receipts: &[UndoWordOp],
+    device: &str,
+) -> (UndoStatus, Vec<DirtyRow>) {
+    if receipts.is_empty() {
+        return (UndoStatus::Noop, Vec::new());
+    }
+    let mut trial = file.clone();
+    let mut dirty = Vec::new();
+    let mut any_reverted = false;
+    for r in receipts.iter().rev() {
+        let out = undo_with_receipt(&mut trial, r, device);
+        match out.status {
+            UndoStatus::Reverted => {
+                any_reverted = true;
+                dirty.extend(out.dirty);
+            }
+            UndoStatus::Noop => {}
+            UndoStatus::Conflict => {
+                return (UndoStatus::Conflict, Vec::new());
+            }
+        }
+    }
+    if any_reverted {
+        *file = trial;
+        (UndoStatus::Reverted, dirty)
+    } else {
+        (UndoStatus::Noop, Vec::new())
+    }
+}
+
+/// 无凭据时的兜底撤销：仅移除对应别名，绝不删除原词（防误删无别名既有词）。
 pub fn undo_correction(
     file: &mut WordsFile,
     wrong: &str,
@@ -718,12 +995,7 @@ pub fn undo_correction(
     for w in file.words.iter_mut().filter(|w| !w.deleted && w.id == rk) {
         let before = w.aliases.len();
         w.aliases.retain(|a| norm_key(a) != wk);
-        if w.aliases.is_empty() && before > 0 {
-            w.deleted = true;
-            w.updated = bump_ts(w.updated);
-            w.device = device.to_string();
-            dirty.push(DirtyRow { tbl: "word", id: w.id.clone(), updated: w.updated });
-        } else if w.aliases.len() != before {
+        if w.aliases.len() != before {
             w.updated = bump_ts(w.updated);
             w.device = device.to_string();
             dirty.push(DirtyRow { tbl: "word", id: w.id.clone(), updated: w.updated });
@@ -883,6 +1155,117 @@ mod tests {
         assert!(merge_remote_word(&mut pc, w_phone));
         assert_eq!(pc.words.len(), 1);
         assert_eq!(pc.words[0].aliases, vec!["Zebra Bridge"]);
+    }
+
+    #[test]
+    fn undo_existing_word_without_aliases_preserves_word() {
+        let mut f = WordsFile { version: 1, ..Default::default() };
+        save_word(&mut f, "SyncMagic", vec![], WordState::Active, None, "pc").unwrap();
+        let dict = Dict::from_words(&f);
+        let rec = record_correction_receipt(&mut f, &dict, "森克魔", "SyncMagic", "mm", true, "phone");
+        assert!(rec.changed);
+        let receipt = rec.receipt.expect("receipt");
+        assert_eq!(f.words[0].aliases, vec!["森克魔"]);
+
+        // 撤销只移除新增别名，绝不能误删原本就没有别名的 SyncMagic
+        let out = undo_with_receipt(&mut f, &receipt, "phone");
+        assert_eq!(out.status, UndoStatus::Reverted);
+        assert_eq!(out.dirty.len(), 1);
+        let w = f.words.iter().find(|w| w.id == "syncmagic").unwrap();
+        assert!(!w.deleted, "pre-existing word without aliases must NOT be deleted on undo");
+        assert_eq!(w.state, WordState::Active);
+        assert!(w.aliases.is_empty());
+
+        // 即使退回无凭据的 undo_correction 也不能误删原词
+        let dict2 = Dict::from_words(&f);
+        record_correction(&mut f, &dict2, "森克魔", "SyncMagic", "mm", true, "phone");
+        undo_correction(&mut f, "森克魔", "SyncMagic", "phone");
+        let w2 = f.words.iter().find(|w| w.id == "syncmagic").unwrap();
+        assert!(!w2.deleted && w2.aliases.is_empty());
+    }
+
+    #[test]
+    fn undo_brand_new_word_soft_deletes_and_duplicate_undo_is_noop() {
+        let mut f = WordsFile { version: 1, ..Default::default() };
+        let dict = Dict::from_words(&f);
+        let rec = record_correction_receipt(&mut f, &dict, "tabless", "Typeless", "mm", true, "phone");
+        assert!(rec.changed && rec.learned_word.as_deref() == Some("Typeless"));
+        let receipt = rec.receipt.unwrap();
+
+        // 重复提交同一更正无变化
+        let dict2 = Dict::from_words(&f);
+        let dup = record_correction_receipt(&mut f, &dict2, "tabless", "Typeless", "mm", true, "phone");
+        assert!(!dup.changed && dup.receipt.is_none());
+
+        // 首次撤销：全新词软删除
+        let out = undo_with_receipt(&mut f, &receipt, "phone");
+        assert_eq!(out.status, UndoStatus::Reverted);
+        assert!(f.words[0].deleted && f.words[0].aliases.is_empty());
+
+        // 第二次撤销同一凭据：幂等 Noop，不报冲突
+        let out2 = undo_with_receipt(&mut f, &receipt, "phone");
+        assert_eq!(out2.status, UndoStatus::Noop);
+        assert!(out2.dirty.is_empty());
+    }
+
+    #[test]
+    fn undo_revived_ignored_word_restores_ignored_state_and_aliases() {
+        let mut f = WordsFile { version: 1, ..Default::default() };
+        save_word(&mut f, "Alight", vec!["aligh".into()], WordState::Ignored, None, "pc").unwrap();
+        let dict = Dict::from_words(&f);
+        let rec = record_correction_receipt(&mut f, &dict, "阿莱特", "Alight", "mm", true, "phone");
+        let receipt = rec.receipt.unwrap();
+        assert_eq!(f.words[0].state, WordState::Active);
+        assert_eq!(f.words[0].aliases, vec!["aligh", "阿莱特"]);
+
+        let out = undo_with_receipt(&mut f, &receipt, "phone");
+        assert_eq!(out.status, UndoStatus::Reverted);
+        assert_eq!(f.words[0].state, WordState::Ignored);
+        assert_eq!(f.words[0].aliases, vec!["aligh"]);
+        assert!(!f.words[0].deleted);
+    }
+
+    #[test]
+    fn undo_detects_subsequent_local_or_remote_edit_conflict() {
+        let mut f = WordsFile { version: 1, ..Default::default() };
+        save_word(&mut f, "SyncMagic", vec!["old".into()], WordState::Active, None, "pc").unwrap();
+        let dict = Dict::from_words(&f);
+        let rec = record_correction_receipt(&mut f, &dict, "森克魔", "SyncMagic", "mm", true, "phone");
+        let receipt = rec.receipt.unwrap();
+
+        // 模拟另一端同步或本机手工编辑覆盖了该词
+        let mut remote = f.words[0].clone();
+        remote.aliases.push("新别名".into());
+        remote.updated += 50;
+        remote.device = "pc".into();
+        assert!(merge_remote_word(&mut f, remote));
+
+        let out = undo_with_receipt(&mut f, &receipt, "phone");
+        assert_eq!(out.status, UndoStatus::Conflict);
+        assert!(out.dirty.is_empty());
+        // 后续编辑的「新别名」必须完好无损
+        assert!(f.words[0].aliases.contains(&"新别名".to_string()));
+    }
+
+    #[test]
+    fn undo_batch_and_accept_suggestion_restore_prior_state() {
+        let mut f = WordsFile { version: 1, ..Default::default() };
+        save_word(&mut f, "Alpha", vec!["错词".into()], WordState::Active, None, "pc").unwrap();
+        let dict = Dict::from_words(&f);
+        // 先记录一条待确认建议，再人工收词到 Beta（顺带从 Alpha 拆走「错词」）
+        record_correction(&mut f, &dict, "错词", "Beta", "mm", false, "phone");
+        let acc = accept_suggestion_receipt(&mut f, "错词", "Beta", "phone").unwrap();
+        let receipt = acc.receipt.unwrap();
+        assert!(f.words.iter().find(|w| w.id == "alpha").unwrap().aliases.is_empty());
+        assert!(f.suggestions[0].deleted);
+
+        // 撤销人工收词：Beta 软删、Alpha 拿回「错词」、待确认建议恢复
+        let (status, dirty) = undo_with_receipts(&mut f, &[receipt], "phone");
+        assert_eq!(status, UndoStatus::Reverted);
+        assert!(dirty.len() >= 3);
+        assert!(f.words.iter().find(|w| w.id == "beta").unwrap().deleted);
+        assert_eq!(f.words.iter().find(|w| w.id == "alpha").unwrap().aliases, vec!["错词"]);
+        assert!(!f.suggestions[0].deleted);
     }
 
     #[test]

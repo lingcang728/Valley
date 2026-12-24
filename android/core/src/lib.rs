@@ -8,29 +8,57 @@ pub mod store_bridge;
 #[cfg(target_os = "android")]
 mod bridge {
     use std::path::Path;
+    use std::sync::atomic::{AtomicI32, AtomicU64, AtomicU8, Ordering};
     use std::sync::mpsc::{self, Sender};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use jni::objects::{JClass, JShortArray, JString};
     use jni::sys::{jint, jlong, jstring};
     use jni::JNIEnv;
+    use valley_store::words::{UndoStatus, UndoWordOp};
     use valley_text::dict::{Dict, WordState};
 
     use crate::asr::Asr;
     use crate::dictation::{worker, Dictation, Finish, Job};
     use crate::store_bridge::{self, StoreHandle};
 
+    extern "C" {
+        fn gettid() -> std::ffi::c_int;
+    }
+
     static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
-    static DICT: Mutex<Option<Dict>> = Mutex::new(None);
+    static DICT: Mutex<Option<Arc<Dict>>> = Mutex::new(None);
     static CURRENT: Mutex<Option<Dictation>> = Mutex::new(None);
     static STORE: Mutex<Option<StoreHandle>> = Mutex::new(None);
+    static ASR_TID: AtomicI32 = AtomicI32::new(0);
+    /// 0 = 未装载, 1 = 装载中, 2 = 已就绪
+    static MODEL_STATE: AtomicU8 = AtomicU8::new(0);
+    static LAST_LOAD_MS: AtomicU64 = AtomicU64::new(0);
 
     fn jobs() -> Sender<Job> {
         JOBS.get_or_init(|| {
             let (tx, rx) = mpsc::channel();
             std::thread::Builder::new()
                 .name("valley-asr".into())
-                .spawn(move || worker(rx, Asr::open, |a, pcm| a.transcribe(pcm)))
+                .spawn(move || {
+                    ASR_TID.store(unsafe { gettid() }, Ordering::Release);
+                    worker(
+                        rx,
+                        |p| {
+                            MODEL_STATE.store(1, Ordering::Release);
+                            let t0 = std::time::Instant::now();
+                            let res = Asr::open(p);
+                            if res.is_ok() {
+                                LAST_LOAD_MS.store(t0.elapsed().as_millis() as u64, Ordering::Release);
+                                MODEL_STATE.store(2, Ordering::Release);
+                            } else {
+                                MODEL_STATE.store(0, Ordering::Release);
+                            }
+                            res
+                        },
+                        |a, pcm| a.transcribe(pcm),
+                    );
+                })
                 .expect("识别线程");
             Mutex::new(tx)
         })
@@ -64,9 +92,19 @@ mod bridge {
     }
 
     fn sync_dict_from_store() {
-        if let Some(store) = STORE.lock().unwrap().as_ref() {
-            *DICT.lock().unwrap() = Some(Dict::from_words(&store.words));
+        let next = STORE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|store| Arc::new(Dict::from_words(&store.words)));
+        if let Some(d) = next {
+            *DICT.lock().unwrap() = Some(d);
         }
+    }
+
+    fn current_dict() -> Arc<Dict> {
+        let mut guard = DICT.lock().unwrap();
+        guard.get_or_insert_with(|| Arc::new(Dict::default())).clone()
     }
 
     /// 初始化跨端共享存储：迁移旧词典到 `words.json`、打开 `history.sqlite3`、加载词典匹配器。
@@ -91,12 +129,12 @@ mod bridge {
             device,
         ) {
             Ok((handle, dict)) => {
-                *DICT.lock().unwrap() = Some(dict);
+                *DICT.lock().unwrap() = Some(Arc::new(dict));
                 *STORE.lock().unwrap() = Some(handle);
                 String::new()
             }
             Err(e) => {
-                *DICT.lock().unwrap() = Some(Dict::build(&[], &Default::default(), &valley_text::dict::Vocab::builtin()));
+                *DICT.lock().unwrap() = Some(Arc::new(Dict::build(&[], &Default::default(), &valley_text::dict::Vocab::builtin())));
                 e
             }
         };
@@ -117,7 +155,30 @@ mod bridge {
 
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_unload(_: JNIEnv, _: JClass) {
+        MODEL_STATE.store(0, Ordering::Release);
         let _ = jobs().send(Job::Unload);
+    }
+
+    /// 返回识别工作线程的 Linux TID（供 Android ADPF PerformanceHintManager 使用）。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_asrTid(_: JNIEnv, _: JClass) -> jint {
+        let _ = jobs();
+        ASR_TID.load(Ordering::Acquire)
+    }
+
+    /// 返回当前识别模型内存装载状态（unloaded / loading / loaded）及最近一次装载耗时。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_modelRuntimeState(env: JNIEnv, _: JClass) -> jstring {
+        let state = match MODEL_STATE.load(Ordering::Acquire) {
+            1 => "loading",
+            2 => "loaded",
+            _ => "unloaded",
+        };
+        reply(&env, serde_json::json!({
+            "state": state,
+            "last_load_ms": LAST_LOAD_MS.load(Ordering::Acquire),
+            "asr_tid": ASR_TID.load(Ordering::Acquire),
+        }))
     }
 
     /// 兼容旧调用：读词典目录，优先 `words.json`。返回错误信息或空串。
@@ -128,7 +189,7 @@ mod bridge {
             Ok(d) => (d, String::new()),
             Err(e) => (Dict::build(&[], &Default::default(), &valley_text::dict::Vocab::builtin()), e),
         };
-        *DICT.lock().unwrap() = Some(dict);
+        *DICT.lock().unwrap() = Some(Arc::new(dict));
         env.new_string(error).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
     }
 
@@ -204,12 +265,14 @@ mod bridge {
     }
 
     /// 阻塞到出结果。`how` 见 [`Finish`]，返回 [`crate::dictation::Outcome`] 或 `{"error":…}`。
+    /// 先克隆 `Arc<Dict>` 立刻释放 `DICT` 锁，防止等识别/DeepSeek 联网期间卡住词典编辑和云同步。
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_finish(mut env: JNIEnv, _: JClass, how: JString) -> jstring {
         let how: Finish = serde_json::from_str(&string(&mut env, &how)).unwrap_or_default();
         let current = CURRENT.lock().unwrap().take();
+        let dict = current_dict();
         let out = match current {
-            Some(d) => d.finish(DICT.lock().unwrap().get_or_insert_with(Dict::default), &how),
+            Some(d) => d.finish(&dict, &how),
             None => Err("没有在录音".into()),
         };
         reply_res(&env, out)
@@ -258,6 +321,40 @@ mod bridge {
         let scope = string(&mut env, &scope);
         let query = string(&mut env, &query);
         let res = with_store(|s| s.list_history(&scope, &query, offset.max(0) as usize, limit.max(1) as usize));
+        reply_res(&env, res)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_listHistoryFiltered(
+        mut env: JNIEnv,
+        _: JClass,
+        scope: JString,
+        query: JString,
+        start_ms: jlong,
+        end_ms: jlong,
+        offset: jint,
+        limit: jint,
+    ) -> jstring {
+        let scope = string(&mut env, &scope);
+        let query = string(&mut env, &query);
+        let start = (start_ms > 0).then_some(start_ms);
+        let end = (end_ms > 0).then_some(end_ms);
+        let res = with_store(|s| {
+            s.list_history_filtered(&scope, &query, start, end, offset.max(0) as usize, limit.max(1) as usize)
+        });
+        reply_res(&env, res)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_listHistoryDates(
+        mut env: JNIEnv,
+        _: JClass,
+        scope: JString,
+        query: JString,
+    ) -> jstring {
+        let scope = string(&mut env, &scope);
+        let query = string(&mut env, &query);
+        let res = with_store(|s| s.list_history_dates(&scope, &query));
         reply_res(&env, res)
     }
 
@@ -379,6 +476,31 @@ mod bridge {
     }
 
     #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_undoReceipts(
+        mut env: JNIEnv,
+        _: JClass,
+        receipts_json: JString,
+    ) -> jstring {
+        let raw = string(&mut env, &receipts_json);
+        let receipts: Vec<UndoWordOp> = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => return reply(&env, serde_json::json!({ "error": format!("撤销凭据无效：{e}") })),
+        };
+        let res = with_store(|s| s.undo_receipts(&receipts));
+        if let Ok((UndoStatus::Reverted, _, _)) = res {
+            sync_dict_from_store();
+        }
+        let val = res.map(|(status, words, sync_queued)| {
+            serde_json::json!({
+                "status": status,
+                "sync_queued": sync_queued,
+                "words": words,
+            })
+        });
+        reply_res(&env, val)
+    }
+
+    #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_saveContextGroup(
         mut env: JNIEnv,
         _: JClass,
@@ -452,6 +574,46 @@ mod bridge {
         reply_res(&env, res)
     }
 
+    // ------------------------------------------------------------------ DeepSeek 测速与单条翻译 JNI（不占 STORE/DICT 锁）
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_testApi(
+        mut env: JNIEnv,
+        _: JClass,
+        base: JString,
+        key: JString,
+        model: JString,
+    ) -> jstring {
+        let base = string(&mut env, &base);
+        let key = string(&mut env, &key);
+        let model = string(&mut env, &model);
+        let res = valley_text::polish::test_api_structured(&base, &key, &model);
+        reply(&env, serde_json::to_value(res).unwrap_or_default())
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_translateText(
+        mut env: JNIEnv,
+        _: JClass,
+        base: JString,
+        key: JString,
+        model: JString,
+        text: JString,
+        lang_zh: JString,
+        lang_native: JString,
+    ) -> jstring {
+        let api = valley_text::polish::DeepApi {
+            base: string(&mut env, &base),
+            key: string(&mut env, &key),
+            model: string(&mut env, &model),
+        };
+        let text = string(&mut env, &text);
+        let lang_zh = string(&mut env, &lang_zh);
+        let lang_native = string(&mut env, &lang_native);
+        let res = valley_text::polish::translate_text(&api, &text, &lang_zh, &lang_native);
+        reply(&env, serde_json::to_value(res).unwrap_or_default())
+    }
+
     // ------------------------------------------------------------------ 改词自动学词 JNI（共用 valley_text::learn）
 
     #[no_mangle]
@@ -488,10 +650,17 @@ mod bridge {
         let app = string(&mut env, &app);
         let is_auto = auto != 0;
         let res = with_store(|s| s.record_correction(&wrong, &right, &app, is_auto));
-        if let Ok((true, _)) = res {
+        if let Ok((true, _, _, _)) = res {
             sync_dict_from_store();
         }
-        let val = res.map(|(saved, word)| serde_json::json!({ "saved": saved, "word": word }));
+        let val = res.map(|(saved, word, receipt, sync_queued)| {
+            serde_json::json!({
+                "saved": saved,
+                "word": word,
+                "receipt": receipt,
+                "sync_queued": sync_queued,
+            })
+        });
         reply_res(&env, val)
     }
 }

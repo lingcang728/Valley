@@ -24,10 +24,8 @@ pub(crate) fn enqueue_outbox(rows: &[valley_store::words::DirtyRow]) {
     if rows.is_empty() {
         return;
     }
-    if let Ok(db) = database() {
-        for r in rows {
-            let _ = valley_store::history::enqueue_outbox(&db, r.tbl, &r.id, r.updated);
-        }
+    if let Ok(mut db) = database() {
+        let _ = valley_store::history::enqueue_outbox_batch(&mut db, rows);
     }
 }
 

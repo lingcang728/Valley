@@ -90,10 +90,20 @@ class Store(context: Context) {
         get() = prefs.getString("key", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
         set(v) = prefs.edit().putString("key", v.trim().ifEmpty { null }?.let(::seal)).apply()
 
-    /** 云同步开关与私人令牌（同样使用系统密钥库加密保存，不落明文）。 */
+    /** 云同步总开关与私人令牌（同样使用系统密钥库加密保存，不落明文）。 */
     var syncEnabled: Boolean
         get() = prefs.getBoolean("sync_enabled", false)
         set(v) = prefs.edit().putBoolean("sync_enabled", v).apply()
+
+    /** 是否在听写/改词/切回前台/历史页自动触发同步（总开关关闭时不发任何请求）。 */
+    var syncAuto: Boolean
+        get() = prefs.getBoolean("sync_auto", true)
+        set(v) = prefs.edit().putBoolean("sync_auto", v).apply()
+
+    /** 历史卡片手动翻译记住的目标语言代码（首次默认英语）。 */
+    var translateLang: String
+        get() = prefs.getString("translate_lang", "en").orEmpty().ifBlank { "en" }
+        set(v) = prefs.edit().putString("translate_lang", v).apply()
 
     var syncUrl: String
         get() = prefs.getString("sync_url", "https://valley.lingcang.page").orEmpty().ifBlank { "https://valley.lingcang.page" }

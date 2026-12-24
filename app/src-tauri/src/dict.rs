@@ -3,8 +3,10 @@
 //! - 首次启动若 `words.json` 不存在，自动从旧三文件 `dictionary-v2.json` / `learned.json` / `vocab.json` 迁移，旧文件原样留作备份。
 //! - 任何增删改均原子写盘、立即重建内存匹配器（免重启），并登记 `sync_outbox` 供跨设备同步。
 
+use std::collections::VecDeque;
 use std::sync::{OnceLock, RwLock};
 
+pub use valley_store::words::{UndoStatus, UndoWordOp};
 pub use valley_text::dict::{
     AliasEntry, ContextGroup, Dict, LearnedEntry, LearnedStore, Matcher, PreviewPart, Suggestion,
     SyncContextGroup, SyncSuggestion, Vocab, WordEntry, WordState, WordsFile,
@@ -15,6 +17,8 @@ struct State {
     load_error: Option<String>,
     file: WordsFile,
     dict: Dict,
+    /// 最近几次学词/收词凭据，供桌面端点「撤销」时精确恢复（不误删已有词、检测后续编辑冲突）。
+    recent_receipts: VecDeque<((String, String), UndoWordOp)>,
 }
 
 impl Default for State {
@@ -28,11 +32,27 @@ impl Default for State {
             load_error: None,
             file,
             dict,
+            recent_receipts: VecDeque::new(),
         }
     }
 }
 
 impl State {
+    fn remember_receipt(&mut self, wrong: &str, right: &str, receipt: UndoWordOp) {
+        let key = (norm_key(wrong), norm_key(right));
+        self.recent_receipts.retain(|(k, _)| k != &key);
+        self.recent_receipts.push_back((key, receipt));
+        while self.recent_receipts.len() > 24 {
+            self.recent_receipts.pop_front();
+        }
+    }
+
+    fn take_receipt(&mut self, wrong: &str, right: &str) -> Option<UndoWordOp> {
+        let key = (norm_key(wrong), norm_key(right));
+        let pos = self.recent_receipts.iter().rposition(|(k, _)| k == &key)?;
+        self.recent_receipts.remove(pos).map(|(_, r)| r)
+    }
+
     fn rebuild(&mut self) {
         self.dict = Dict::from_words(&self.file);
     }
@@ -163,24 +183,35 @@ pub fn delete_word(id: &str) -> Result<WordsFile, String> {
     Ok(st.file.clone())
 }
 
-pub fn record_correction(wrong: &str, right: &str, app: &str, auto: bool) -> Result<(bool, Option<String>), String> {
+pub fn record_correction(
+    wrong: &str,
+    right: &str,
+    app: &str,
+    auto: bool,
+) -> Result<(bool, Option<String>, Option<UndoWordOp>), String> {
     let mut st = cell().write().unwrap();
     st.ensure_loaded()?;
     let mut next = st.file.clone();
-    let (changed, learned_word, dirty) =
-        valley_store::words::record_correction(&mut next, &st.dict, wrong, right, app, auto, &device_id());
-    if changed {
-        st.commit(next, &dirty)?;
+    let out =
+        valley_store::words::record_correction_receipt(&mut next, &st.dict, wrong, right, app, auto, &device_id());
+    if out.changed {
+        st.commit(next, &out.dirty)?;
+        if let Some(ref rec) = out.receipt {
+            st.remember_receipt(wrong, right, rec.clone());
+        }
     }
-    Ok((changed, learned_word))
+    Ok((out.changed, out.learned_word, out.receipt))
 }
 
 pub fn accept_suggestion(wrong: &str, right: &str) -> Result<WordsFile, String> {
     let mut st = cell().write().unwrap();
     st.ensure_loaded()?;
     let mut next = st.file.clone();
-    let dirty = valley_store::words::accept_suggestion(&mut next, wrong, right, &device_id())?;
-    st.commit(next, &dirty)?;
+    let out = valley_store::words::accept_suggestion_receipt(&mut next, wrong, right, &device_id())?;
+    st.commit(next, &out.dirty)?;
+    if let Some(rec) = out.receipt {
+        st.remember_receipt(wrong, right, rec);
+    }
     Ok(st.file.clone())
 }
 
@@ -193,10 +224,36 @@ pub fn dismiss_suggestion(wrong: &str, right: &str) -> Result<WordsFile, String>
     Ok(st.file.clone())
 }
 
+pub fn undo_receipts(receipts: &[UndoWordOp]) -> Result<WordsFile, String> {
+    let mut st = cell().write().unwrap();
+    st.ensure_loaded()?;
+    let mut next = st.file.clone();
+    let (status, dirty) = valley_store::words::undo_with_receipts(&mut next, receipts, &device_id());
+    match status {
+        UndoStatus::Reverted => {
+            st.commit(next, &dirty)?;
+            Ok(st.file.clone())
+        }
+        UndoStatus::Noop => Ok(st.file.clone()),
+        UndoStatus::Conflict => Err("该词条在之后已被修改，请到词典中确认".into()),
+    }
+}
+
 pub fn undo_correction(wrong: &str, right: &str) -> Result<WordsFile, String> {
     let mut st = cell().write().unwrap();
     st.ensure_loaded()?;
     let mut next = st.file.clone();
+    if let Some(receipt) = st.take_receipt(wrong, right) {
+        let out = valley_store::words::undo_with_receipt(&mut next, &receipt, &device_id());
+        return match out.status {
+            UndoStatus::Reverted => {
+                st.commit(next, &out.dirty)?;
+                Ok(st.file.clone())
+            }
+            UndoStatus::Noop => Ok(st.file.clone()),
+            UndoStatus::Conflict => Err("该词条在之后已被修改，请到词典中确认".into()),
+        };
+    }
     let dirty = valley_store::words::undo_correction(&mut next, wrong, right, &device_id());
     st.commit(next, &dirty)?;
     Ok(st.file.clone())
@@ -261,12 +318,14 @@ mod tests {
     fn first_correction_is_learned_and_removed_word_revives() {
         let mut file = WordsFile { version: 1, ..Default::default() };
         let dict = Dict::from_words(&file);
-        let (ok, word, _) = valley_store::words::record_correction(&mut file, &dict, "tabless", "Typeless", "test", true, "pc");
-        assert!(ok && word.as_deref() == Some("Typeless"));
+        let rec = valley_store::words::record_correction_receipt(&mut file, &dict, "tabless", "Typeless", "test", true, "pc");
+        assert!(rec.changed && rec.learned_word.as_deref() == Some("Typeless"));
+        let receipt = rec.receipt.unwrap();
         let dict = Dict::from_words(&file);
         assert_eq!(dict.apply("试一下 tabless").0, "试一下 Typeless");
-        // 撤销后软删除
-        valley_store::words::undo_correction(&mut file, "tabless", "Typeless", "pc");
+        // 按凭据撤销：全新词软删除
+        let undo = valley_store::words::undo_with_receipt(&mut file, &receipt, "pc");
+        assert_eq!(undo.status, UndoStatus::Reverted);
         assert!(file.words[0].deleted && file.words[0].aliases.is_empty());
         assert_eq!(Dict::from_words(&file).apply("试一下 tabless").0, "试一下 tabless");
         // 同一个词再学到即复活，编号不变

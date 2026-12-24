@@ -225,6 +225,25 @@ pub fn enqueue_outbox(db: &Connection, tbl: &str, id: &str, updated: i64) -> Res
     Ok(())
 }
 
+/// 同一事务内批量登记多条词典改动进 `sync_outbox`。
+pub fn enqueue_outbox_batch(db: &mut Connection, rows: &[crate::words::DirtyRow]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO sync_outbox(tbl, id, updated) VALUES(?1, ?2, ?3)
+             ON CONFLICT(tbl, id) DO UPDATE SET updated = max(excluded.updated, sync_outbox.updated)",
+        )?;
+        for r in rows {
+            stmt.execute(params![r.tbl, r.id, r.updated])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 // ------------------------------------------------------------------ 共享历史列表查询（供手机端复用）
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,11 +267,30 @@ pub struct HistoryPage {
     pub total: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryDateBucket {
+    pub day: String,
+    pub count: i64,
+}
+
 /// 手机端和轻量查询共用：`scope` 为 `"all"`（电脑+手机）、`"valley"`（电脑）、`"phone"`（手机）。
 pub fn list_valley_entries(
     db: &Connection,
     scope: &str,
     query: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<HistoryPage> {
+    list_valley_entries_filtered(db, scope, query, None, None, offset, limit)
+}
+
+/// 支持本地自然日半开区间 `[start_ms, end_ms)` 过滤的分页历史查询（同时在原文、词典稿、成品上检索）。
+pub fn list_valley_entries_filtered(
+    db: &Connection,
+    scope: &str,
+    query: &str,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
     offset: usize,
     limit: usize,
 ) -> Result<HistoryPage> {
@@ -263,17 +301,24 @@ pub fn list_valley_entries(
         _ => "source IN ('valley','phone')",
     };
     let where_sql = format!(
-        "WHERE {source_clause} AND (?1='' OR instr(lower(body),lower(?1)) OR instr(lower(raw),lower(?1)) OR instr(lower(draft),lower(?1)))"
+        "WHERE {source_clause}
+           AND (?1='' OR instr(lower(body),lower(?1)) OR instr(lower(raw),lower(?1)) OR instr(lower(draft),lower(?1)))
+           AND (?2 IS NULL OR started >= ?2)
+           AND (?3 IS NULL OR started < ?3)"
     );
     let q = query.trim();
-    let total: i64 = db.query_row(&format!("SELECT count(*) FROM entries {where_sql}"), [q], |r| r.get(0))?;
+    let total: i64 = db.query_row(
+        &format!("SELECT count(*) FROM entries {where_sql}"),
+        params![q, start_ms, end_ms],
+        |r| r.get(0),
+    )?;
     let mut stmt = db.prepare(&format!(
         "SELECT id,source,kind,started,ms,body,raw,draft,meta_json,updated,device
          FROM entries {where_sql}
-         ORDER BY started DESC, id DESC LIMIT ?2 OFFSET ?3"
+         ORDER BY started DESC, id DESC LIMIT ?4 OFFSET ?5"
     ))?;
     let items = stmt
-        .query_map(params![q, limit, offset as i64], |r| {
+        .query_map(params![q, start_ms, end_ms, limit, offset as i64], |r| {
             Ok(HistoryItem {
                 id: r.get(0)?,
                 source: r.get(1)?,
@@ -290,6 +335,33 @@ pub fn list_valley_entries(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(HistoryPage { items, total })
+}
+
+/// 列出当前来源与搜索条件下所有有记录的本地自然日及条数（跨越 30 天与跨年，倒序返回），供日期直达日历使用。
+pub fn list_valley_dates(db: &Connection, scope: &str, query: &str) -> Result<Vec<HistoryDateBucket>> {
+    let source_clause = match scope {
+        "valley" | "desktop" => "source='valley'",
+        "phone" => "source='phone'",
+        _ => "source IN ('valley','phone')",
+    };
+    let q = query.trim();
+    let mut stmt = db.prepare(&format!(
+        "SELECT date(started/1000,'unixepoch','localtime') AS d, count(*)
+         FROM entries
+         WHERE {source_clause}
+           AND (?1='' OR instr(lower(body),lower(?1)) OR instr(lower(raw),lower(?1)) OR instr(lower(draft),lower(?1)))
+         GROUP BY d
+         ORDER BY d DESC"
+    ))?;
+    let rows = stmt
+        .query_map([q], |r| {
+            Ok(HistoryDateBucket {
+                day: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 // ------------------------------------------------------------------ 洞察统计（桌面与手机共用）
@@ -553,6 +625,52 @@ mod tests {
         let page = list_valley_entries(&db, "phone", "", 0, 20).unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items[0].id, "p-1798000010000");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filtered_history_uses_half_open_bounds_and_lists_dates_across_years() {
+        let dir = std::env::temp_dir().join(format!("valley-store-dates-{}", crate::new_id()));
+        let mut db = open(&dir.join("history.sqlite3"), "o", "d", false).unwrap();
+        let d_old = 1_767_139_200_000i64; // 2025-12-31
+        let d_mid = 1_796_083_200_000i64; // 2026-12-01
+        let d_new = 1_798_070_400_000i64; // 2026-12-24
+        for (src, ts, raw, body) in [
+            ("valley", d_old, "去年相机旧记录", "去年相机旧记录。"),
+            ("phone", d_mid, "月初原话测试", "月初整理成品。"),
+            ("phone", d_new, "今天相机记录", "今天相机记录。"),
+        ] {
+            insert_entry(
+                &mut db,
+                &NewEntry {
+                    source: src.into(),
+                    kind: "deep".into(),
+                    started: ts,
+                    ms: 2000,
+                    raw: raw.into(),
+                    draft: raw.into(),
+                    body: body.into(),
+                    meta_json: "{}".into(),
+                },
+                "o",
+                "d",
+                false,
+            )
+            .unwrap();
+        }
+        // 半开区间 [d_mid, d_new)：命中 d_mid，排除边界 d_new
+        let half = list_valley_entries_filtered(&db, "all", "", Some(d_mid), Some(d_new), 0, 20).unwrap();
+        assert_eq!(half.total, 1);
+        assert_eq!(half.items[0].started, d_mid);
+
+        // 搜「相机」应列出跨年的两条日期
+        let dates = list_valley_dates(&db, "all", "相机").unwrap();
+        assert_eq!(dates.len(), 2);
+        assert_eq!(dates[0].count, 1);
+        assert_eq!(dates[1].count, 1);
+        // 按来源筛选手机只剩 1 条「相机」日期
+        let phone_dates = list_valley_dates(&db, "phone", "相机").unwrap();
+        assert_eq!(phone_dates.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

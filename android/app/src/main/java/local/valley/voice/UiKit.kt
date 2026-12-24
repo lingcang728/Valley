@@ -15,15 +15,21 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.provider.Settings
 import android.text.Editable
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.max
 
 /**
  * 四个原生页面共用的极薄小零件：
@@ -37,6 +43,8 @@ object UiKit {
     const val FS_LABEL = 15.5f
     const val FS_SECTION = 18f
     const val FS_DISPLAY = 26f
+    /** 给底部 64 dp 悬浮底栏留出的列表滚动净空。 */
+    const val DOCK_CLEARANCE_DP = 96
 
     fun applyThemeMode(context: Context, mode: String) {
         val mgr = context.getSystemService(UiModeManager::class.java) ?: return
@@ -222,19 +230,119 @@ object UiKit {
         if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
-    fun searchBox(context: Context, hintText: String, onChange: (String) -> Unit): EditText = EditText(context).apply {
-        hint = hintText
-        textSize = FS_BODY
-        setTextColor(context.getColor(R.color.ink))
-        setHintTextColor(context.getColor(R.color.muted))
-        isSingleLine = true
-        background = shape(context, R.color.card, 14, stroke = true)
-        setPadding(context.px(14), context.px(10), context.px(14), context.px(10))
-        addTextChangedListener(object : TextWatcher {
+    /** 带清空按钮的圆角搜索栏。 */
+    fun searchBox(context: Context, hintText: String, onChange: (String) -> Unit): LinearLayout {
+        val box = row(context).apply {
+            background = shape(context, R.color.card, 14, stroke = true)
+            setPadding(context.px(12), context.px(2), context.px(6), context.px(2))
+            minimumHeight = context.px(44)
+        }
+        val input = EditText(context).apply {
+            hint = hintText
+            textSize = FS_BODY
+            setTextColor(context.getColor(R.color.ink))
+            setHintTextColor(context.getColor(R.color.muted))
+            isSingleLine = true
+            background = null
+            setPadding(context.px(2), context.px(8), context.px(6), context.px(8))
+        }
+        val clearBtn = label(context, "×", 18f, R.color.muted, bold = true).apply {
+            contentDescription = "清空搜索"
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            background = ripple(context, R.color.inset, radiusDp = 16)
+            setOnClickListener {
+                input.setText("")
+                input.requestFocus()
+            }
+        }
+        input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = onChange(s?.toString().orEmpty())
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val value = s?.toString().orEmpty()
+                clearBtn.visibility = if (value.isNotEmpty()) View.VISIBLE else View.GONE
+                onChange(value)
+            }
             override fun afterTextChanged(s: Editable?) = Unit
         })
+        box.addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        box.addView(clearBtn, LinearLayout.LayoutParams(context.px(32), context.px(32)))
+        return box
+    }
+
+    /** 搜索命中高亮（大小写不敏感）。 */
+    fun highlight(context: Context, text: String, query: String): CharSequence {
+        val q = query.trim()
+        if (q.isEmpty() || text.isEmpty()) return text
+        val lowerText = text.lowercase()
+        val lowerQ = q.lowercase()
+        var idx = lowerText.indexOf(lowerQ)
+        if (idx < 0) return text
+        val span = SpannableString(text)
+        val bg = context.getColor(R.color.mark_bg)
+        val fg = context.getColor(R.color.accent_ink_soft)
+        while (idx >= 0) {
+            val end = (idx + lowerQ.length).coerceAtMost(text.length)
+            span.setSpan(BackgroundColorSpan(bg), idx, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            span.setSpan(ForegroundColorSpan(fg), idx, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            idx = lowerText.indexOf(lowerQ, end)
+        }
+        return span
+    }
+
+    /** 轻量流式换行容器，用于词条别名标签和场景提示词标签。 */
+    class ChipFlowLayout(context: Context, hGapDp: Int = 8, vGapDp: Int = 8) : ViewGroup(context) {
+        private val hGap = context.px(hGapDp)
+        private val vGap = context.px(vGapDp)
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val maxW = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+            val childWSpec = MeasureSpec.makeMeasureSpec(max(0, maxW), MeasureSpec.AT_MOST)
+            val childHSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            var x = 0
+            var y = 0
+            var rowH = 0
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child.visibility == GONE) continue
+                child.measure(childWSpec, childHSpec)
+                val cw = child.measuredWidth
+                val ch = child.measuredHeight
+                if (x > 0 && x + cw > maxW) {
+                    x = 0
+                    y += rowH + vGap
+                    rowH = 0
+                }
+                x += cw + hGap
+                rowH = max(rowH, ch)
+            }
+            val desiredH = paddingTop + paddingBottom + y + rowH
+            setMeasuredDimension(
+                resolveSize(MeasureSpec.getSize(widthMeasureSpec), widthMeasureSpec),
+                resolveSize(desiredH, heightMeasureSpec),
+            )
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val maxW = r - l - paddingLeft - paddingRight
+            var x = paddingLeft
+            var y = paddingTop
+            var rowH = 0
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child.visibility == GONE) continue
+                val cw = child.measuredWidth
+                val ch = child.measuredHeight
+                if (x > paddingLeft && x - paddingLeft + cw > maxW) {
+                    x = paddingLeft
+                    y += rowH + vGap
+                    rowH = 0
+                }
+                child.layout(x, y, x + cw, y + ch)
+                x += cw + hGap
+                rowH = max(rowH, ch)
+            }
+        }
     }
 
     fun wide(context: Context, top: Int = 0, bottom: Int = 0) =

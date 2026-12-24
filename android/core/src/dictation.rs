@@ -17,12 +17,23 @@ const RATE: u32 = 16_000;
 /// 每多录半秒才看一次能不能切。
 const CHECK_EVERY: usize = 8_000;
 
-type Decoded = Result<Option<Piece>, String>;
+pub struct DecodedPiece {
+    pub piece: Option<Piece>,
+    pub load_ms: u64,
+    pub queue_ms: u64,
+}
+
+type Decoded = Result<DecodedPiece, String>;
 
 pub enum Job {
     Load(String, Sender<Result<u64, String>>),
     Unload,
-    Decode { pcm: Vec<f32>, cancelled: Arc<AtomicBool>, reply: Sender<Decoded> },
+    Decode {
+        pcm: Vec<f32>,
+        enqueued_at: Instant,
+        cancelled: Arc<AtomicBool>,
+        reply: Sender<Decoded>,
+    },
 }
 
 /// 识别线程的主循环。`open` 装模型，返回的闭包识别一段；模型不在时 Decode 按记住的路径自己装。
@@ -47,22 +58,27 @@ pub fn worker<R>(jobs: Receiver<Job>, open: impl Fn(&str) -> Result<R, String>, 
                 let _ = reply.send(Ok(t.elapsed().as_millis() as u64));
             }
             Job::Unload => engine = None,
-            Job::Decode { pcm, cancelled, reply } => {
+            Job::Decode { pcm, enqueued_at, cancelled, reply } => {
                 if cancelled.load(Ordering::Acquire) {
                     continue;
                 }
+                let queue_ms = enqueued_at.elapsed().as_millis() as u64;
                 let out = (|| {
+                    let mut load_ms = 0u64;
                     if engine.is_none() {
+                        let t_load = Instant::now();
                         engine = Some(open(&path)?);
+                        load_ms = t_load.elapsed().as_millis() as u64;
                     }
                     let engine = engine.as_mut().unwrap();
-                    decode_piece(&pcm, |input| {
+                    let piece = decode_piece(&pcm, |input| {
                         if cancelled.load(Ordering::Acquire) {
                             return Err("已取消".into());
                         }
                         let t = Instant::now();
                         run(engine, input).map(|text| (text, t.elapsed().as_millis() as u64))
-                    })
+                    })?;
+                    Ok(DecodedPiece { piece, load_ms, queue_ms })
                 })();
                 let _ = reply.send(out);
             }
@@ -104,6 +120,12 @@ pub struct Outcome {
     pub asr_ms: u64,
     pub asr_wait_ms: u64,
     pub polish_ms: u64,
+    /// 若识别触发了冷装载，记录本次等待装载的毫秒数。
+    pub load_ms: u64,
+    /// 识别任务排队等待的累计毫秒数。
+    pub asr_queue_ms: u64,
+    /// 每一段推理耗时（毫秒）。
+    pub piece_ms: Vec<u64>,
 }
 
 pub struct Dictation {
@@ -155,7 +177,12 @@ impl Dictation {
         let lead = overlap_samples(RATE).min(self.from);
         let (reply, rx) = mpsc::channel();
         let pcm = self.pcm[self.from - lead..end].to_vec();
-        let _ = self.jobs.send(Job::Decode { pcm, cancelled: self.cancelled.clone(), reply });
+        let _ = self.jobs.send(Job::Decode {
+            pcm,
+            enqueued_at: Instant::now(),
+            cancelled: self.cancelled.clone(),
+            reply,
+        });
         self.parts.push((rx, lead > 0));
         self.from = end;
     }
@@ -168,18 +195,25 @@ impl Dictation {
         }
         let mut segments = Vec::new();
         let mut pieces = Vec::new();
+        let mut piece_ms = Vec::new();
         let mut asr_ms = 0u64;
+        let mut load_ms = 0u64;
+        let mut asr_queue_ms = 0u64;
         let mut max_gain = 0.0f32;
         let mut failed = None;
         for (rx, overlapped) in &self.parts {
             match rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into())) {
-                Ok(Some(piece)) => {
-                    asr_ms += piece.ms;
-                    max_gain = max_gain.max(piece.gain_db);
-                    pieces.push(piece.text.clone());
-                    segments.push((piece.text, *overlapped));
+                Ok(decoded) => {
+                    load_ms += decoded.load_ms;
+                    asr_queue_ms += decoded.queue_ms;
+                    if let Some(piece) = decoded.piece {
+                        asr_ms += piece.ms;
+                        piece_ms.push(piece.ms);
+                        max_gain = max_gain.max(piece.gain_db);
+                        pieces.push(piece.text.clone());
+                        segments.push((piece.text, *overlapped));
+                    }
                 }
-                Ok(None) => {}
                 Err(e) => failed = Some(e),
             }
         }
@@ -207,6 +241,9 @@ impl Dictation {
                     audio_ms,
                     asr_ms,
                     asr_wait_ms,
+                    load_ms,
+                    asr_queue_ms,
+                    piece_ms,
                     ..Default::default()
                 }),
             };
@@ -225,6 +262,9 @@ impl Dictation {
             audio_ms,
             asr_ms,
             asr_wait_ms,
+            load_ms,
+            asr_queue_ms,
+            piece_ms,
             ..Default::default()
         };
         if how.deep {

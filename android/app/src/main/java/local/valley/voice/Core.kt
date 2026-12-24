@@ -17,6 +17,8 @@ object Core {
     external fun initStore(dataDir: String, legacyDictDir: String, owner: String, device: String): String
     external fun load(model: String): String
     external fun unload()
+    external fun asrTid(): Int
+    external fun modelRuntimeState(): String
     external fun loadDict(dir: String): String
     external fun start()
     external fun push(samples: ShortArray, n: Int)
@@ -29,6 +31,8 @@ object Core {
     external fun migrateNotes(notesJson: String): String
     external fun saveHistory(started: Long, ms: Long, kind: String, raw: String, draft: String, body: String, metaJson: String): String
     external fun listHistory(scope: String, query: String, offset: Int, limit: Int): String
+    external fun listHistoryFiltered(scope: String, query: String, startMs: Long, endMs: Long, offset: Int, limit: Int): String
+    external fun listHistoryDates(scope: String, query: String): String
     external fun deleteHistory(id: String): String
     external fun insightsSummary(scope: String): String
 
@@ -40,12 +44,17 @@ object Core {
     external fun acceptSuggestion(wrong: String, right: String): String
     external fun dismissSuggestion(wrong: String, right: String): String
     external fun undoCorrection(wrong: String, right: String): String
+    external fun undoReceipts(receiptsJson: String): String
     external fun saveContextGroup(id: String, triggersJson: String, termsJson: String): String
     external fun deleteContextGroup(id: String): String
 
     // 云同步 JNI
     external fun syncNow(endpoint: String, token: String): String
     external fun syncState(): String
+
+    // DeepSeek 连通测速与历史卡片单条翻译 JNI（不占 STORE/DICT 锁）
+    external fun testApi(base: String, key: String, model: String): String
+    external fun translateText(base: String, key: String, model: String, text: String, langZh: String, langNative: String): String
 
     // 改词自动学词 JNI（共用 valley-text::learn）
     external fun learnExtract(pasted: String, prefix: String, suffix: String, after: String): String
@@ -56,9 +65,31 @@ object Core {
     private val release = Runnable { background.execute { unload() } }
     private val storeLock = Any()
     @Volatile private var storeReady = false
+    @Volatile private var lastPreloadMs = 0L
 
     @Volatile var dictError: String = ""
         private set
+
+    /** 最近一次听写的单调时钟分阶段耗时（不含任何明文、Key、屏幕内容），供设置页查看。 */
+    @Volatile var lastTiming: StageTiming? = null
+
+    data class StageTiming(
+        val atMs: Long,
+        val audioMs: Long,
+        val micStopMs: Long,
+        val screenWaitMs: Long,
+        val loadMs: Long,
+        val asrQueueMs: Long,
+        val asrMs: Long,
+        val asrWaitMs: Long,
+        val polishMs: Long,
+        val commitDispatchMs: Long,
+        val dbSaveMs: Long,
+        val readbackMs: Long,
+        val readbackStatus: String,
+        val chars: Int,
+        val segments: Int,
+    )
 
     fun model(context: Context): File? =
         context.getExternalFilesDir("model")?.listFiles { f -> f.name.endsWith(".gguf") && f.canRead() }?.firstOrNull()
@@ -94,6 +125,22 @@ object Core {
         }
     }
 
+    /** 键盘弹出时提前预装模型，消除 10 分钟空闲释放后的 4–5 秒冷装载等待；15 秒内防抖且推迟释放定时器。 */
+    fun preloadIfIdle(context: Context) {
+        main.removeCallbacks(release)
+        val model = model(context) ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastPreloadMs < 15_000L) return
+        lastPreloadMs = now
+        background.execute {
+            ensureStoreSync(context)
+            val st = runCatching { JSONObject(modelRuntimeState()).optString("state") }.getOrDefault("")
+            if (st == "unloaded") {
+                load(model.path)
+            }
+        }
+    }
+
     /** 开口那一刻就初始化词典并装模型（约 3 秒），和说话同时进行；用完 10 分钟没再用就让出 1.5 GB 内存。 */
     fun warm(context: Context, onDictError: ((String) -> Unit)? = null) {
         main.removeCallbacks(release)
@@ -112,7 +159,16 @@ object Core {
         main.postDelayed(release, 10 * 60_000L)
     }
 
-    fun saveOutcomeToHistory(context: Context, startedMs: Long, app: String?, deep: Boolean, out: Outcome): Boolean {
+    fun saveOutcomeToHistory(
+        context: Context,
+        startedMs: Long,
+        app: String?,
+        deep: Boolean,
+        out: Outcome,
+        micStopMs: Long = 0L,
+        screenWaitMs: Long = 0L,
+        commitDispatchMs: Long = 0L,
+    ): Boolean {
         ensureStoreSync(context)
         val meta = JSONObject()
             .put("focus_app", app.orEmpty())
@@ -127,6 +183,12 @@ object Core {
             .put("asr_wait_ms", out.asrWaitMs)
             .put("polish_ms", out.polishMs)
             .put("total_ms", out.asrWaitMs + out.polishMs)
+            .put("load_ms", out.loadMs)
+            .put("asr_queue_ms", out.asrQueueMs)
+            .put("piece_ms", out.pieceMs)
+            .put("mic_stop_ms", micStopMs)
+            .put("screen_wait_ms", screenWaitMs)
+            .put("commit_dispatch_ms", commitDispatchMs)
             .put("guard_reasons", out.guardReasons)
         if (out.usage != null) {
             meta.put("deep_usage", out.usage)
@@ -200,7 +262,10 @@ class Outcome(json: String) {
     val asrMs: Long = o.optLong("asr_ms")
     val asrWaitMs: Long = o.optLong("asr_wait_ms")
     val polishMs: Long = o.optLong("polish_ms")
+    val loadMs: Long = o.optLong("load_ms")
+    val asrQueueMs: Long = o.optLong("asr_queue_ms")
+    val pieceMs: JSONArray = o.optJSONArray("piece_ms") ?: JSONArray()
     val timing: String =
-        "audio=$audioMs asr=$asrMs wait=$asrWaitMs polish=$polishMs segs=$segments gain=$gainDb " +
+        "audio=$audioMs asr=$asrMs wait=$asrWaitMs load=$loadMs queue=$asrQueueMs polish=$polishMs segs=$segments gain=$gainDb " +
             "screen=${screenChars}c/${screenMs}ms/${screenReads}r style=$style polished=$polished"
 }

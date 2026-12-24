@@ -108,9 +108,11 @@ export function CapsuleView({
   }
 
   if (renderState === 'toast') {
-    // 改词学词提示带一键撤销：note 形如 "undo\x1f错词\x1f正词"（lib.rs::show_learned_toast）。
-    const [tag, wrong, right] = note.split('\x1f')
-    const hasUndo = tag === 'undo' && Boolean(wrong) && Boolean(right)
+    // 改词学词提示带一键撤销：新版为 "undo2\x1f<receiptsJson>"，兼容旧版 "undo\x1f错词\x1f正词"。
+    const parts = note.split('\x1f')
+    const isV2 = parts[0] === 'undo2' && Boolean(parts[1])
+    const isV1 = parts[0] === 'undo' && Boolean(parts[1]) && Boolean(parts[2])
+    const hasUndo = isV2 || isV1
     return (
       <div className={`transition-opacity duration-150 ${visible ? 'rise-in opacity-100' : 'pointer-events-none opacity-0'}`}>
         <div role="status" aria-label="山谷提示" className="capsule-pill-light gap-2.5 pr-2">
@@ -125,7 +127,8 @@ export function CapsuleView({
               className="capsule-act-subtle font-semibold text-brand-strong"
               onClick={() => {
                 if (preview) return
-                void invoke('undo_learned', { wrong, right })
+                const payload = isV2 ? { receipts: parts[1] } : { wrong: parts[1], right: parts[2] }
+                void invoke('undo_learned', payload)
                   .catch(() => {})
                   .finally(() => { void invoke('capsule_close', { id: generation }) })
               }}

@@ -18,6 +18,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -66,7 +67,16 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         mic = Mic(this)
         screen = ScreenReader(this)
         learner = LearnWatcher(this, store) { msg, undo ->
-            showMessage(MessageView.learnToast(this, msg, undo, ::dismissMessage), if (undo != null) 6000 else 4000)
+            showMessage(
+                MessageView.learnToast(
+                    this,
+                    msg,
+                    undo,
+                    holdOpen = { main.removeCallbacks(hideMessage) },
+                    close = ::dismissMessage,
+                ),
+                if (undo != null) 6000 else 4000,
+            )
         }
         store.onChange(this, true)
         thread(name = "valley-store-init") { Core.ensureStoreSync(this@BallService) }
@@ -164,6 +174,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             ball = null
             return
         }
+        if (typing && phase == Phase.IDLE && Core.model(this) != null) {
+            Core.preloadIfIdle(this)
+        }
         val screen = wm.maximumWindowMetrics.bounds
         val half = px(BallView.WINDOW) / 2
         var cy = (screen.height() * store.ballY).toInt()
@@ -258,6 +271,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private fun done() {
         if (phase != Phase.RECORDING) return
         phase = Phase.WORKING
+        val tStopTap = SystemClock.elapsedRealtime()
         val silenced = mic.silenced
         ball?.show(BallView.State.WORKING)
         val target = target()
@@ -270,25 +284,93 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             .put("key", store.apiKey)
             .put("style", styleFor(target.app))
         thread(name = "valley-finish") {
+            val tMic0 = SystemClock.elapsedRealtime()
             mic.stop()
+            val micStopMs = SystemClock.elapsedRealtime() - tMic0
+
+            val tScr0 = SystemClock.elapsedRealtime()
             screen.stopAndAwait(ScreenReader.STOP_WAIT_MS)
-            val out = Outcome(Core.finish(how.toString()))
-            Core.logDebugOutcome(this@BallService, target.app, out)
-            if (out.error.isEmpty() && out.text.isNotBlank()) {
-                if (Core.saveOutcomeToHistory(this@BallService, startedAt, target.app, deepMode, out)) {
-                    SyncManager.triggerAfter(this@BallService, 2000L)
-                }
+            val screenWaitMs = SystemClock.elapsedRealtime() - tScr0
+
+            val asrTid = runCatching { Core.asrTid() }.getOrDefault(0)
+            val out = PerfHint.begin(this@BallService, asrTid).use { hint ->
+                val tCoreNs = System.nanoTime()
+                val res = Outcome(Core.finish(how.toString()))
+                hint.reportWorkNs(System.nanoTime() - tCoreNs)
+                res
             }
-            Log.i(TAG, "${out.timing} chars=${out.text.length} error=${out.error}")
+            Core.logDebugOutcome(this@BallService, target.app, out)
+
+            // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞 commitText。
             main.post {
                 close()
+                val commitDispatchMs = SystemClock.elapsedRealtime() - tStopTap
                 when {
-                    out.error.isNotEmpty() -> say(out.error)
-                    out.text.isBlank() -> say(if (silenced) "麦克风被别的应用占着" else "没听到说话")
-                    else -> deliver(out, target)
+                    out.error.isNotEmpty() -> {
+                        recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "error")
+                        say(out.error)
+                    }
+                    out.text.isBlank() -> {
+                        recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "empty")
+                        say(if (silenced) "麦克风被别的应用占着" else "没听到说话")
+                    }
+                    else -> {
+                        deliver(out, target, tStopTap, micStopMs, screenWaitMs, commitDispatchMs)
+                        thread(name = "valley-save-history") {
+                            val tDb0 = SystemClock.elapsedRealtime()
+                            val saved = Core.saveOutcomeToHistory(
+                                this@BallService,
+                                startedAt,
+                                target.app,
+                                deepMode,
+                                out,
+                                micStopMs = micStopMs,
+                                screenWaitMs = screenWaitMs,
+                                commitDispatchMs = commitDispatchMs,
+                            )
+                            val dbSaveMs = SystemClock.elapsedRealtime() - tDb0
+                            Core.lastTiming = Core.lastTiming?.copy(dbSaveMs = dbSaveMs)
+                            if (saved) {
+                                SyncManager.triggerAfter(this@BallService, 2000L)
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun recordTiming(
+        out: Outcome,
+        micStopMs: Long,
+        screenWaitMs: Long,
+        commitDispatchMs: Long,
+        dbSaveMs: Long,
+        readbackMs: Long,
+        readbackStatus: String,
+    ) {
+        Core.lastTiming = Core.StageTiming(
+            atMs = System.currentTimeMillis(),
+            audioMs = out.audioMs,
+            micStopMs = micStopMs,
+            screenWaitMs = screenWaitMs,
+            loadMs = out.loadMs,
+            asrQueueMs = out.asrQueueMs,
+            asrMs = out.asrMs,
+            asrWaitMs = out.asrWaitMs,
+            polishMs = out.polishMs,
+            commitDispatchMs = commitDispatchMs,
+            dbSaveMs = dbSaveMs,
+            readbackMs = readbackMs,
+            readbackStatus = readbackStatus,
+            chars = out.text.length,
+            segments = out.segments,
+        )
+        Log.i(
+            TAG,
+            "TIMING ${out.timing} mic_stop=$micStopMs scr_wait=$screenWaitMs commit=$commitDispatchMs " +
+                "readback=$readbackStatus/${readbackMs}ms chars=${out.text.length} err=${out.error.isNotEmpty()}",
+        )
     }
 
     private fun close() {
@@ -303,17 +385,34 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     private fun target() = inputMethod?.currentInputEditorInfo.let { Target(it?.packageName, it?.fieldId ?: 0) }
 
-    private fun deliver(out: Outcome, was: Target) {
+    private fun deliver(
+        out: Outcome,
+        was: Target,
+        tStopTap: Long,
+        micStopMs: Long,
+        screenWaitMs: Long,
+        commitDispatchMs: Long,
+    ) {
         val input = inputMethod
         val info = input?.currentInputEditorInfo
         val connection = input?.currentInputConnection
         val now = target()
         when {
-            input == null || !input.currentInputStarted || info == null || connection == null -> card(out.text, "没有正在打字的输入框")
-            ScreenReader.isSecret(info) -> card(out.text, "密码框里不写字")
-            now.app != was.app || now.field != was.field -> card(out.text, "你换了输入框")
+            input == null || !input.currentInputStarted || info == null || connection == null -> {
+                recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "no_input")
+                card(out.text, "没有正在打字的输入框")
+            }
+            ScreenReader.isSecret(info) -> {
+                recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "secret_blocked")
+                card(out.text, "密码框里不写字")
+            }
+            now.app != was.app || now.field != was.field -> {
+                recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "switched_input")
+                card(out.text, "你换了输入框")
+            }
             else -> {
                 connection.commitText(out.text, 1, null)
+                val dispatchedMs = SystemClock.elapsedRealtime() - tStopTap
                 ball?.done()
                 // 没填 Key 说一次就够，别每句都弹。
                 if (out.note.isNotEmpty() && out.note != lastNote) say(out.note)
@@ -323,10 +422,21 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
                     Thread.sleep(150)
                     val tail = out.text.filterNot(Char::isWhitespace).takeLast(12)
                     val back = runCatching { connection.getSurroundingText(out.text.length + 8, 8, 0) }.getOrNull()?.text
-                    if (back != null && tail !in back.filterNot(Char::isWhitespace)) {
-                        main.post { card(out.text, "这个输入框没收下") }
-                    } else if (back != null && store.learnAuto) {
-                        learner.startAfterCommit(now.app, now.field, out.text)
+                    val readbackMs = SystemClock.elapsedRealtime() - tStopTap
+                    when {
+                        back == null -> {
+                            recordTiming(out, micStopMs, screenWaitMs, dispatchedMs, 0L, readbackMs, "unreadable")
+                        }
+                        tail !in back.filterNot(Char::isWhitespace) -> {
+                            recordTiming(out, micStopMs, screenWaitMs, dispatchedMs, 0L, readbackMs, "rejected")
+                            main.post { card(out.text, "这个输入框没收下") }
+                        }
+                        else -> {
+                            recordTiming(out, micStopMs, screenWaitMs, dispatchedMs, 0L, readbackMs, "verified")
+                            if (store.learnAuto) {
+                                learner.startAfterCommit(now.app, now.field, out.text)
+                            }
+                        }
                     }
                 }
             }

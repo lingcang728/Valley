@@ -38,8 +38,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
     private lateinit var dictTab: DictionaryTab
     private lateinit var settingsTab: SettingsTab
     private lateinit var tabViews: List<View>
-    private lateinit var navIcons: List<UiKit.NavIcon>
-    private lateinit var navLabels: List<TextView>
+    private lateinit var dock: GlassDock
 
     private val watchModel = object : Runnable {
         override fun run() {
@@ -61,7 +60,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         download = ModelDownload(this)
         activeTab = savedInstanceState?.getInt(STATE_TAB, TAB_HISTORY) ?: TAB_HISTORY
 
-        val root = UiKit.column(this).apply {
+        val root = FrameLayout(this).apply {
             setBackgroundColor(getColor(R.color.canvas))
         }
         val contentHost = FrameLayout(this)
@@ -73,16 +72,30 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         tabViews = listOf(insightsTab.root, historyTab.root, dictTab.root, settingsTab.root)
         tabViews.forEach { contentHost.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
 
-        root.addView(contentHost, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        root.addView(buildBottomBar())
+        root.addView(contentHost, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        dock = GlassDock(this, listOf("洞察", "历史", "词典", "设置"), activeTab) { idx ->
+            selectTab(idx)
+        }
+        val dockWrap = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(px(14), 0, px(14), px(10))
+            addView(dock, FrameLayout.LayoutParams(MATCH_PARENT, px(64)))
+        }
+        root.addView(dockWrap, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
 
         setContentView(root)
         val isNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         val lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         window.insetsController?.setSystemBarsAppearance(if (isNight) 0 else lightMask, lightMask)
-        root.setOnApplyWindowInsetsListener { v, insets ->
-            val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or WindowInsets.Type.displayCutout())
-            v.setPadding(b.left, b.top, b.right, b.bottom)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            val keyboardOpen = ime.bottom > sys.bottom + px(80)
+            contentHost.setPadding(sys.left, sys.top, sys.right, if (keyboardOpen) ime.bottom else sys.bottom)
+            dockWrap.visibility = if (keyboardOpen) View.GONE else View.VISIBLE
+            dockWrap.setPadding(sys.left + px(14), 0, sys.right + px(14), sys.bottom + px(10))
             insets
         }
 
@@ -143,47 +156,11 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             "words_rev" -> {
                 if (activeTab == TAB_DICT) dictTab.refreshData()
             }
-            "sync_rev", "sync_enabled", "sync_token", "key" -> {
+            "sync_rev", "sync_enabled", "sync_auto", "sync_token", "key" -> {
                 settingsTab.refresh(model)
             }
             else -> refreshSetupAll()
         }
-    }
-
-    private fun buildBottomBar(): View {
-        val wrap = UiKit.column(this).apply {
-            setBackgroundColor(getColor(R.color.bar_bg))
-        }
-        wrap.addView(UiKit.line(this, startDp = 0))
-        val bar = UiKit.row(this).apply {
-            minimumHeight = px(58)
-            setPadding(px(8), px(6), px(8), px(6))
-        }
-        val titles = listOf("洞察", "历史", "词典", "设置")
-        val icons = ArrayList<UiKit.NavIcon>(4)
-        val labels = ArrayList<TextView>(4)
-        titles.forEachIndexed { idx, title ->
-            val icon = UiKit.NavIcon(this, idx)
-            val lbl = UiKit.label(this, title, UiKit.FS_META, R.color.muted, bold = true).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, px(3), 0, 0)
-            }
-            icons.add(icon)
-            labels.add(lbl)
-            val item = UiKit.column(this).apply {
-                gravity = Gravity.CENTER
-                background = UiKit.ripple(this@MainActivity, radiusDp = 12)
-                setPadding(px(4), px(4), px(4), px(4))
-                addView(icon)
-                addView(lbl)
-                setOnClickListener { selectTab(idx) }
-            }
-            bar.addView(item, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
-        navIcons = icons
-        navLabels = labels
-        wrap.addView(bar)
-        return wrap
     }
 
     private fun selectTab(idx: Int, initial: Boolean = false) {
@@ -192,10 +169,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         tabViews.forEachIndexed { i, v ->
             v.visibility = if (i == activeTab) View.VISIBLE else View.GONE
         }
-        navIcons.forEachIndexed { i, ic -> ic.active = i == activeTab }
-        navLabels.forEachIndexed { i, tv ->
-            tv.setTextColor(getColor(if (i == activeTab) R.color.accent_ink_soft else R.color.muted))
-        }
+        dock.setSelectedIndex(activeTab, animate = !initial)
         historyTab.setActive(activeTab == TAB_HISTORY, resumed)
         refreshActiveTab()
     }

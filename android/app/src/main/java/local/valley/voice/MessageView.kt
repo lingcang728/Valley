@@ -24,27 +24,65 @@ object MessageView {
         },
     )
 
-    /** 改词自动记住后的悬浮提示条，可选带「撤销」按钮（与桌面胶囊提示条一致）。 */
-    fun learnToast(context: Context, text: String, undo: (() -> Unit)?, close: () -> Unit): View {
+    /** 撤销执行结果：成功（含是否待同步）、被后续改动覆盖（冲突）、或落盘失败可重试。 */
+    enum class UndoResultKind { OK, CONFLICT, FAILED }
+    data class UndoResult(val kind: UndoResultKind, val message: String = "")
+
+    /** 改词自动记住后的悬浮提示条，可选带「撤销」按钮；等待后台落盘确认后再更新状态，绝不提前假报已撤销。 */
+    fun learnToast(
+        context: Context,
+        text: String,
+        undo: (((UndoResult) -> Unit) -> Unit)?,
+        holdOpen: () -> Unit,
+        close: () -> Unit,
+    ): View {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = ground(context, 22f)
             setPadding(context.px(16), context.px(8), context.px(if (undo != null) 8 else 16), context.px(8))
         }
-        row.addView(text(context, text, 14.5f, INK).apply {
-            maxWidth = context.px(250)
+        val msgView = text(context, text, 14.5f, INK).apply {
+            maxWidth = context.px(240)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-        })
+        }
+        row.addView(msgView)
         if (undo != null) {
-            var undone = false
+            var busy = false
+            var done = false
             row.addView(button(context, "撤销", 0xFF8FD3B3.toInt()) { v ->
-                if (undone) return@button
-                undone = true
-                undo()
-                (v as TextView).text = "已撤销"
-                v.postDelayed(close, 650)
+                if (busy || done) return@button
+                busy = true
+                holdOpen()
+                val btn = v as TextView
+                btn.text = "撤销中"
+                btn.setTextColor(MUTED)
+                undo { res ->
+                    busy = false
+                    when (res.kind) {
+                        UndoResultKind.OK -> {
+                            done = true
+                            if (res.message.isNotEmpty()) msgView.text = res.message
+                            btn.text = "已撤销"
+                            btn.setTextColor(0xFF8FD3B3.toInt())
+                            btn.postDelayed(close, 800)
+                        }
+                        UndoResultKind.CONFLICT -> {
+                            done = true
+                            msgView.text = res.message.ifEmpty { "词条已被修改，请到词典确认" }
+                            btn.text = "关闭"
+                            btn.setTextColor(MUTED)
+                            btn.setOnClickListener { close() }
+                            btn.postDelayed(close, 3500)
+                        }
+                        UndoResultKind.FAILED -> {
+                            msgView.text = res.message.ifEmpty { "撤销保存失败" }
+                            btn.text = "重试"
+                            btn.setTextColor(0xFFE6919F.toInt())
+                        }
+                    }
+                }
             })
         }
         return padded(context, row)

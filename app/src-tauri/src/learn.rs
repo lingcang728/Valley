@@ -110,16 +110,23 @@ pub fn start_watch(
                         Vec::new()
                     }
                 };
+                let mut receipts: Vec<crate::dict::UndoWordOp> = Vec::new();
                 for edit in edits {
                     if !permitted() { return; }
                     let key = (crate::dict::norm_key(&edit.wrong), crate::dict::norm_key(&edit.right));
                     if !seen.insert(key) { continue; }
                     match crate::dict::record_correction(&edit.wrong, &edit.right, &app_name, edit.auto) {
-                        Ok((true, Some(word))) => notes.push(Note {
-                            text: format!("已将 {} 改为 {word}", edit.wrong),
-                            undo: Some((edit.wrong.clone(), word)),
-                        }),
-                        Ok((true, None)) => notes.push(Note::plain(format!("已记下 {} → {}，词典可确认", edit.wrong, edit.right))),
+                        Ok((true, Some(word), receipt)) => {
+                            if let Some(r) = receipt.clone() {
+                                receipts.push(r);
+                            }
+                            notes.push(Note {
+                                text: format!("已将 {} 改为 {word}", edit.wrong),
+                                undo: Some((edit.wrong.clone(), word)),
+                                receipts: receipt.into_iter().collect(),
+                            });
+                        }
+                        Ok((true, None, _)) => notes.push(Note::plain(format!("已记下 {} → {}，词典可确认", edit.wrong, edit.right))),
                         Err(_) => { on_note(Note::plain("学词保存失败，请在词典中重试")); return; }
                         _ => {}
                     }
@@ -128,8 +135,15 @@ pub fn start_watch(
                     if let Ok(words) = crate::dict::get_words() {
                         let _ = app.emit("words-updated", words);
                     }
-                    if notes.len() == 1 { on_note(notes.remove(0)); }
-                    else { on_note(Note::plain(format!("已记录 {} 处更正", notes.len()))); }
+                    if notes.len() == 1 {
+                        on_note(notes.remove(0));
+                    } else {
+                        on_note(Note {
+                            text: format!("已记录 {} 处更正", notes.len()),
+                            undo: None,
+                            receipts,
+                        });
+                    }
                 }
             };
             while start.elapsed() < Duration::from_secs(60) {
@@ -178,15 +192,16 @@ pub fn start_watch(
         .ok();
 }
 
-/// 学词结果提示。`undo` 是刚学会的（错词，正词），胶囊上给「撤销」按钮。
+/// 学词结果提示。`receipts` 为精确撤销凭据（支持单条与批量），胶囊上给「撤销」按钮。
 #[derive(Clone, Debug)]
 pub struct Note {
     pub text: String,
     pub undo: Option<(String, String)>,
+    pub receipts: Vec<crate::dict::UndoWordOp>,
 }
 
 impl Note {
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { text: text.into(), undo: None }
+        Self { text: text.into(), undo: None, receipts: Vec::new() }
     }
 }

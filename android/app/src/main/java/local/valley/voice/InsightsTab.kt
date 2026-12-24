@@ -43,7 +43,7 @@ class InsightsTab(
 
     private fun buildView(): View {
         val page = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(28))
+            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(UiKit.DOCK_CLEARANCE_DP))
         }
         val header = UiKit.row(activity).apply {
             addView(UiKit.label(activity, "洞察", UiKit.FS_DISPLAY, R.color.ink, bold = true))
@@ -256,7 +256,7 @@ class InsightsTab(
         }
         card.addView(top)
 
-        val detail = UiKit.label(activity, "点按任意方格查看当天字数", UiKit.FS_META, R.color.muted).apply {
+        val detail = UiKit.label(activity, "点按或拖动方格查看当天字数", UiKit.FS_META, R.color.muted).apply {
             setPadding(0, activity.px(8), 0, 0)
         }
 
@@ -614,18 +614,52 @@ class InsightsTab(
             }
         }
 
+        private var downX = 0f
+        private var downY = 0f
+        private var scrubbing = false
+
+        private fun pickAt(x: Float, y: Float) {
+            val step = cellPx + gapPx
+            val col = ((x - leftPad) / step).toInt()
+            val row = ((y - topPad) / step).toInt()
+            if (col in 0 until weeks && row in 0 until 7) {
+                val idx = col * 7 + row
+                if (!cells[idx].future && idx != selected) {
+                    selected = idx
+                    invalidate()
+                    onPick(cells[idx].label, dayMap[cells[idx].key])
+                }
+            }
+        }
+
         override fun onTouchEvent(e: MotionEvent): Boolean {
-            if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_DOWN) {
-                val step = cellPx + gapPx
-                val col = ((e.x - leftPad) / step).toInt()
-                val row = ((e.y - topPad) / step).toInt()
-                if (col in 0 until weeks && row in 0 until 7) {
-                    val idx = col * 7 + row
-                    if (!cells[idx].future) {
-                        selected = idx
-                        invalidate()
-                        onPick(cells[idx].label, dayMap[cells[idx].key])
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x
+                    downY = e.y
+                    scrubbing = false
+                    pickAt(e.x, e.y)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = kotlin.math.abs(e.x - downX)
+                    val dy = kotlin.math.abs(e.y - downY)
+                    // 纵向或斜向移动立刻进入连续滑查并锁住外层滚动；纯横向滑动留给外层横滑看全年。
+                    if (!scrubbing && dy > 6 * d && dy >= dx * 0.6f) {
+                        scrubbing = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
                     }
+                    if (scrubbing) {
+                        pickAt(e.x, e.y)
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    pickAt(e.x, e.y)
+                    scrubbing = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    scrubbing = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
                 }
             }
             return true

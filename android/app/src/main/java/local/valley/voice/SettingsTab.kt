@@ -1,14 +1,14 @@
 package local.valley.voice
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -19,8 +19,10 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 
 /**
- * 设置页：
- * 整理或原话、DeepSeek Key、读屏开关、改词自动记住、云同步、只在打字时出现悬浮球、外观深浅色、识别模型状态、试说一句。
+ * 设置页（0.4.0）：
+ * - 全部使用 Alight 对齐的轨道与可拖动开关（整行可点 + 问号帮助面板）；
+ * - 全部弹窗替换为原生 BottomSheet（DeepSeek 连通测速面板 + 同步令牌面板）；
+ * - 区分云同步总开关与自动同步开关；展示模型内存状态与最近一次听写分阶段耗时。
  */
 class SettingsTab(
     private val activity: Activity,
@@ -35,13 +37,16 @@ class SettingsTab(
     private lateinit var syncStatusView: TextView
     private lateinit var syncNowBtn: TextView
     private lateinit var syncToggle: Toggle
+    private lateinit var syncAutoToggle: Toggle
     private lateinit var modelBox: LinearLayout
+    private lateinit var runtimeStateView: TextView
+    private lateinit var timingDetailView: TextView
 
     val root: View = buildView()
 
     private fun buildView(): View {
         val page = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(32))
+            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(UiKit.DOCK_CLEARANCE_DP))
             isFocusable = true
             isFocusableInTouchMode = true
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
@@ -57,44 +62,89 @@ class SettingsTab(
         setupBox = UiKit.column(activity)
         page.addView(setupBox)
 
-        // 1. 识别与整理
+        // 1. 识别与整理（只保留原话和整理）
         page.addView(sectionLabel("识别与整理"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
-            addView(UiKit.item(activity, "说完后", Segment(activity, listOf("整理", "原话"), if (store.deep) 0 else 1) {
-                store.deep = it == 0
+            addView(UiKit.item(activity, "说完后", Segment(activity, listOf("原话", "整理"), if (store.deep) 1 else 0) {
+                store.deep = it == 1
             }))
             addView(UiKit.line(activity))
             keyState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(activity, "DeepSeek Key", keyState).apply {
+            addView(UiKit.item(activity, "DeepSeek 接口与测速", keyState).apply {
                 background = UiKit.ripple(activity)
-                setOnClickListener { askKey() }
+                setOnClickListener { openApiPanel() }
             })
             addView(UiKit.line(activity))
-            addView(UiKit.item(activity, "整理时参考屏幕文字", Toggle(activity, store.readScreen, "整理时参考屏幕文字") {
-                store.readScreen = it
-            }))
+            val (screenRow, _) = switchRow(
+                activity,
+                "整理时参考屏幕文字",
+                store.readScreen,
+                help = {
+                    BottomSheet.showHelp(
+                        activity,
+                        "整理时参考屏幕文字",
+                        "仅在「整理」模式下于后台读取当前窗口可见文字与光标上下文，用于辅助纠正专名和同音词。\n\n密码框不读；包含密码、密钥、验证码或链接的行会自动过滤；屏幕原文只在内存中临时使用，绝不写盘、不进历史也不上传云同步。",
+                    )
+                },
+            ) { store.readScreen = it }
+            addView(screenRow)
             addView(UiKit.line(activity))
-            addView(UiKit.item(activity, "改词自动记住", Toggle(activity, store.learnAuto, "改词自动记住") {
-                store.learnAuto = it
-            }))
+            val (learnRow, _) = switchRow(
+                activity,
+                "改词自动记住",
+                store.learnAuto,
+                help = {
+                    BottomSheet.showHelp(
+                        activity,
+                        "改词自动记住",
+                        "上屏后在 60 秒内观察同一个输入框（拼音组字期间不判断，停下 0.9 秒后提取）。当你把听错的专名改成正确写法时，山谷会自动记入词典并在悬浮球旁弹出 6 秒「撤销」条。\n\n换框、清空、进入密码框或开始新录音都会立刻停止观察。",
+                    )
+                },
+            ) { store.learnAuto = it }
+            addView(learnRow)
         })
 
         // 2. 云同步
         page.addView(sectionLabel("云同步"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
-            syncToggle = Toggle(activity, store.syncEnabled, "开启云同步") { on ->
+            val (masterRow, mToggle) = switchRow(
+                activity,
+                "开启云同步",
+                store.syncEnabled,
+                help = {
+                    BottomSheet.showHelp(
+                        activity,
+                        "私人云同步",
+                        "只同步山谷历史记录、删除墓碑与个人词典；绝不上传麦克风录音、API Key、模型或本地设置。关闭总开关后不会发出任何同步请求。",
+                    )
+                },
+            ) { on ->
                 store.syncEnabled = on
+                if (on) SyncManager.clearAuthError()
                 refreshSyncState()
-                if (on && store.syncToken.isNotBlank()) {
-                    SyncManager.triggerNow(activity)
+                if (on && store.syncAuto && store.syncToken.isNotBlank()) {
+                    SyncManager.triggerNow(activity, manual = false)
                 }
             }
-            addView(UiKit.item(activity, "开启云同步", syncToggle))
+            syncToggle = mToggle
+            addView(masterRow)
             addView(UiKit.line(activity))
+
+            val (autoRow, aToggle) = switchRow(activity, "自动同步", store.syncAuto) { on ->
+                store.syncAuto = on
+                refreshSyncState()
+                if (on && store.syncEnabled && store.syncToken.isNotBlank()) {
+                    SyncManager.triggerNow(activity, manual = false)
+                }
+            }
+            syncAutoToggle = aToggle
+            addView(autoRow)
+            addView(UiKit.line(activity))
+
             tokenState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
             addView(UiKit.item(activity, "同步令牌", tokenState).apply {
                 background = UiKit.ripple(activity)
-                setOnClickListener { askSyncToken() }
+                setOnClickListener { openSyncTokenSheet() }
             })
             addView(UiKit.line(activity))
             syncNowBtn = UiKit.pill(activity, "立即同步", primary = true) {
@@ -103,10 +153,15 @@ class SettingsTab(
                     syncStatusView.setTextColor(activity.getColor(R.color.danger))
                     return@pill
                 }
+                if (store.syncToken.isBlank()) {
+                    syncStatusView.text = "请先填写同步令牌"
+                    syncStatusView.setTextColor(activity.getColor(R.color.danger))
+                    return@pill
+                }
                 syncNowBtn.isEnabled = false
                 syncStatusView.text = "正在同步…"
                 syncStatusView.setTextColor(activity.getColor(R.color.muted))
-                SyncManager.triggerNow(activity) {
+                SyncManager.triggerNow(activity, manual = true) {
                     syncNowBtn.isEnabled = true
                     refreshSyncState()
                 }
@@ -124,19 +179,20 @@ class SettingsTab(
         // 3. 悬浮球与外观
         page.addView(sectionLabel("悬浮球与外观"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
-            addView(UiKit.item(activity, "打字时才出现悬浮球", Toggle(activity, store.onlyWhileTyping, "打字时才出现悬浮球") {
+            val (onlyRow, _) = switchRow(activity, "打字时才出现悬浮球", store.onlyWhileTyping) {
                 store.onlyWhileTyping = it
-            }))
+            }
+            addView(onlyRow)
             addView(UiKit.line(activity))
             val themeIdx = when (store.themeMode) {
-                "light" -> 1
-                "dark" -> 2
-                else -> 0
+                "light" -> 0
+                "dark" -> 1
+                else -> 2
             }
-            addView(UiKit.item(activity, "外观", Segment(activity, listOf("系统", "浅色", "深色"), themeIdx, compact = true) { idx ->
+            addView(UiKit.item(activity, "外观", Segment(activity, listOf("浅色", "深色", "系统"), themeIdx, compact = true) { idx ->
                 val mode = when (idx) {
-                    1 -> "light"
-                    2 -> "dark"
+                    0 -> "light"
+                    1 -> "dark"
                     else -> "system"
                 }
                 store.themeMode = mode
@@ -144,8 +200,8 @@ class SettingsTab(
             }))
         })
 
-        // 4. 识别模型
-        page.addView(sectionLabel("识别模型"), UiKit.wide(activity, top = 16, bottom = 6))
+        // 4. 识别模型与耗时细分
+        page.addView(sectionLabel("识别模型与性能"), UiKit.wide(activity, top = 16, bottom = 6))
         modelBox = UiKit.card(activity)
         page.addView(modelBox)
 
@@ -187,13 +243,61 @@ class SettingsTab(
             activity.getColor(if (missing == 0) R.color.accent_soft else R.color.danger_soft),
         )
 
-        keyState.text = if (store.apiKey.isEmpty()) "未填" else "已填"
-        tokenState.text = if (store.syncToken.isEmpty()) "未填" else "已填"
+        keyState.text = if (store.apiKey.isEmpty()) "未填  ›" else "已保存  ›"
+        tokenState.text = if (store.syncToken.isEmpty()) "未填  ›" else "已保存  ›"
         syncToggle.setChecked(store.syncEnabled)
+        syncAutoToggle.setChecked(store.syncAuto)
 
         modelBox.removeAllViews()
         modelBox.addView(UiKit.modelRow(activity, model, onRestartModel))
+        modelBox.addView(UiKit.line(activity))
+        runtimeStateView = UiKit.label(activity, "检测中…", UiKit.FS_META, R.color.muted)
+        modelBox.addView(UiKit.item(activity, "运行状态", runtimeStateView))
+        val t = Core.lastTiming
+        if (t != null) {
+            modelBox.addView(UiKit.line(activity))
+            val summary = buildString {
+                append("录音 ").append(fmtSec(t.audioMs))
+                append(" · 识别 ").append(fmtSec(t.asrMs))
+                if (t.loadMs > 0) append("（冷装载 ").append(fmtSec(t.loadMs)).append("）")
+                if (t.polishMs > 0) append(" · 整理 ").append(fmtSec(t.polishMs))
+                append(" · 上屏 ").append(fmtSec(t.commitDispatchMs))
+                append(" · 读回 ").append(
+                    when (t.readbackStatus) {
+                        "verified" -> "已核实"
+                        "unreadable" -> "不可读回"
+                        "rejected" -> "拒收"
+                        else -> t.readbackStatus
+                    },
+                )
+            }
+            timingDetailView = UiKit.label(activity, summary, UiKit.FS_META, R.color.muted).apply {
+                setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(12))
+                setLineSpacing(0f, 1.3f)
+            }
+            modelBox.addView(timingDetailView)
+        }
+        refreshModelRuntime()
         refreshSyncState()
+    }
+
+    private fun fmtSec(ms: Long): String = String.format(Locale.US, "%.2fs", ms / 1000.0)
+
+    private fun refreshModelRuntime() {
+        io.execute {
+            val raw = runCatching { Core.modelRuntimeState() }.getOrDefault("{}")
+            val o = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+            val st = o.optString("state", "unloaded")
+            val loadMs = o.optLong("last_load_ms", 0L)
+            val label = when (st) {
+                "loaded" -> if (loadMs > 0) "已驻留内存（装载 ${fmtSec(loadMs)}）" else "已驻留内存"
+                "loading" -> "正在装载进内存…"
+                else -> "待机未装载（打字时自动预热）"
+            }
+            activity.runOnUiThread {
+                if (::runtimeStateView.isInitialized) runtimeStateView.text = label
+            }
+        }
     }
 
     fun refreshSyncState() {
@@ -209,77 +313,200 @@ class SettingsTab(
                     SyncManager.syncing -> "正在同步…" to false
                     !store.syncEnabled -> "云同步已关闭" to false
                     store.syncToken.isBlank() -> "请先填写同步令牌" to true
-                    lastErr.isNotEmpty() -> lastErr to true
+                    SyncManager.authFailed -> "令牌不对，请更新同步令牌后重试" to true
+                    lastErr.isNotEmpty() -> {
+                        val extra = if (pending > 0) " · 待传 $pending 条" else ""
+                        "$lastErr$extra" to true
+                    }
                     lastAt > 0L -> {
                         val fmt = SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(lastAt))
                         val extra = if (pending > 0) " · 待传 $pending 条" else ""
-                        "上次同步 $fmt$extra" to false
+                        val modeNote = if (!store.syncAuto) "（仅手动）" else ""
+                        "上次同步 $fmt$extra$modeNote" to false
                     }
                     else -> "尚未同步${if (pending > 0) " · 待传 $pending 条" else ""}" to false
                 }
                 syncStatusView.text = text
                 syncStatusView.setTextColor(activity.getColor(if (isErr) R.color.danger else R.color.muted))
+                syncNowBtn.isEnabled = !SyncManager.syncing
             }
         }
     }
 
-    private fun askKey() {
-        val box = EditText(activity).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            hint = if (store.apiKey.isEmpty()) "sk-…" else "已保存，填新的会替换"
-        }
-        val pad = FrameLayout(activity).apply {
-            setPadding(activity.px(22), activity.px(8), activity.px(22), 0)
-            addView(box)
-        }
-        AlertDialog.Builder(activity)
-            .setTitle("DeepSeek Key")
-            .setView(pad)
-            .setPositiveButton("保存") { _, _ ->
-                if (box.text.isNotBlank()) store.apiKey = box.text.toString()
-                keyState.text = if (store.apiKey.isEmpty()) "未填" else "已填"
+    // ------------------------------------------------------------------ DeepSeek 接口与测速 BottomSheet
+
+    private fun openApiPanel() {
+        BottomSheet(activity, "DeepSeek 接口与测速") { sheet, body ->
+            val infoCard = UiKit.well(activity, radiusDp = 14)
+            infoCard.addView(UiKit.item(activity, "模型", UiKit.label(activity, "deepseek-flash", UiKit.FS_HINT, R.color.muted)))
+            infoCard.addView(UiKit.line(activity))
+            val curKeyLabel = UiKit.label(activity, maskKey(store.apiKey), UiKit.FS_HINT, R.color.muted)
+            infoCard.addView(UiKit.item(activity, "当前密钥", curKeyLabel))
+            body.addView(infoCard, UiKit.wide(activity, bottom = 12))
+
+            val keyInput = EditText(activity).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                hint = if (store.apiKey.isEmpty()) "输入 sk-… 密钥" else "输入新密钥以替换"
+                textSize = UiKit.FS_BODY
+                setTextColor(activity.getColor(R.color.ink))
+                setHintTextColor(activity.getColor(R.color.faint))
+                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
+                isSingleLine = true
             }
-            .setNegativeButton("取消", null)
-            .apply {
-                if (store.apiKey.isNotEmpty()) {
-                    setNeutralButton("删掉") { _, _ ->
-                        store.apiKey = ""
-                        keyState.text = "未填"
+            body.addView(keyInput, UiKit.wide(activity, bottom = 10))
+
+            val statusView = UiKit.label(activity, "尚未测试（连通测试仅测短请求往返，不代表完整识别上屏耗时）", UiKit.FS_META, R.color.muted).apply {
+                setLineSpacing(0f, 1.3f)
+            }
+            body.addView(statusView, UiKit.wide(activity, bottom = 14))
+
+            var testing = false
+            val testBtn = UiKit.pill(activity, "测试连通", primary = true) {}
+            val saveBtn = UiKit.pill(activity, "保存密钥") {}
+            val delBtn = UiKit.pill(activity, "删除", danger = true) {}
+            delBtn.visibility = if (store.apiKey.isNotEmpty()) View.VISIBLE else View.GONE
+
+            keyInput.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (!testing) {
+                        statusView.text = "配置已变动，请重新测试"
+                        statusView.setTextColor(activity.getColor(R.color.muted))
+                    }
+                }
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+
+            saveBtn.setOnClickListener {
+                val entered = keyInput.text.toString().trim()
+                if (entered.isEmpty()) {
+                    statusView.text = "请输入新的密钥后再保存"
+                    statusView.setTextColor(activity.getColor(R.color.danger))
+                    return@setOnClickListener
+                }
+                store.apiKey = entered
+                keyInput.setText("")
+                curKeyLabel.text = maskKey(store.apiKey)
+                keyState.text = "已保存  ›"
+                delBtn.visibility = View.VISIBLE
+                statusView.text = "密钥已加密保存，可点击「测试连通」验证"
+                statusView.setTextColor(activity.getColor(R.color.accent_ink_soft))
+            }
+
+            delBtn.setOnClickListener {
+                store.apiKey = ""
+                keyInput.setText("")
+                curKeyLabel.text = maskKey("")
+                keyState.text = "未填  ›"
+                delBtn.visibility = View.GONE
+                statusView.text = "已删除保存的密钥"
+                statusView.setTextColor(activity.getColor(R.color.muted))
+            }
+
+            testBtn.setOnClickListener {
+                if (testing) return@setOnClickListener
+                val keyToTest = keyInput.text.toString().trim().ifEmpty { store.apiKey }
+                if (keyToTest.isEmpty()) {
+                    statusView.text = "请先填写 DeepSeek Key"
+                    statusView.setTextColor(activity.getColor(R.color.danger))
+                    return@setOnClickListener
+                }
+                testing = true
+                testBtn.isEnabled = false
+                testBtn.text = "测试中…"
+                statusView.text = "正在测试与 DeepSeek 的连通性…"
+                statusView.setTextColor(activity.getColor(R.color.muted))
+                io.execute {
+                    val raw = runCatching {
+                        Core.testApi("https://api.deepseek.com", keyToTest, "deepseek-flash")
+                    }.getOrDefault("""{"ok":false,"message":"测试异常"}""")
+                    val o = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
+                    val ok = o.optBoolean("ok", false)
+                    val ms = o.optLong("ms", 0L)
+                    val msg = o.optString("message").ifEmpty { if (ok) "连通正常（$ms ms）" else "测试失败" }
+                    activity.runOnUiThread {
+                        testing = false
+                        testBtn.isEnabled = true
+                        testBtn.text = "测试连通"
+                        statusView.text = if (ok) "连通正常 · $ms ms" else msg
+                        statusView.setTextColor(activity.getColor(if (ok) R.color.accent_ink_soft else R.color.danger))
                     }
                 }
             }
-            .show()
+
+            body.addView(
+                UiKit.row(activity).apply {
+                    addView(delBtn)
+                    addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                    addView(saveBtn)
+                    addView(
+                        testBtn,
+                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) },
+                    )
+                },
+            )
+        }.show()
     }
 
-    private fun askSyncToken() {
-        val box = EditText(activity).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            hint = if (store.syncToken.isEmpty()) "输入云同步私人令牌" else "已加密保存，填新的会替换"
-        }
-        val pad = FrameLayout(activity).apply {
-            setPadding(activity.px(22), activity.px(8), activity.px(22), 0)
-            addView(box)
-        }
-        AlertDialog.Builder(activity)
-            .setTitle("同步令牌")
-            .setView(pad)
-            .setPositiveButton("保存") { _, _ ->
-                if (box.text.isNotBlank()) {
-                    store.syncToken = box.text.toString()
-                    tokenState.text = "已填"
-                    if (store.syncEnabled) SyncManager.triggerNow(activity)
-                }
+    private fun maskKey(k: String): String {
+        if (k.isBlank()) return "未填写"
+        if (k.length <= 8) return "已保存（****）"
+        return "${k.take(5)}••••${k.takeLast(4)}"
+    }
+
+    // ------------------------------------------------------------------ 同步令牌 BottomSheet
+
+    private fun openSyncTokenSheet() {
+        BottomSheet(activity, "同步令牌") { sheet, body ->
+            body.addView(
+                UiKit.label(activity, "令牌通过系统密钥库加密保存，只用于你的私人同步服务。", UiKit.FS_META, R.color.muted),
+                UiKit.wide(activity, bottom = 12),
+            )
+            val input = EditText(activity).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                hint = if (store.syncToken.isEmpty()) "输入云同步私人令牌" else "已加密保存，输入新的会替换"
+                textSize = UiKit.FS_BODY
+                setTextColor(activity.getColor(R.color.ink))
+                setHintTextColor(activity.getColor(R.color.faint))
+                background = UiKit.shape(activity, R.color.inset, 14, stroke = false)
+                setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
+                isSingleLine = true
             }
-            .setNegativeButton("取消", null)
-            .apply {
-                if (store.syncToken.isNotEmpty()) {
-                    setNeutralButton("清空") { _, _ ->
-                        store.syncToken = ""
-                        tokenState.text = "未填"
+            body.addView(input, UiKit.wide(activity, bottom = 14))
+            val errView = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
+                visibility = View.GONE
+            }
+            body.addView(errView, UiKit.wide(activity, bottom = 8))
+
+            body.addView(
+                UiKit.row(activity).apply {
+                    if (store.syncToken.isNotEmpty()) {
+                        addView(UiKit.pill(activity, "清空", danger = true) {
+                            store.syncToken = ""
+                            SyncManager.clearAuthError()
+                            tokenState.text = "未填  ›"
+                            refreshSyncState()
+                            sheet.dismiss()
+                        })
+                    }
+                    addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                    addView(UiKit.pill(activity, "保存", primary = true) {
+                        val value = input.text.toString().trim()
+                        if (value.isEmpty()) {
+                            errView.text = "请输入同步令牌"
+                            errView.visibility = View.VISIBLE
+                            return@pill
+                        }
+                        store.syncToken = value
+                        SyncManager.clearAuthError()
+                        tokenState.text = "已保存  ›"
+                        if (store.syncEnabled) SyncManager.triggerNow(activity, manual = true)
                         refreshSyncState()
-                    }
-                }
-            }
-            .show()
+                        sheet.dismiss()
+                    })
+                },
+            )
+        }.show()
     }
 }

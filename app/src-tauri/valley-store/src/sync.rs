@@ -166,10 +166,92 @@ fn set_meta(db: &Connection, key: &str, value: &str) -> Result<(), String> {
 }
 
 /// 读取当前同步状态（上次时间、错误、待上传条数、游标）。
+/// 同时顺手补录因异常/掉电未能进入 `sync_outbox` 的本机词典改动，确保 `pending` 计数如实反映。
 pub fn read_state(data_dir: &Path, owner: &str, device: &str) -> Result<SyncState, String> {
-    let db = history::open(&data_dir.join("history.sqlite3"), owner, device, false)
+    let mut db = history::open(&data_dir.join("history.sqlite3"), owner, device, false)
         .map_err(|e| format!("打开历史库失败：{e}"))?;
+    if get_meta(&db, "bootstrapped") == "1" {
+        if let Ok(words_file) = words::load_file(data_dir, device, false) {
+            let _ = reconcile_local_words_outbox(&mut db, &words_file, device);
+        }
+    }
     Ok(read_state_db(&db))
+}
+
+/// 扫描 `words.json` 中由本设备写入且 `updated > words_acked_ts` 的记录，自动补入 `sync_outbox`。
+/// 解决「`words.json` 写盘成功但 `sync_outbox` 入队失败或中途掉电」导致的漏传风险；
+/// 只扫描 `row.device == device`，绝不回传远端拉取的行。
+pub fn reconcile_local_words_outbox(
+    db: &mut Connection,
+    words_file: &WordsFile,
+    device: &str,
+) -> Result<usize, String> {
+    if device.is_empty() {
+        return Ok(0);
+    }
+    let acked_ts: i64 = get_meta(db, "words_acked_ts").parse().unwrap_or(0);
+    let mut missing: Vec<(&'static str, &str, i64)> = Vec::new();
+    for w in &words_file.words {
+        if w.device == device && w.updated > acked_ts {
+            missing.push(("word", &w.id, w.updated));
+        }
+    }
+    for c in &words_file.contexts {
+        if c.device == device && c.updated > acked_ts {
+            missing.push(("context", &c.id, c.updated));
+        }
+    }
+    for s in &words_file.suggestions {
+        if s.device == device && s.updated > acked_ts {
+            missing.push(("suggestion", &s.id, s.updated));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.transaction().map_err(|e| format!("补录词典队列事务失败：{e}"))?;
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO sync_outbox(tbl, id, updated) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(tbl, id) DO UPDATE SET updated = max(excluded.updated, sync_outbox.updated)",
+            )
+            .map_err(|e| format!("准备补录词典队列失败：{e}"))?;
+        for (tbl, id, updated) in &missing {
+            stmt.execute(params![tbl, id, updated])
+                .map_err(|e| format!("补录词典队列失败：{e}"))?;
+        }
+    }
+    tx.commit().map_err(|e| format!("提交补录词典队列失败：{e}"))?;
+    Ok(missing.len())
+}
+
+fn max_local_words_ts(words_file: &WordsFile, device: &str) -> i64 {
+    if device.is_empty() {
+        return 0;
+    }
+    let mw = words_file
+        .words
+        .iter()
+        .filter(|w| w.device == device)
+        .map(|w| w.updated)
+        .max()
+        .unwrap_or(0);
+    let mc = words_file
+        .contexts
+        .iter()
+        .filter(|c| c.device == device)
+        .map(|c| c.updated)
+        .max()
+        .unwrap_or(0);
+    let ms = words_file
+        .suggestions
+        .iter()
+        .filter(|s| s.device == device)
+        .map(|s| s.updated)
+        .max()
+        .unwrap_or(0);
+    mw.max(mc).max(ms)
 }
 
 pub fn read_state_db(db: &Connection) -> SyncState {
@@ -296,10 +378,13 @@ pub fn sync_with_transport(
 
     let mut report = SyncReport::default();
     let mut cursor: i64 = get_meta(&db, "cursor").parse().unwrap_or(0);
+    let mut snapshot_words_ts: i64 = 0;
 
     for _page in 0..MAX_PAGES_PER_RUN {
-        // 每轮推送前重新读盘，确保上传途中落盘的新词典改动也被最新纳入推送。
+        // 每轮推送前重新读盘并补录可能漏入队的本机词典改动，确保写盘成功但入队失败/掉电的改动自动补传。
         words_file = words::load_file(data_dir, device, false)?;
+        let _ = reconcile_local_words_outbox(&mut db, &words_file, device);
+        snapshot_words_ts = snapshot_words_ts.max(max_local_words_ts(&words_file, device));
         let batch = load_outbox_batch(&db, &words_file, PUSH_BATCH)?;
         let sent_keys: Vec<(String, String, i64)> = batch.iter().map(|b| (b.tbl.clone(), b.id.clone(), b.outbox_updated)).collect();
         let wire_rows: Vec<WireRowIn> = batch.into_iter().map(|b| b.wire).collect();
@@ -398,6 +483,20 @@ pub fn sync_with_transport(
                 .any(|a| matches!(a.status.as_str(), "applied" | "conflict"));
         if !resp.more && (remaining == 0 || !made_progress) {
             break;
+        }
+    }
+
+    let remaining_word_outbox: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sync_outbox WHERE tbl IN ('word','context','suggestion')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    if remaining_word_outbox == 0 && snapshot_words_ts > 0 {
+        let prev_acked: i64 = get_meta(&db, "words_acked_ts").parse().unwrap_or(0);
+        if snapshot_words_ts > prev_acked {
+            let _ = set_meta(&db, "words_acked_ts", &snapshot_words_ts.to_string());
         }
     }
 
@@ -1047,6 +1146,78 @@ mod tests {
         assert!(r3.history_changed);
         let pc_db = history::open(&pc_dir.join("history.sqlite3"), "live-test", "pc-live-test", false).unwrap();
         assert_eq!(history::list_valley_entries(&pc_db, "all", "", 0, 20).unwrap().total, 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_recovers_missing_outbox_after_words_write_without_looping_remote() {
+        let root = std::env::temp_dir().join(format!("valley-reconcile-{}", crate::new_id()));
+        let dir = root.join("phone");
+        std::fs::create_dir_all(&dir).unwrap();
+        words::migrate_if_needed(&dir, "phone1").unwrap();
+
+        // 模拟极简远端：记录所有收到的 push，并下发 1 条远端 pc 词条
+        let mut pushed_ids: Vec<String> = Vec::new();
+        let mut round = 0usize;
+        let run_sync = |pushed_ids: &mut Vec<String>, round: &mut usize| {
+            sync_with_transport(&dir, "owner", "phone1", |req| {
+                *round += 1;
+                let acks: Vec<WireAck> = req
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        if r.tbl == "word" {
+                            pushed_ids.push(r.id.clone());
+                        }
+                        WireAck { index: i, status: "applied".into(), seq: Some((i + 1) as i64), reason: None }
+                    })
+                    .collect();
+                let rows = if *round == 1 {
+                    vec![WireRowOut {
+                        tbl: "word".into(),
+                        id: "remoteterm".into(),
+                        data: Some(serde_json::json!({
+                            "canonical": "RemoteTerm",
+                            "aliases": ["远端词"],
+                            "state": "active"
+                        })),
+                        updated_at: crate::now_ms() + 10_000,
+                        device_id: "pc1".into(),
+                        deleted: false,
+                        seq: 100,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                Ok(SyncResponse { ok: true, acks, rows, cursor: 100, more: false })
+            })
+        };
+
+        // 第 1 轮：首次同步完成 bootstrap，拉下远端 pc1 的 RemoteTerm
+        let r1 = run_sync(&mut pushed_ids, &mut round).unwrap();
+        assert!(r1.words_changed && r1.pending == 0);
+        pushed_ids.clear();
+
+        // 模拟：本地写 words.json 成功，但 sync_outbox 写入失败（故意不入队）
+        let mut wf = words::load_file(&dir, "phone1", false).unwrap();
+        words::save_word(&mut wf, "RecoveredTerm", vec!["恢复词".into()], WordState::Active, None, "phone1").unwrap();
+        words::write_atomic(&dir, &wf).unwrap();
+
+        // read_state 应自动补录并报告 pending == 1（不会把远端 pc1 的 RemoteTerm 算进来）
+        let st = read_state(&dir, "owner", "phone1").unwrap();
+        assert_eq!(st.pending, 1, "should detect exactly the 1 missed local word");
+
+        // 第 2 轮同步：自动推送 RecoveredTerm，且绝不回传远端 RemoteTerm
+        let r2 = run_sync(&mut pushed_ids, &mut round).unwrap();
+        assert_eq!(r2.pending, 0);
+        assert_eq!(pushed_ids, vec!["recoveredterm".to_string()]);
+
+        // 第 3 轮同步：无新改动，不再重复推送
+        pushed_ids.clear();
+        let r3 = run_sync(&mut pushed_ids, &mut round).unwrap();
+        assert_eq!(r3.pushed, 0);
+        assert!(pushed_ids.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

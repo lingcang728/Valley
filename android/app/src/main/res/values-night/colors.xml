@@ -1,20 +1,26 @@
-<!-- 数值和桌面端 app/src/styles.css 的深色一致。 -->
+<!-- 数值对齐安卓第二版深色样稿（沉稳岩灰 + 低饱和青绿选中态，去大面积绿底）。 -->
 <resources>
-    <color name="canvas">#171A1C</color>
-    <color name="card">#1E2226</color>
-    <color name="inset">#15191C</color>
-    <color name="thumb">#32383E</color>
-    <color name="ink">#E8EDEC</color>
-    <color name="muted">#909DA3</color>
-    <color name="faint">#667379</color>
-    <color name="line">#16FFFFFF</color>
-    <color name="accent">#2C7A5F</color>
-    <color name="accent_ink">#EAF3EF</color>
-    <color name="accent_soft">#2B2C7A5F</color>
-    <color name="accent_ink_soft">#57A688</color>
+    <color name="canvas">#171A1E</color>
+    <color name="card">#23272C</color>
+    <color name="inset">#191D21</color>
+    <color name="thumb">#35463F</color>
+    <color name="ink">#EBEFF2</color>
+    <color name="muted">#ACB6BF</color>
+    <color name="faint">#7C8791</color>
+    <color name="line">#18D3E0E8</color>
+    <color name="accent">#307B63</color>
+    <color name="accent_ink">#FFFFFF</color>
+    <color name="accent_soft">#273E38</color>
+    <color name="accent_ink_soft">#95CBB4</color>
     <color name="amber_soft">#2AEAB308</color>
     <color name="amber_ink">#E2B15B</color>
-    <color name="danger">#D96B7F</color>
-    <color name="danger_soft">#26D96B7F</color>
-    <color name="bar_bg">#1B1F22</color>
+    <color name="danger">#F1A2AD</color>
+    <color name="danger_soft">#3D2B31</color>
+    <color name="bar_bg">#1E2227</color>
+    <color name="dock_bg">#E6262B31</color>
+    <color name="dock_stroke">#1CD3E0E8</color>
+    <color name="dock_thumb">#314B41</color>
+    <color name="dock_shadow">#48000000</color>
+    <color name="mark_bg">#273E38</color>
+    <color name="sheet_scrim">#78000000</color>
 </resources>
