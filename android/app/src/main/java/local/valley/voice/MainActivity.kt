@@ -210,9 +210,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             SyncManager.startWatching(applicationContext)
             SyncManager.triggerNow(this)
         }
-        if (store.keepModelLoaded && model.state == ModelDownload.State.READY) {
-            Core.preloadIfIdle(this)
-        }
+
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
@@ -267,7 +265,6 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             "sync_rev", "lan_peer", "lan_last" -> if (activeTab == TAB_SETTINGS) settingsTab.refreshSyncState()
             "service_rev" -> refreshSetupAll()
             "key" -> settingsTab.refresh(model)
-            "keep_model_loaded" -> settingsTab.refreshRuntimeSoon()
         }
     }
 

@@ -43,7 +43,9 @@ class SettingsTab(
     private lateinit var localSync: TextView
     private lateinit var a11yStateView: TextView
     private lateinit var batteryStateView: TextView
+    private var batteryRow: LinearLayout? = null
     private lateinit var notifStateView: TextView
+    private var trialHint: TextView? = null
     val scanner = PairScanner(activity, io) { qr ->
         val host = qr.getJSONArray("hosts").getString(0)
         BottomSheet.showConfirm(
@@ -75,7 +77,7 @@ class SettingsTab(
     private lateinit var runtimeActionView: TextView
     private lateinit var memStateView: TextView
     private lateinit var accelStateView: TextView
-    private lateinit var timingDetailView: TextView
+    private var lastTimingSummary: String = ""
 
     private val pollRuntime = Runnable { refreshModelRuntime() }
 
@@ -212,22 +214,22 @@ class SettingsTab(
             })
             addView(UiKit.line(activity))
             batteryStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(
+            val batItem = UiKit.item(
                 activity,
                 "后台无限制运行",
                 batteryStateView,
-                subtitle = "防止系统清理导致悬浮球掉线",
             ).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener { BallAlert.openBatteryWhitelist(activity) }
-            })
+            }
+            batteryRow = batItem
+            addView(batItem)
             addView(UiKit.line(activity))
             notifStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
             addView(UiKit.item(
                 activity,
                 "无障碍掉线提醒",
                 notifStateView,
-                subtitle = "服务被系统断开时发通知提醒",
             ).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener {
@@ -284,6 +286,15 @@ class SettingsTab(
                 setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
             }
             addView(box, UiKit.wide(activity))
+            val hint = UiKit.label(activity, "悬浮球无障碍未运行，点此开启后再试说 ›", UiKit.FS_META, R.color.amber_ink, bold = true).apply {
+                setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(10))
+                background = UiKit.ripple(activity, R.color.amber_soft, radiusDp = 12)
+                visibility = View.GONE
+                setOnClickListener { BallAlert.openAccessibilitySettings(activity) }
+            }
+            trialHint = hint
+            addView(hint, UiKit.wide(activity, top = 6, bottom = 6).apply { marginStart = activity.px(12); marginEnd = activity.px(12) })
+            box.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) updateTrialHint() }
         })
 
         return ScrollView(activity).apply {
@@ -324,8 +335,24 @@ class SettingsTab(
             }
         }
         val batOk = BallAlert.isBatteryUnrestricted(activity)
-        batteryStateView.text = if (batOk) "已允许  ›" else "去允许  ›"
-        batteryStateView.setTextColor(activity.getColor(if (batOk) R.color.accent_ink_soft else R.color.amber_ink))
+        val fullBg = BallAlert.isFullBackgroundAllowed(activity)
+        when {
+            batOk && fullBg -> {
+                batteryStateView.text = "完全无限制  ›"
+                batteryStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
+                batteryRow?.setOnClickListener { BallAlert.openAppDetailsSettings(activity) }
+            }
+            batOk -> {
+                batteryStateView.text = "去应用详情  ›"
+                batteryStateView.setTextColor(activity.getColor(R.color.amber_ink))
+                batteryRow?.setOnClickListener { BallAlert.openAppDetailsSettings(activity) }
+            }
+            else -> {
+                batteryStateView.text = "去允许  ›"
+                batteryStateView.setTextColor(activity.getColor(R.color.amber_ink))
+                batteryRow?.setOnClickListener { BallAlert.openBatteryWhitelist(activity) }
+            }
+        }
         val notifOk = BallAlert.hasNotificationPermission(activity)
         notifStateView.text = if (notifOk) "已开启  ›" else "去开启  ›"
         notifStateView.setTextColor(activity.getColor(if (notifOk) R.color.accent_ink_soft else R.color.muted))
@@ -333,28 +360,6 @@ class SettingsTab(
         modelBox.removeAllViews()
         modelBox.addView(UiKit.modelRow(activity, model, onRestartModel))
         modelBox.addView(UiKit.line(activity))
-        val (keepRow, _) = switchRow(
-            activity,
-            "模型常驻内存",
-            store.keepModelLoaded,
-            help = {
-                BottomSheet.showHelp(
-                    activity,
-                    "模型常驻内存",
-                    "开启后识别模型在服务启动时自动预热。系统可能暂时换出部分数据，山谷会在录音时按需预读。\n\n关闭后，10 分钟不用会自动释放约 1.8 GB 内存，下次开口需重新冷装载（8 核并行约 3.4 秒）。",
-                )
-            },
-        ) { on ->
-            store.keepModelLoaded = on
-            if (on && model.state == ModelDownload.State.READY) {
-                Core.preloadIfIdle(activity)
-            } else if (!on) {
-                Core.rest(activity)
-            }
-        }
-        modelBox.addView(keepRow)
-        modelBox.addView(UiKit.line(activity))
-
         runtimeStateView = UiKit.numLabel(activity, "检测中…", UiKit.FS_META, R.color.muted, weight = 400)
         runtimeActionView = UiKit.textAction(activity, "", R.color.accent_ink_soft).apply {
             visibility = View.GONE
@@ -365,7 +370,16 @@ class SettingsTab(
                 marginStart = activity.px(4)
             })
         }
-        modelBox.addView(UiKit.item(activity, "运行状态", runtimeEnd))
+        modelBox.addView(UiKit.item(activity, "运行状态", runtimeEnd).apply {
+            background = UiKit.ripple(activity)
+            setOnClickListener {
+                BottomSheet.showHelp(
+                    activity,
+                    "模型与上次听写耗时",
+                    lastTimingSummary.ifEmpty { "键盘弹出时后台 8 核并行预热，收起闲置 3 分钟或锁屏 30 秒自动释放。" },
+                )
+            }
+        })
         modelBox.addView(UiKit.line(activity))
 
         memStateView = UiKit.numLabel(activity, "—", UiKit.FS_META, R.color.ink, weight = 500)
@@ -397,15 +411,19 @@ class SettingsTab(
                     },
                 )
             }
-            timingDetailView = UiKit.numLabel(activity, summary, UiKit.FS_META, R.color.muted, weight = 400).apply {
-                setPadding(activity.px(16), activity.px(10), activity.px(16), activity.px(12))
-                setLineSpacing(0f, 1.3f)
-            }
-            modelBox.addView(timingDetailView)
+            lastTimingSummary = summary
+        } else {
+            lastTimingSummary = ""
         }
+        updateTrialHint()
         refreshModelRuntime()
         refreshSyncState()
         modelBox.post { onContentScrolled() }
+    }
+
+    private fun updateTrialHint() {
+        val hint = trialHint ?: return
+        hint.visibility = if (BallAlert.checkA11yState(activity) == A11yState.RUNNING) View.GONE else View.VISIBLE
     }
 
     private fun fmtSec(ms: Long): String = String.format(Locale.US, "%.2fs", ms / 1000.0)
@@ -434,7 +452,7 @@ class SettingsTab(
             val label = when (st) {
                 "loaded" -> if (loadMs > 0) "已加载 · 上次 ${fmtSec(loadMs)}" else "已加载"
                 "loading" -> "正在并行装载…"
-                else -> "未装载"
+                else -> "未装载 · 随键盘预热"
             }
             val memText = if (memMb > 0) {
                 val suffix = if (st == "loaded") "（含模型）" else "（待机）"
@@ -443,7 +461,12 @@ class SettingsTab(
                 "—"
             }
             activity.runOnUiThread {
-                if (::runtimeStateView.isInitialized) runtimeStateView.text = label
+                if (::runtimeStateView.isInitialized) {
+                    runtimeStateView.text = label
+                    runtimeStateView.setTextColor(
+                        activity.getColor(if (st == "loaded") R.color.accent_ink_soft else R.color.muted),
+                    )
+                }
                 if (::runtimeActionView.isInitialized) {
                     when (st) {
                         "loaded" -> {
@@ -476,11 +499,20 @@ class SettingsTab(
                 }
                 if (::memStateView.isInitialized) memStateView.text = memText
                 if (::accelStateView.isInitialized) {
-                    accelStateView.text = accel.ifEmpty { "KleidiAI SME2（装载后生效）" }
-                    accelStateView.setTextColor(activity.getColor(if (st == "loaded") R.color.ink else R.color.muted))
+                    if (st == "loaded") {
+                        accelStateView.text = accel.ifEmpty { "已装载" }
+                        accelStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
+                        accelStateView.typeface = UiKit.weight(600)
+                    } else {
+                        accelStateView.text = if (st == "loading") "装载中…" else "KleidiAI SME2（装载后生效）"
+                        accelStateView.setTextColor(activity.getColor(R.color.muted))
+                        accelStateView.typeface = UiKit.weight(500)
+                    }
                 }
-                if (st == "loading" && root.isAttachedToWindow) {
-                    main.postDelayed(pollRuntime, 900L)
+                // 停在设置页时轻量轮询：模型随键盘装载完成后，运行状态与加速引擎立刻转绿。
+                if (root.isAttachedToWindow && root.isShown) {
+                    main.removeCallbacks(pollRuntime)
+                    main.postDelayed(pollRuntime, if (st == "loading") 700L else 2000L)
                 }
             }
         }

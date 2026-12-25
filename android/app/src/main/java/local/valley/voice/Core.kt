@@ -58,10 +58,15 @@ object Core {
     // 改词自动学词 JNI（共用 valley-text::learn）
     external fun learnExtract(pasted: String, prefix: String, suffix: String, after: String): String
     external fun recordCorrection(wrong: String, right: String, app: String, auto: Boolean): String
+    external fun suggestPairs(raw: String, polished: String): String
 
     private val background = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
-    private val release = Runnable { background.execute { unload() } }
+    @Volatile private var releaseAt = 0L
+    private val release = Runnable {
+        releaseAt = 0L
+        background.execute { unload() }
+    }
     private val storeLock = Any()
     @Volatile private var storeReady = false
     @Volatile private var lastPreloadMs = 0L
@@ -124,8 +129,10 @@ object Core {
         }
     }
 
-    /** 键盘弹出或服务启动时提前预装模型；开启常驻模式时不设释放定时器。 */
+    /** 键盘弹出或服务启动时提前预装模型；同时取消待执行的释放倒计时。 */
     fun preloadIfIdle(context: Context) {
+        main.removeCallbacks(release)
+        releaseAt = 0L
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastPreloadMs < 15_000L) return
         lastPreloadMs = now
@@ -154,17 +161,31 @@ object Core {
         }
     }
 
-    /** 听写结束后按设置决定是否常驻内存；关闭常驻时 10 分钟无用自动释放。 */
+    /** 听写结束/键盘收起后开始 3 分钟闲置释放倒计时（统一随键盘驻留，不再提供全天常驻开关）。 */
     fun rest(context: Context) {
         main.removeCallbacks(release)
-        if (!Store(context).keepModelLoaded) {
-            main.postDelayed(release, 10 * 60_000L)
-        }
+        val delay = 3 * 60_000L
+        releaseAt = android.os.SystemClock.elapsedRealtime() + delay
+        main.postDelayed(release, delay)
+    }
+
+    /** 空闲界面反复 settle 时调用：已有释放倒计时就不重置，避免事件频繁把 3 分钟不断续期。 */
+    fun ensureRest(context: Context) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (releaseAt == 0L || now >= releaseAt) rest(context)
+    }
+
+    /** 锁屏熄屏后延迟释放（默认 30 秒），避开 ColorOS Athena 对后台大内存进程的强杀。 */
+    fun scheduleShortRest(context: Context, delayMs: Long = 30_000L) {
+        main.removeCallbacks(release)
+        releaseAt = android.os.SystemClock.elapsedRealtime() + delayMs
+        main.postDelayed(release, delayMs)
     }
 
     /** 立即释放内存中的识别模型（手动释放或系统极度内存吃紧时调用）。 */
     fun releaseNow(onDone: (() -> Unit)? = null) {
         main.removeCallbacks(release)
+        releaseAt = 0L
         lastPreloadMs = 0L
         background.execute {
             unload()

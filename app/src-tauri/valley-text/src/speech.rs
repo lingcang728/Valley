@@ -270,41 +270,81 @@ pub fn possible_speech(raw: &[f32]) -> bool {
 
 // ------------------------------------------------------------------ 单段识别
 
+#[derive(Debug)]
 pub struct Piece {
     pub text: String,
     pub ms: u64,
     pub gain_db: f32,
 }
 
+/// 一段音频识别后的结果。`Empty` 表示引擎健康跑完、确认没有可交付文字（静音、按键/鼠标声、呼吸声），
+/// 与引擎真报错（`Err`）严格区分；`Deferred` 只用于录音中途实时切段时波形疑似有轻声但引擎空输出，
+/// 留给停麦后的尾段再试一次（不推进切段游标）。
+#[derive(Debug)]
+pub enum Decoded {
+    Piece(Piece),
+    Empty,
+    Deferred,
+}
+
 // Only an unambiguous silence may commit without a transcript. Keep the original
 // samples available for a second pass when the conditioned signal was rejected.
-pub fn decode_piece(
+pub fn decode_piece_mode(
     raw: &[f32],
+    is_live_cut: bool,
     mut decode: impl FnMut(&[f32]) -> Result<(String, u64), String>,
-) -> Result<Option<Piece>, String> {
+) -> Result<Decoded, String> {
     if raw.is_empty() {
-        return Ok(None);
+        return Ok(Decoded::Empty);
     }
     let prepared = prepare_for_asr(raw);
     if prepared.is_none() && !possible_speech(raw) {
-        return Ok(None);
+        return Ok(Decoded::Empty);
     }
     let start = Instant::now();
+    let mut confirmed_quiet_empty = false;
     if let Some(prep) = prepared {
-        if let Ok((text, ms)) = decode(&prep.pcm) {
-            if !text.trim().is_empty() {
-                return Ok(Some(Piece { text, ms, gain_db: prep.gain_db }));
+        match decode(&prep.pcm) {
+            Ok((text, ms)) => {
+                if !text.trim().is_empty() {
+                    return Ok(Decoded::Piece(Piece { text, ms, gain_db: prep.gain_db }));
+                }
+                // 增强后已经确认空输出，且电平很低（轻微按键/环境声，非大声削波失真）：
+                // 不必再浪费几百毫秒跑一遍未增强的原始音频。
+                if prep.speech_db < -38.0 && prep.gain_db > 0.0 {
+                    confirmed_quiet_empty = true;
+                }
+            }
+            Err(_) => {
+                // 第一遍失败（超时/取消/进程退出）时仍保留一次原音兜底；原音也失败则由下面向上传播。
             }
         }
     }
-    let (text, _) = decode(raw)?;
-    if text.trim().is_empty() {
-        if !possible_speech(raw) {
-            return Ok(None);
+    if !confirmed_quiet_empty {
+        let (text, _) = decode(raw)?;
+        if !text.trim().is_empty() {
+            return Ok(Decoded::Piece(Piece {
+                text,
+                ms: start.elapsed().as_millis() as u64,
+                gain_db: 0.0,
+            }));
         }
-        return Err("有声音但未能识别".into());
     }
-    Ok(Some(Piece { text, ms: start.elapsed().as_millis() as u64, gain_db: 0.0 }))
+    if is_live_cut && possible_speech(raw) {
+        return Ok(Decoded::Deferred);
+    }
+    Ok(Decoded::Empty)
+}
+
+/// 停麦后的尾段、整段短录音：引擎健康返回空串一律当作无人声（`Ok(None)`），绝不伪装成引擎报错。
+pub fn decode_piece(
+    raw: &[f32],
+    decode: impl FnMut(&[f32]) -> Result<(String, u64), String>,
+) -> Result<Option<Piece>, String> {
+    match decode_piece_mode(raw, false, decode)? {
+        Decoded::Piece(piece) => Ok(Some(piece)),
+        Decoded::Empty | Decoded::Deferred => Ok(None),
+    }
 }
 
 /// 应用层重复循环保护：

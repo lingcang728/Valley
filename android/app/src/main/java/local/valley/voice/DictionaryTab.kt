@@ -13,6 +13,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -71,13 +72,16 @@ class DictionaryTab(
     private var allSuggestions: List<SuggestionItem> = emptyList()
     private var filteredWords: List<WordItem> = emptyList()
 
-    private lateinit var setupBox: LinearLayout
     private lateinit var countView: TextView
     private lateinit var searchBar: UiKit.SearchBar
     private lateinit var statusBanner: TextView
     private lateinit var pendingBox: LinearLayout
     private lateinit var emptyLabel: TextView
     private lateinit var recycler: RecyclerView
+    private lateinit var auxScroll: ScrollView
+    private lateinit var auxBox: LinearLayout
+    private var sectionIdx = 0
+    private var pendingHeaderVisible = false
     private val adapter = DictAdapter()
 
     val root: View = buildView()
@@ -121,19 +125,17 @@ class DictionaryTab(
             }
             addView(countView)
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            val moreBtn = UiKit.iconButton(activity, "场景提示与已忽略", drawGlyph = UiKit::drawMoreGlyph) {
-                openMoreSheet()
-            }
-            addView(moreBtn)
             addView(
-                UiKit.pill(activity, "+ 添加", primary = true) { openWordEditor(null) },
+                UiKit.pill(activity, "+ 添加", primary = true) {
+                    when (sectionIdx) {
+                        1 -> openContextEditor(null)
+                        else -> openWordEditor(null)
+                    }
+                },
                 LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(4) },
             )
         }
         topBar.addView(titleRow)
-
-        setupBox = UiKit.column(activity)
-        topBar.addView(setupBox)
 
         searchBar = UiKit.searchBox(activity, "搜索词条或易错写法") { text ->
             query = text.trim()
@@ -142,6 +144,17 @@ class DictionaryTab(
         }
         topBar.addView(searchBar.view, UiKit.wide(activity, top = 8))
 
+        // 摊平「词库 / 场景提示 / 已忽略」三段，去掉含义不明的「•••」更多入口。
+        topBar.addView(
+            Segment(activity, listOf("词库", "场景提示", "已忽略"), sectionIdx, compact = true) { idx ->
+                if (sectionIdx != idx) {
+                    sectionIdx = idx
+                    applyFilter()
+                }
+            },
+            UiKit.wide(activity, top = 8),
+        )
+
         statusBanner = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
             setPadding(activity.px(4), activity.px(6), activity.px(4), 0)
             visibility = View.GONE
@@ -149,7 +162,6 @@ class DictionaryTab(
         topBar.addView(statusBanner)
 
         pendingBox = UiKit.column(activity)
-        topBar.addView(pendingBox)
         container.addView(topBar)
         container.addView(UiKit.line(activity, startDp = 0))
 
@@ -173,11 +185,22 @@ class DictionaryTab(
             })
         }
         container.addView(recycler, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+
+        auxBox = UiKit.column(activity)
+        auxScroll = ScrollView(activity).apply {
+            isFillViewport = true
+            clipToPadding = false
+            visibility = View.GONE
+            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(UiKit.LIST_BOTTOM_PAD_DP))
+            addView(auxBox)
+        }
+        container.addView(auxScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         return container
     }
 
+    /** 词典页不挂载配置引导横幅，把空间留给词库浏览。 */
     fun refreshSetup(model: ModelDownload.Now) {
-        UiKit.populateSetupBanner(activity, setupBox, model, onRestartModel)
+        @Suppress("UNUSED_EXPRESSION") model
     }
 
     fun refreshData() {
@@ -264,9 +287,15 @@ class DictionaryTab(
         val reviewWords = allWords.filter { it.state == "review" }
         val totalPending = allSuggestions.size + reviewWords.size
         if (totalPending == 0) {
+            pendingBox.removeAllViews()
             pendingBox.visibility = View.GONE
+            if (pendingHeaderVisible) {
+                pendingHeaderVisible = false
+                adapter.notifyDataSetChanged()
+            }
             return
         }
+        pendingHeaderVisible = true
         pendingBox.visibility = View.VISIBLE
         val box = UiKit.card(activity, radiusDp = 16)
         val header = UiKit.row(activity).apply {
@@ -277,6 +306,7 @@ class DictionaryTab(
             setOnClickListener {
                 pendingExpanded = !pendingExpanded
                 renderPending()
+                adapter.notifyDataSetChanged()
             }
         }
         box.addView(header)
@@ -287,16 +317,6 @@ class DictionaryTab(
                     setPadding(activity.px(14), activity.px(8), activity.px(10), activity.px(8))
                     val textCol = UiKit.column(activity).apply {
                         addView(UiKit.label(activity, "${s.wrong} → ${s.right}", UiKit.FS_BODY, R.color.ink, bold = true))
-                        if (s.count > 1 || s.app.isNotEmpty()) {
-                            addView(
-                                UiKit.label(
-                                    activity,
-                                    listOfNotNull(if (s.count > 1) "${s.count} 次" else null, s.app.ifEmpty { null }).joinToString(" · "),
-                                    UiKit.FS_META,
-                                    R.color.muted,
-                                ),
-                            )
-                        }
                     }
                     addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
                     addView(UiKit.pill(activity, "收入", primary = true) {
@@ -317,9 +337,6 @@ class DictionaryTab(
                     setPadding(activity.px(14), activity.px(8), activity.px(10), activity.px(8))
                     val textCol = UiKit.column(activity).apply {
                         addView(UiKit.label(activity, w.canonical, UiKit.FS_BODY, R.color.ink, bold = true))
-                        if (w.aliasSummary.isNotEmpty()) {
-                            addView(UiKit.label(activity, w.aliasSummary, UiKit.FS_META, R.color.muted))
-                        }
                     }
                     addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
                     addView(UiKit.pill(activity, "启用", primary = true) {
@@ -335,7 +352,8 @@ class DictionaryTab(
                 box.addView(row)
             }
         }
-        pendingBox.addView(box, UiKit.wide(activity, top = 8))
+        pendingBox.addView(box, UiKit.wide(activity, top = 4, bottom = 8))
+        adapter.notifyDataSetChanged()
     }
 
     private fun showBannerError(err: String) {
@@ -346,16 +364,83 @@ class DictionaryTab(
 
     private fun applyFilter() {
         val activeWords = allWords.filter { it.state == "active" }
+        if (sectionIdx != 0) {
+            countView.text = when (sectionIdx) {
+                1 -> "${allContexts.size} 组"
+                else -> "${allWords.count { it.state == "ignored" }} 词"
+            }
+            recycler.visibility = View.GONE
+            emptyLabel.visibility = View.GONE
+            auxScroll.visibility = View.VISIBLE
+            renderAux()
+            return
+        }
+        auxScroll.visibility = View.GONE
         countView.text = "${activeWords.size} 词"
         val q = query.lowercase()
         filteredWords = activeWords.filter { w ->
             q.isEmpty() || w.canonical.lowercase().contains(q) || w.aliases.any { it.lowercase().contains(q) }
         }
+        val showEmpty = filteredWords.isEmpty() && !pendingHeaderVisible
         emptyLabel.text = if (q.isNotEmpty()) "没有匹配的词条" else "还没有常用词，点右上角添加"
-        emptyLabel.visibility = if (filteredWords.isEmpty()) View.VISIBLE else View.GONE
-        recycler.visibility = if (filteredWords.isEmpty()) View.GONE else View.VISIBLE
+        emptyLabel.visibility = if (showEmpty) View.VISIBLE else View.GONE
+        recycler.visibility = if (showEmpty) View.GONE else View.VISIBLE
         adapter.notifyDataSetChanged()
         recycler.post { onContentScrolled() }
+    }
+
+    /** 场景提示 / 已忽略两段直接摊平在页内，不再藏在「•••」二级面板里。 */
+    private fun renderAux() {
+        auxBox.removeAllViews()
+        if (sectionIdx == 1) {
+            if (allContexts.isEmpty()) {
+                auxBox.addView(UiKit.label(activity, "还没有场景提示组，点右上角「+ 添加」", UiKit.FS_HINT, R.color.muted).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, activity.px(28), 0, activity.px(12))
+                })
+                return
+            }
+            allContexts.forEach { c ->
+                val card = UiKit.card(activity, radiusDp = 14).apply {
+                    background = UiKit.ripple(activity, R.color.card, radiusDp = 14, stroke = true)
+                    setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
+                    addView(UiKit.label(activity, "提到：${c.triggers.joinToString("、")}", UiKit.FS_BODY, R.color.ink, bold = true))
+                    addView(UiKit.label(activity, "参考：${c.terms.joinToString(" · ")}", UiKit.FS_HINT, R.color.accent_ink_soft).apply {
+                        setPadding(0, activity.px(4), 0, 0)
+                    })
+                    setOnClickListener { openContextEditor(c) }
+                }
+                auxBox.addView(card, UiKit.wide(activity, bottom = 8))
+            }
+            return
+        }
+        val ignored = allWords.filter { it.state == "ignored" }
+        if (ignored.isEmpty()) {
+            auxBox.addView(UiKit.label(activity, "没有已忽略的词条", UiKit.FS_HINT, R.color.muted).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, activity.px(28), 0, activity.px(12))
+            })
+            return
+        }
+        val group = UiKit.card(activity, radiusDp = 16)
+        ignored.forEachIndexed { idx, w ->
+            if (idx > 0) group.addView(UiKit.line(activity))
+            val row = UiKit.row(activity).apply {
+                setPadding(activity.px(14), activity.px(10), activity.px(12), activity.px(10))
+                val left = UiKit.column(activity).apply {
+                    addView(UiKit.label(activity, w.canonical, UiKit.FS_BODY, R.color.ink, bold = true))
+                    if (w.aliasSummary.isNotEmpty()) {
+                        addView(UiKit.label(activity, w.aliasSummary, UiKit.FS_META, R.color.muted))
+                    }
+                }
+                addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
+                addView(UiKit.pill(activity, "恢复", primary = true) {
+                    mutate({ Core.setWordState(w.id, "active") }) { err -> showBannerError(err) }
+                })
+            }
+            group.addView(row)
+        }
+        auxBox.addView(group)
     }
 
     private fun mutate(op: () -> String, onDone: (error: String) -> Unit) {
@@ -994,10 +1079,25 @@ class DictionaryTab(
         var shapeKey: Int = -1
     }
 
-    private inner class DictAdapter : RecyclerView.Adapter<WordVH>() {
-        override fun getItemCount(): Int = filteredWords.size
+    private class PendingVH(val root: LinearLayout) : RecyclerView.ViewHolder(root)
 
-        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): WordVH {
+    private inner class DictAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
+        private val headerCount: Int get() = if (pendingHeaderVisible) 1 else 0
+
+        override fun getItemCount(): Int = headerCount + filteredWords.size
+
+        override fun getItemViewType(position: Int): Int =
+            if (pendingHeaderVisible && position == 0) TYPE_PENDING else TYPE_WORD
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
+            if (viewType == TYPE_PENDING) {
+                val root = UiKit.column(activity).apply {
+                    layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+                }
+                (pendingBox.parent as? ViewGroup)?.removeView(pendingBox)
+                root.addView(pendingBox)
+                return PendingVH(root)
+            }
             val root = UiKit.column(activity).apply {
                 layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
             }
@@ -1028,10 +1128,13 @@ class DictionaryTab(
             return WordVH(root, row, title, alias, divider)
         }
 
-        override fun onBindViewHolder(h: WordVH, position: Int) {
-            val w = filteredWords[position]
-            val isFirst = position == 0
-            val isLast = position == filteredWords.lastIndex
+        override fun onBindViewHolder(h: RecyclerView.ViewHolder, position: Int) {
+            if (h !is WordVH) return
+            val wi = position - headerCount
+            if (wi !in filteredWords.indices) return
+            val w = filteredWords[wi]
+            val isFirst = wi == 0
+            val isLast = wi == filteredWords.lastIndex
             val key = (if (isFirst) 1 else 0) or (if (isLast) 2 else 0)
             if (h.shapeKey != key) {
                 h.shapeKey = key
@@ -1039,13 +1142,15 @@ class DictionaryTab(
             }
             h.divider.visibility = if (isLast) View.GONE else View.VISIBLE
             h.title.text = UiKit.highlight(activity, w.canonical, query)
-            if (w.aliasSummary.isNotEmpty()) {
-                h.alias.visibility = View.VISIBLE
-                h.alias.text = UiKit.highlight(activity, w.aliasSummary, query)
-            } else {
-                h.alias.visibility = View.GONE
-            }
+            // 主列表只留词条本身，别名收进点开后的编辑面板，避免满屏小字。
+            h.alias.visibility = View.GONE
             h.row.setOnClickListener { openWordEditor(w) }
         }
+
+    }
+
+    private companion object {
+        const val TYPE_PENDING = 0
+        const val TYPE_WORD = 1
     }
 }

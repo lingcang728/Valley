@@ -47,7 +47,6 @@ class InsightsTab(
     private val reqSeq = AtomicLong(0)
     private var scope = "all"
     private lateinit var pageView: LinearLayout
-    private lateinit var setupBox: LinearLayout
     private lateinit var streakTag: TextView
     private lateinit var bodyBox: LinearLayout
 
@@ -90,8 +89,6 @@ class InsightsTab(
             addView(seg)
         }
         page.addView(header)
-        setupBox = UiKit.column(activity)
-        page.addView(setupBox)
         bodyBox = UiKit.column(activity)
         page.addView(bodyBox, UiKit.wide(activity, top = 12))
 
@@ -104,8 +101,9 @@ class InsightsTab(
         }
     }
 
+    /** 洞察页不挂载配置引导横幅，把看板空间全部留给数据。 */
     fun refreshSetup(model: ModelDownload.Now) {
-        UiKit.populateSetupBanner(activity, setupBox, model, onRestartModel)
+        @Suppress("UNUSED_EXPRESSION") model
     }
 
     fun refreshData() {
@@ -196,46 +194,21 @@ class InsightsTab(
         // 1. 4 张核心数字卡（2×2，等宽数字齐线基线）
         val row1 = UiKit.row(activity).apply {
             addView(
-                kpiCard(
-                    "口述字数",
-                    UiKit.formatCount(totalChars),
-                    if (todayChars > 0) "今日 +${UiKit.formatCount(todayChars)} 字" else "今日暂无记录",
-                    brand = true,
-                ),
+                kpiCard("口述字数", UiKit.formatCount(totalChars), brand = true),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = activity.px(10) },
             )
             addView(
-                kpiCard(
-                    "总口述时长",
-                    styledDuration(totalMs),
-                    if (todayMs > 0) "今日 ${UiKit.formatDuration(todayMs)}" else "山谷历史累计",
-                    brand = false,
-                ),
+                kpiCard("总口述时长", styledDuration(totalMs), brand = false),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f),
             )
         }
         val row2 = UiKit.row(activity).apply {
             addView(
-                kpiCard(
-                    "每分钟字数",
-                    UiKit.formatCount(wpm),
-                    if (avgPerTurn > 0) "均次 ${UiKit.formatCount(avgPerTurn)} 字" else "按录音时长",
-                    brand = false,
-                ),
+                kpiCard("每分钟字数", UiKit.formatCount(wpm), brand = false),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = activity.px(10) },
             )
-            val srcNote = when (scope) {
-                "valley" -> "电脑记录"
-                "phone" -> "手机记录"
-                else -> "山谷全部"
-            }
             addView(
-                kpiCard(
-                    "听写次数",
-                    UiKit.formatCount(totalCount),
-                    if (todayCount > 0) "今日 ${UiKit.formatCount(todayCount)} 次" else srcNote,
-                    brand = false,
-                ),
+                kpiCard("听写次数", UiKit.formatCount(totalCount), brand = false),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f),
             )
         }
@@ -281,20 +254,19 @@ class InsightsTab(
         return sb
     }
 
-    private fun kpiCard(title: String, value: CharSequence, meta: String, brand: Boolean): View =
+    private fun kpiCard(title: String, value: CharSequence, brand: Boolean): View =
         UiKit.card(activity, radiusDp = 18).apply {
-            setPadding(activity.px(15), activity.px(14), activity.px(15), activity.px(14))
-            addView(UiKit.label(activity, title, UiKit.FS_META, R.color.muted, bold = false))
+            setPadding(activity.px(15), activity.px(16), activity.px(15), activity.px(16))
+            addView(UiKit.label(activity, title, UiKit.FS_HINT, R.color.muted, bold = false))
             addView(
                 UiKit.numLabel(activity, "", UiKit.FS_DISPLAY, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 700).apply {
                     text = value
                     gravity = Gravity.CENTER_VERTICAL
                     maxLines = 1
-                    setPadding(0, activity.px(6), 0, activity.px(4))
+                    setPadding(0, activity.px(8), 0, 0)
                 },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
             )
-            addView(UiKit.numLabel(activity, meta, UiKit.FS_META, R.color.faint, weight = 400))
         }
 
     private fun buildHeatmapCard(
@@ -304,52 +276,10 @@ class InsightsTab(
         streakBest: Long,
     ): View {
         val card = UiKit.card(activity, radiusDp = 18).apply {
-            setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
+            setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(16))
         }
-        val top = UiKit.row(activity).apply {
-            addView(UiKit.label(activity, "活跃", UiKit.FS_SECTION, R.color.ink, bold = true))
-            addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(UiKit.numLabel(activity, "近一年 $activeYear 天 · 最长 $streakBest 天", UiKit.FS_META, R.color.muted, weight = 400))
-        }
-        card.addView(top)
-
-        val latest = dayMap.values.filter { it.count > 0 }.maxByOrNull { it.day }
-        val initDetail = if (latest != null) {
-            "${latest.day.replace('-', '/')} · ${UiKit.formatCount(latest.chars)} 字 · ${UiKit.formatCount(latest.count)} 次"
-        } else {
-            "暂无听写记录"
-        }
-        val detail = UiKit.numLabel(activity, initDetail, UiKit.FS_META, R.color.muted, weight = 400).apply {
-            setPadding(0, activity.px(8), 0, 0)
-        }
-
-        val heatmap = HeatmapView(activity, dayMap, todayStr) { dateLabel, rec ->
-            detail.text = if (rec != null && rec.count > 0) {
-                "$dateLabel · ${UiKit.formatCount(rec.chars)} 字 · ${UiKit.formatCount(rec.count)} 次"
-            } else {
-                "$dateLabel · 没有记录"
-            }
-        }
-        val weekAxis = object : View(activity) {
-            private val d = resources.displayMetrics.density
-            private val cellPx = 12f * d
-            private val gapPx = 3f * d
-            private val topPad = 18f * d
-            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                textSize = 11.5f * resources.displayMetrics.scaledDensity
-                color = activity.getColor(R.color.faint)
-            }
-            override fun onMeasure(w: Int, h: Int) {
-                setMeasuredDimension(ceil(20 * d).toInt(), ceil(topPad + 7 * (cellPx + gapPx) + 4 * d).toInt())
-            }
-            override fun onDraw(c: Canvas) {
-                val labels = arrayOf("一", "", "三", "", "五", "", "日")
-                val step = cellPx + gapPx
-                for (r in 0 until 7) {
-                    if (labels[r].isNotEmpty()) c.drawText(labels[r], 0f, topPad + r * step + cellPx * 0.85f, p)
-                }
-            }
-        }
+        card.addView(UiKit.label(activity, "活跃", UiKit.FS_SECTION, R.color.ink, bold = true))
+        val heatmap = HeatmapView(activity, dayMap, todayStr) { _, _ -> }
         val scroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -360,36 +290,7 @@ class InsightsTab(
                 false
             }
         }
-        val heatRow = UiKit.row(activity).apply {
-            gravity = Gravity.TOP
-            addView(weekAxis)
-            addView(scroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
-        card.addView(heatRow, UiKit.wide(activity, top = 10))
-
-        val footer = UiKit.row(activity).apply {
-            setPadding(0, activity.px(8), 0, 0)
-            addView(detail, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(UiKit.label(activity, "少", UiKit.FS_META, R.color.faint))
-            val shades = floatArrayOf(0f, 0.26f, 0.48f, 0.74f, 1f)
-            val base = activity.getColor(R.color.surface_high)
-            val accent = activity.getColor(R.color.accent)
-            for (p in shades) {
-                val box = View(activity).apply {
-                    background = GradientDrawable().apply {
-                        cornerRadius = activity.px(3).toFloat()
-                        setColor(if (p == 0f) base else mix(base, accent, p))
-                    }
-                }
-                addView(box, LinearLayout.LayoutParams(activity.px(10), activity.px(10)).apply {
-                    marginStart = activity.px(3)
-                })
-            }
-            addView(UiKit.label(activity, "多", UiKit.FS_META, R.color.faint).apply {
-                setPadding(activity.px(4), 0, 0, 0)
-            })
-        }
-        card.addView(footer)
+        card.addView(scroll, UiKit.wide(activity, top = 10))
         return card
     }
 
@@ -439,38 +340,14 @@ class InsightsTab(
         }
         card.addView(head)
 
-        val detail = UiKit.numLabel(
-            activity,
-            "近 30 天共活跃 $active 天",
-            UiKit.FS_META,
-            R.color.muted,
-            weight = 400,
-        ).apply { setPadding(0, activity.px(6), 0, 0) }
-
         val values = slots.map { (it.rec?.chars ?: 0L).toDouble() }
         val chart = BarChartView(
             activity,
             values,
             slots.first().shortDate,
             formatMax = { "${UiKit.formatCount(it.toLong())} 字" },
-        ) { idx ->
-            val s = slots[idx]
-            val r = s.rec
-            detail.text = if (r != null && r.chars > 0) {
-                "${s.label} · ${UiKit.formatCount(r.chars)} 字 · ${UiKit.formatCount(r.count)} 次 · ${UiKit.formatDuration(r.ms)}"
-            } else {
-                "${s.label} · 没有记录"
-            }
-        }
+        ) { _ -> }
         card.addView(chart, UiKit.wide(activity, top = 12))
-        card.addView(detail)
-
-        val stats = UiKit.row(activity).apply {
-            addView(miniStat("30 天合计", UiKit.formatCount(sum), brand = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("活跃日均", if (active > 0) UiKit.formatCount(avg) else "—", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("单日峰值", if (peak > 0) UiKit.formatCount(peak) else "—", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
-        card.addView(stats, UiKit.wide(activity, top = 10))
         return card
     }
 
@@ -511,37 +388,13 @@ class InsightsTab(
             return card
         }
 
-        val detail = UiKit.numLabel(
-            activity,
-            "${UiKit.formatCount(totalApiCalls)} 次整理 · 输入 ${UiKit.formatCount(totalPrompt)} / 输出 ${UiKit.formatCount(totalCompletion)} token",
-            UiKit.FS_META,
-            R.color.muted,
-            weight = 400,
-        ).apply { setPadding(0, activity.px(6), 0, 0) }
-
         val chart = BarChartView(
             activity,
             slots.map { it.rec?.cost ?: 0.0 },
             slots.first().shortDate,
             formatMax = { UiKit.formatYuan(it) },
-        ) { idx ->
-            val s = slots[idx]
-            val r = s.rec
-            detail.text = if (r != null && r.apiCalls > 0) {
-                "${s.label} · ${UiKit.formatYuan(r.cost)} · ${UiKit.formatCount(r.apiCalls)} 次 · ${UiKit.formatCount(r.prompt + r.completion)} token"
-            } else {
-                "${s.label} · 没有记录"
-            }
-        }
+        ) { _ -> }
         card.addView(chart, UiKit.wide(activity, top = 12))
-        card.addView(detail)
-
-        val stats = UiKit.row(activity).apply {
-            addView(miniStat("本月", UiKit.formatYuan(monthCost), brand = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("每次平均", UiKit.formatYuan(totalCost / totalApiCalls), brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("缓存命中", if (totalPrompt > 0) "$hitRate%" else "—", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
-        card.addView(stats, UiKit.wide(activity, top = 10))
         return card
     }
 

@@ -83,7 +83,10 @@ object UiKit {
         return n
     }
 
-    /** 麦克风权限、悬浮球、后台保活或模型未就绪时，在页顶展示紧凑引导卡。 */
+    /**
+     * 页顶单行紧凑胶囊提示条（约 44dp 高）：只在「历史」与「设置」页展示，不再渲染 360px 套娃大红卡。
+     * 左侧一句状态，右侧一个动作按钮。
+     */
     fun populateSetupBanner(
         activity: Activity,
         container: LinearLayout,
@@ -92,74 +95,53 @@ object UiKit {
     ) {
         container.removeAllViews()
         val a11y = BallAlert.checkA11yState(activity)
-        val missingRequired = buildList<View> {
-            if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                add(item(activity, "允许使用麦克风", pill(activity, "允许", primary = true) {
-                    activity.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-                }))
-            }
-            when (a11y) {
-                A11yState.DISABLED -> add(item(
-                    activity,
-                    "打开悬浮球无障碍服务",
-                    pill(activity, "去打开", primary = true) { BallAlert.openAccessibilitySettings(activity) },
-                ))
-                A11yState.FAULTED -> {
-                    val sub = if (BallAlert.wasRecentlyKilledBySystem(activity)) {
-                        "已被系统后台清理导致掉线，请在无障碍里先关闭再重开"
-                    } else {
-                        "服务连接已断开，请在无障碍里先关闭再重开"
-                    }
-                    add(item(
-                        activity,
-                        "悬浮球无障碍已掉线",
-                        pill(activity, "去恢复", danger = true) { BallAlert.openAccessibilitySettings(activity) },
-                        subtitle = sub,
-                    ))
-                }
-                A11yState.RUNNING -> Unit
-            }
-            if (model.state != ModelDownload.State.READY) {
-                add(modelRow(activity, model, onRestartModel))
-            }
-        }
-        val needBattery = !BallAlert.isBatteryUnrestricted(activity)
-        val steps = buildList<View> {
-            addAll(missingRequired)
-            if (needBattery) {
-                add(item(
-                    activity,
-                    "允许后台无限制运行",
-                    pill(activity, "去允许", primary = missingRequired.isEmpty()) {
-                        BallAlert.openBatteryWhitelist(activity)
-                    },
-                    subtitle = "防止系统清理导致悬浮球无障碍掉线",
-                ))
-            }
-        }
-        if (steps.isEmpty()) {
+        val micOk = activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val modelOk = model.state == ModelDownload.State.READY
+        val batOk = BallAlert.isBatteryUnrestricted(activity)
+        val missingRequired = (if (micOk) 0 else 1) + (if (a11y == A11yState.RUNNING) 0 else 1) + (if (modelOk) 0 else 1)
+        if (missingRequired == 0 && batOk) {
             container.visibility = View.GONE
             return
         }
+        val p = when {
+            !micOk -> Prompt("还差 1 步完成语音配置", "去设置", true) {
+                activity.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            }
+            a11y == A11yState.FAULTED -> Prompt("悬浮球无障碍已掉线", "去恢复", true) {
+                BallAlert.openAccessibilitySettings(activity)
+            }
+            a11y == A11yState.DISABLED -> Prompt("悬浮球无障碍未开启", "去打开", true) {
+                BallAlert.openAccessibilitySettings(activity)
+            }
+            !modelOk -> Prompt("识别模型未就绪", "去设置", false) { onRestartModel(false) }
+            else -> Prompt("建议允许后台无限制运行", "去允许", false) {
+                BallAlert.openBatteryWhitelist(activity)
+            }
+        }
         container.visibility = View.VISIBLE
-        val box = card(activity, radiusDp = 16)
-        val titleText = when {
-            a11y == A11yState.FAULTED -> "悬浮球无障碍已掉线，当前无法语音输入"
-            missingRequired.isNotEmpty() -> "还差 ${missingRequired.size} 步就可以语音输入"
-            else -> "建议完成保活设置，避免悬浮球掉线"
+        val d = activity.resources.displayMetrics.density
+        val bgColor = activity.getColor(if (p.danger) R.color.danger_soft else R.color.amber_soft)
+        val bar = row(activity).apply {
+            minimumHeight = activity.px(44)
+            setPadding(activity.px(14), activity.px(4), activity.px(6), activity.px(4))
+            background = GradientDrawable().apply {
+                cornerRadius = 22f * d
+                setColor(bgColor)
+            }
+            addView(
+                label(activity, p.status, FS_HINT, if (p.danger) R.color.danger else R.color.amber_ink, bold = true),
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) },
+            )
+            val btn = pill(activity, p.label, primary = !p.danger, danger = p.danger, onClick = p.action).apply {
+                minHeight = activity.px(32)
+                setPadding(activity.px(12), activity.px(2), activity.px(12), activity.px(2))
+            }
+            addView(btn)
         }
-        val titleColor = if (missingRequired.isNotEmpty()) R.color.danger else R.color.amber_ink
-        val head = row(activity).apply {
-            setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
-            addView(label(activity, titleText, FS_HINT, titleColor, bold = true))
-        }
-        box.addView(head)
-        steps.forEachIndexed { idx, step ->
-            if (idx > 0) box.addView(line(activity))
-            box.addView(step)
-        }
-        container.addView(box, wide(activity, top = 10))
+        container.addView(bar, wide(activity, top = 8))
     }
+
+    private class Prompt(val status: String, val label: String, val danger: Boolean, val action: () -> Unit)
 
     fun modelRow(context: Context, model: ModelDownload.Now, onRestart: (Boolean) -> Unit): View = when (model.state) {
         ModelDownload.State.READY -> item(context, "Cohere Transcribe 2.0", tag(context, "已就绪 · 1.6 GB", R.color.accent_soft, R.color.accent_ink_soft))

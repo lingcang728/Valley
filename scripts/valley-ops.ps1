@@ -203,7 +203,8 @@ common_en = {
 }
 
 common_zh = {
-    "精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的"
+    "精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的",
+    "第一", "第二", "现在", "可以", "没有", "沿着", "无视"
 }
 
 issues = []
@@ -223,6 +224,8 @@ def check_entry(src_name, canonical, aliases):
             issues.append(f"[{src_name}] 常见英文普通词误杀风险: {al!r} -> {canonical!r}")
         if al in common_zh:
             issues.append(f"[{src_name}] 常见中文合法词硬替换风险: {al!r} -> {canonical!r}")
+        if re.match(r"^第[零一二三四五六七八九十百千万两0-9]+", al):
+            issues.append(f"[{src_name}] 中文序数词硬替换风险: {al!r} -> {canonical!r}")
         if re.fullmatch(r"[\u4e00-\u9fff]+", al) and len(al) >= 5:
             issues.append(f"[{src_name}] 过长纯中文句段别名: {al!r} -> {canonical!r}")
         prev = alias_map.get(low)
@@ -238,6 +241,20 @@ if words_path.exists():
     ctx_count = sum(1 for c in wf.get("contexts", []) if not c.get("deleted"))
     for item in active_words:
         check_entry("words.json", item.get("canonical", ""), item.get("aliases", []))
+    for s in wf.get("suggestions", []):
+        if s.get("deleted"):
+            continue
+        w = (s.get("wrong") or "").strip()
+        r = (s.get("right") or "").strip()
+        if not w or not r:
+            continue
+        w_han = bool(re.fullmatch(r"[\u4e00-\u9fff]+", w))
+        r_han = bool(re.fullmatch(r"[\u4e00-\u9fff]+", r))
+        r_plain_en = bool(re.fullmatch(r"[a-z]+", r))
+        if w_han and r_han and abs(len(w) - len(r)) >= 2:
+            issues.append(f"SUGGESTION ISSUE: [{s.get('id')}] 纯中文长度差>=2 句段改写噪音: {w!r} -> {r!r}")
+        elif w_han and len(w) >= 4 and r_plain_en:
+            issues.append(f"SUGGESTION ISSUE: [{s.get('id')}] 长中文意译为普通英文词: {w!r} -> {r!r}")
     print(f"DICT AUDIT: words_active={len(active_words)}, contexts={ctx_count}, suggestions={sug_count}, issues={len(issues)}")
 else:
     active_learned = 0

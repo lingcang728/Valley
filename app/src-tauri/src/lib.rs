@@ -40,7 +40,7 @@ use decode::{Decoder, Pending};
 use engine::Style;
 use config::{Mode, Trigger};
 use win::{Focus, Key};
-use valley_text::speech::{decode_piece, Piece};
+use valley_text::speech::{decode_piece, Decoded, Piece};
 
 /// 按住模式下短于这个时长当误触，不识别。
 const MIN_HOLD: Duration = Duration::from_millis(280);
@@ -523,7 +523,7 @@ impl Recording {
         let lead = std::mem::take(&mut self.lead).min(consumed);
         let consumed = consumed - lead;
         match result {
-            Ok(Some(mut piece)) => {
+            Ok(Decoded::Piece(mut piece)) => {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
                 let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, lead > 0));
                 self.last_raw = std::mem::replace(&mut piece.text, seg.raw);
@@ -535,8 +535,8 @@ impl Recording {
                     self.committed_aliased.push(seg.aliased);
                 }
             }
-            Ok(None) => {}
-            Err(_) => {
+            Ok(Decoded::Empty) => {}
+            Ok(Decoded::Deferred) | Err(_) => {
                 self.defer_tail = true;
                 return;
             }
@@ -599,7 +599,7 @@ impl Recording {
             Cut::Audio { samples, rate, lead } => {
                 self.diag_rate = rate;
                 self.lead = lead;
-                self.pending = Some(decoder.submit(samples, rate, ASR_STYLE, [self.id, self.seg_start as u64]));
+                self.pending = Some(decoder.submit(samples, rate, ASR_STYLE, [self.id, self.seg_start as u64], true));
             }
         }
     }
@@ -1234,10 +1234,10 @@ impl Controller {
     fn transcribe_tail(&self, st: &mut Recording, stopped: &mut Stopped, control: &mut Finishing) -> Option<(String, u64)> {
         let app = &self.app;
         let tail = if stopped.tail_16k.is_empty() {
-            Ok(None)
+            Ok(Decoded::Empty)
         } else {
             let samples = std::mem::take(&mut stopped.tail_16k);
-            let pending = self.decoder.submit(samples, 16000, ASR_STYLE, [st.id, st.seg_start as u64]);
+            let pending = self.decoder.submit(samples, 16000, ASR_STYLE, [st.id, st.seg_start as u64], false);
             match control.decode(&pending) {
                 Ok(result) => result,
                 Err(Cancelled) => {
@@ -1248,20 +1248,42 @@ impl Controller {
         };
         let mut asr_ms = 0;
         match tail {
-            Ok(Some(piece)) => {
+            Ok(Decoded::Piece(piece)) => {
                 asr_ms = piece.ms;
                 st.diag_rate = stopped.rate;
                 st.commit_tail(piece, stopped.tail_lead > 0, stopped.total_audio_s);
             }
-            Ok(None) => {}
+            Ok(Decoded::Empty) | Ok(Decoded::Deferred) => {}
             Err(error) => {
                 typeless::allow_paste_for(st.id);
                 let partial = text::join_parts(&st.committed_aliased);
+                if !partial.is_empty() {
+                    let _ = copy_to_clipboard(&partial);
+                    *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
+                    if st.cfg.keep_history && config::get().keep_history {
+                        let meta = serde_json::json!({
+                            "app_rev": env!("VALLEY_GIT_REV"),
+                            "mode": st.cfg.mode,
+                            "tail_error": error,
+                            "partial": true,
+                            "segments": st.diag_segs,
+                            "terms_hit": st.committed_hits,
+                        });
+                        history::save(app.clone(), history::Dictation {
+                            started: st.started,
+                            ms: (stopped.total_audio_s * 1000.0).round() as i64,
+                            mode: st.cfg.mode.as_str().into(),
+                            raw: st.raw_parts.join(""),
+                            draft: partial.clone(),
+                            text: partial.clone(),
+                            meta_json: meta.to_string(),
+                        });
+                    }
+                }
                 let message = if partial.is_empty() {
                     Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
                 } else {
-                    *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
-                    Capsule { state: CapsuleState::Card, text: partial, note: "末段识别失败，以下仅为已识别部分".into() }
+                    Capsule { state: CapsuleState::Card, text: partial, note: "末段识别失败，已复制已识别部分".into() }
                 };
                 let g = show(app, st.target, message);
                 hide_later(app, g, Duration::from_secs(12));
@@ -1932,10 +1954,10 @@ mod pipeline_tests {
     #[test]
     fn overlapped_segment_advances_by_new_samples_and_drops_repeated_words() {
         let mut st = empty_recording();
-        st.commit_segment(Ok(Some(Piece { text: "我们要用最快的思".into(), ms: 1, gain_db: 0. })), 30_000);
+        st.commit_segment(Ok(Decoded::Piece(Piece { text: "我们要用最快的思".into(), ms: 1, gain_db: 0. })), 30_000);
         assert_eq!(st.seg_start, 30_000);
         st.lead = 1_200;
-        st.commit_segment(Ok(Some(Piece { text: "最快的思维，去说出来。".into(), ms: 1, gain_db: 0. })), 20_000);
+        st.commit_segment(Ok(Decoded::Piece(Piece { text: "最快的思维，去说出来。".into(), ms: 1, gain_db: 0. })), 20_000);
         assert_eq!(st.seg_start, 48_800);
         assert_eq!(st.committed_aliased[1], "维，去说出来。");
         assert_eq!(st.lead, 0);
@@ -1948,9 +1970,14 @@ mod pipeline_tests {
     #[test]
     fn live_segment_advances_only_after_success_or_clear_silence() {
         let mut st = empty_recording();
-        st.commit_segment(Ok(Some(Piece { text: "第一句".into(), ms: 10, gain_db: 3. })), 1000);
-        st.commit_segment(Ok(None), 300);
+        st.commit_segment(Ok(Decoded::Piece(Piece { text: "第一句".into(), ms: 10, gain_db: 3. })), 1000);
+        st.commit_segment(Ok(Decoded::Empty), 300);
         assert_eq!(st.seg_start, 1300);
+        // 中途切段遇到「疑似轻声但引擎空输出」仍不推进游标，留到尾段再试。
+        st.commit_segment(Ok(Decoded::Deferred), 400);
+        assert!(st.defer_tail);
+        assert_eq!(st.seg_start, 1300);
+        st.defer_tail = false;
         st.commit_segment(Err("识别超时".into()), 800);
         assert!(st.defer_tail);
         assert_eq!(st.seg_start, 1300);
@@ -1973,9 +2000,29 @@ mod pipeline_tests {
             assert_eq!(calls, 2);
         }
         assert!(decode_piece(&pcm, |_| Err("超时".into())).is_err());
-        assert!(decode_piece(&pcm, |_| Ok((" ".into(), 0))).is_err());
+        // 引擎健康返回空串：停麦尾段一律当无人声（Ok(None)），绝不伪装成引擎报错。
+        assert!(decode_piece(&pcm, |_| Ok((" ".into(), 0))).unwrap().is_none());
         assert!(decode_piece(&[0.0; 3200], |_| panic!("silence")).unwrap().is_none());
         assert_eq!(text::join_parts(&["使用 Claude".into(), "Code".into(), "检查".into()]), "使用 Claude Code检查");
+    }
+
+    #[test]
+    fn quiet_tail_after_committed_speech_is_empty_not_an_error() {
+        // 前段已提交 + 尾段 2 秒只有 -38dB 按键脉冲、识别器返回空串：不报错，前面文字可继续整理交付。
+        let mut st = empty_recording();
+        st.committed_aliased.push("我感觉山谷桌面端体验很好。".into());
+        let mut pcm = vec![0f32; 32000];
+        for (i, s) in pcm.iter_mut().enumerate().skip(16000).take(1600) {
+            *s = (i as f32 * 0.3).sin() * 0.02;
+        }
+        let tail = decode_piece(&pcm, |_| Ok((String::new(), 120)));
+        assert!(tail.is_ok(), "{tail:?}");
+        assert!(tail.unwrap().is_none());
+        let faithful = text::join_parts(&st.committed_aliased);
+        assert_eq!(faithful, "我感觉山谷桌面端体验很好。");
+        // 中途实时切段遇到同样波形仍返回 Deferred，保留尾段重试保护。
+        let live = valley_text::speech::decode_piece_mode(&pcm, true, |_| Ok((String::new(), 120))).unwrap();
+        assert!(matches!(live, Decoded::Deferred), "{live:?}");
     }
 
     fn wav_pcm16k(path: &str) -> Vec<f32> {
@@ -2046,8 +2093,8 @@ mod pipeline_tests {
                 if let audio::Cut::Audio { samples, lead, .. } = cap.take_segment(st.seg_start) {
                     st.lead = lead;
                     let request = [st.id, st.seg_start as u64];
-                    let result = decode_piece(&samples, |p| engine.transcribe(p, style, request));
-                    if let Ok(Some(p)) = &result {
+                    let result = valley_text::speech::decode_piece_mode(&samples, true, |p| engine.transcribe(p, style, request));
+                    if let Ok(Decoded::Piece(p)) = &result {
                         pieces.push(serde_json::json!([p.text, lead > 0]));
                         asr_ms += p.ms;
                     }

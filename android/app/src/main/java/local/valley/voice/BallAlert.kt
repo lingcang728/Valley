@@ -4,6 +4,7 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.AppOpsManager
 import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
@@ -19,6 +20,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 
@@ -71,6 +73,20 @@ object BallAlert {
             ?.isIgnoringBatteryOptimizations(context.packageName) == true
     }.getOrDefault(false)
 
+    /**
+     * ColorOS 应用详情里的「允许完全后台行为」会放行 `RUN_ANY_IN_BACKGROUND` appop；
+     * 不能再拿 24 小时内历史 o-kill 记录当条件，否则用户已经开好后仍会被一直催。
+     */
+    fun isFullBackgroundAllowed(context: Context): Boolean = runCatching {
+        val ops = context.getSystemService(AppOpsManager::class.java) ?: return false
+        // 该 op 的常量在公开 SDK 里是隐藏的，直接使用平台字符串。
+        ops.unsafeCheckOpNoThrow(
+            "android:run_any_in_background",
+            Process.myUid(),
+            context.packageName,
+        ) == AppOpsManager.MODE_ALLOWED
+    }.getOrDefault(false)
+
     fun hasNotificationPermission(context: Context): Boolean =
         context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
@@ -84,8 +100,37 @@ object BallAlert {
         }
     }
 
-    fun openAccessibilitySettings(context: Context) {
+    /**
+     * 尝试直接重新开启山谷的悬浮球无障碍服务（需要系统授予 WRITE_SECURE_SETTINGS，可在本机用 adb 一次性授权）。
+     * 没有权限时返回 false，由调用方回退到系统无障碍设置页。
+     */
+    fun tryEnableAccessibility(context: Context): Boolean = runCatching {
+        val cr = context.contentResolver
+        val comp = ComponentName(context, BallService::class.java).flattenToString()
+        val cur = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        val parts = cur.split(':').filter { it.isNotBlank() }.toMutableList()
+        if (parts.none { it.equals(comp, ignoreCase = true) }) parts.add(comp)
+        Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, parts.joinToString(":"))
+        Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+        true
+    }.getOrDefault(false)
+
+    /** 先尝试自动恢复无障碍；没有权限再打开系统无障碍设置页。 */
+    fun openAccessibilitySettings(context: Context): Boolean {
+        if (tryEnableAccessibility(context)) return true
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }
+        return false
+    }
+
+    /** ColorOS 等系统：标准电池白名单已开仍被强杀时，引导到应用详情开启「完全后台行为 / 自启动」。 */
+    fun openAppDetailsSettings(context: Context) {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}"),
+        ).apply {
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { context.startActivity(intent) }

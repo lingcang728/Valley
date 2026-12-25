@@ -972,6 +972,7 @@ fun switchRow(
     context: Context,
     title: String,
     checked: Boolean,
+    subtitle: String? = null,
     help: (() -> Unit)? = null,
     onChange: (Boolean) -> Unit,
 ): Pair<LinearLayout, Toggle> {
@@ -980,8 +981,15 @@ fun switchRow(
         minimumHeight = context.px(56)
         setPadding(context.px(16), context.px(8), context.px(12), context.px(8))
         background = UiKit.ripple(context)
-        val lbl = UiKit.label(context, title, UiKit.FS_BODY, R.color.ink)
-        addView(lbl, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.px(6) })
+        val left = UiKit.column(context).apply {
+            addView(UiKit.label(context, title, UiKit.FS_BODY, R.color.ink))
+            if (!subtitle.isNullOrEmpty()) {
+                addView(UiKit.label(context, subtitle, UiKit.FS_META, R.color.muted).apply {
+                    setPadding(0, context.px(2), 0, 0)
+                })
+            }
+        }
+        addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.px(6) })
         if (help != null) {
             val helpBtn = UiKit.label(context, "?", UiKit.FS_META, R.color.muted, bold = true).apply {
                 contentDescription = "${title}说明"

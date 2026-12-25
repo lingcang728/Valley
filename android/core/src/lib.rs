@@ -607,6 +607,20 @@ mod bridge {
         reply(&env, val)
     }
 
+    /// 收词面板候选差异对：从原话与成品里提取 1~16 字非标点差异，返回 `[[wrong, right], ...]`。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_suggestPairs(
+        mut env: JNIEnv,
+        _: JClass,
+        raw: JString,
+        polished: JString,
+    ) -> jstring {
+        let raw = string(&mut env, &raw);
+        let polished = string(&mut env, &polished);
+        let pairs = valley_text::learn::suggest_pairs(&raw, &polished);
+        reply(&env, serde_json::json!(pairs))
+    }
+
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_recordCorrection(
         mut env: JNIEnv,

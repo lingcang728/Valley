@@ -28,6 +28,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.EditorInfo
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -47,6 +48,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private lateinit var learner: LearnWatcher
 
     private var ball: BallView? = null
+    private var hidingBall: BallView? = null
+    private var moveAnim: ValueAnimator? = null
     private val ballAt = window(BallView.WINDOW, BallView.WINDOW)
     private var message: View? = null
 
@@ -55,6 +58,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private var lastNote = ""
     private var lastDictError = ""
     private var probeReceiver: BroadcastReceiver? = null
+    private var screenOffReceiver: BroadcastReceiver? = null
+    private val dictationSeq = AtomicLong(0L)
 
     private val settle = Runnable { settleNow() }
     private val hideMessage = Runnable { dismissMessage() }
@@ -80,12 +85,18 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         }
         store.clearLegacyCloudPrefs()
         store.onChange(this, true)
+        val off = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_OFF && phase == Phase.IDLE) {
+                    Core.scheduleShortRest(this@BallService, 30_000L)
+                }
+            }
+        }
+        registerReceiver(off, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
+        screenOffReceiver = off
         SyncManager.syncWatching(applicationContext)
         thread(name = "valley-store-init") {
             Core.ensureStoreSync(this@BallService)
-            if (store.keepModelLoaded && Core.model(this@BallService) != null) {
-                Core.preloadIfIdle(this@BallService)
-            }
         }
         if (BuildConfig.DEBUG) {
             val r = object : BroadcastReceiver() {
@@ -107,6 +118,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             probeReceiver = r
         }
         running = true
+        Log.i(TAG, "onServiceConnected running=true")
         store.a11yEverEnabled = true
         store.a11yDropNotified = false
         BallAlert.clearDroppedAlert(this)
@@ -116,6 +128,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        Log.i(TAG, "onUnbind")
         running = false
         if (::store.isInitialized) {
             store.bumpServiceState()
@@ -136,6 +149,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         SyncManager.stopWatching(applicationContext)
         probeReceiver?.let { runCatching { unregisterReceiver(it) } }
         probeReceiver = null
+        screenOffReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenOffReceiver = null
         if (::store.isInitialized) store.onChange(this, false)
         if (::screen.isInitialized) screen.cancel()
         if (::learner.isInitialized) learner.stop()
@@ -180,13 +195,6 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         if (key == "only_typing") settleSoon()
         if (key == "lan_peer") SyncManager.syncWatching(applicationContext)
         if (key == "learn_auto" && !store.learnAuto && ::learner.isInitialized) learner.stop("开关已关")
-        if (key == "keep_model_loaded") {
-            if (store.keepModelLoaded) {
-                if (phase == Phase.IDLE && Core.model(this) != null) Core.preloadIfIdle(this)
-            } else if (phase == Phase.IDLE) {
-                Core.rest(this)
-            }
-        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -195,7 +203,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         // UI_HIDDEN (20) 只是离开界面，不能当成 RUNNING_CRITICAL (15)。
         val critical = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-        val nonResidentBg = !::store.isInitialized || (!store.keepModelLoaded && level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        val nonResidentBg = !::store.isInitialized || level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
         if (critical || nonResidentBg) {
             Log.i(TAG, "onTrimMemory level=$level releasing model")
             Core.releaseNow()
@@ -218,43 +226,79 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD).also { if (it) w.getBoundsInScreen(keyboard) }
         } && keyboard.height() > px(80)
         val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        // 智能随键盘驻留：键盘弹出取消释放倒计时并预热；键盘收起且空闲时确保 3 分钟倒计时在跑。
+        if (phase == Phase.IDLE) {
+            if (typing) Core.preloadIfIdle(this) else Core.ensureRest(this)
+        }
         val show = !locked && (typing || !store.onlyWhileTyping || phase != Phase.IDLE)
         if (!show) {
-            ball?.let { wm.removeView(it) }
-            ball = null
+            val b = ball ?: return
+            if (hidingBall === b) return
+            hidingBall = b
+            moveAnim?.cancel()
+            b.disappear {
+                if (ball === b) {
+                    runCatching { wm.removeView(b) }
+                    ball = null
+                }
+                if (hidingBall === b) hidingBall = null
+            }
             return
         }
-        if (typing && phase == Phase.IDLE && ball == null) Core.preloadIfIdle(this)
         val screen = wm.maximumWindowMetrics.bounds
         val half = px(BallView.WINDOW) / 2
         var cy = (screen.height() * store.ballY).toInt()
         // 别压在键盘上。键盘收起后按记住的位置回去。
         if (typing) cy = minOf(cy, keyboard.top - half - px(6))
-        val oldX = ballAt.x
-        val oldY = ballAt.y
-        ballAt.y = cy.coerceIn(px(48), screen.height() - px(120)) - half
-        ballAt.x = if (store.ballRight) screen.width() - half * 2 else 0
+        val targetY = cy.coerceIn(px(48), screen.height() - px(120)) - half
+        val targetX = if (store.ballRight) screen.width() - half * 2 else 0
         val b = ball
         if (b == null) {
+            ballAt.x = targetX
+            ballAt.y = targetY
             ball = BallView(this, this).also {
                 it.right = store.ballRight
                 wm.addView(it, ballAt)
                 if (phase == Phase.WORKING) it.show(BallView.State.WORKING)
                 if (phase == Phase.RECORDING) it.show(BallView.State.LISTENING)
+                it.appearIn()
             }
-        } else if (b.isAttachedToWindow && (oldX != ballAt.x || oldY != ballAt.y || b.right != store.ballRight)) {
-            b.right = store.ballRight
-            wm.updateViewLayout(b, ballAt)
+        } else {
+            if (hidingBall === b) hidingBall = null
+            b.appearIn()
+            if (b.right != store.ballRight) b.right = store.ballRight
+            if (ballAt.x != targetX || ballAt.y != targetY) animateBallTo(targetX, targetY, b)
+        }
+    }
+
+    /** 键盘顶起/落下时平滑过渡，不再瞬移。 */
+    private fun animateBallTo(tx: Int, ty: Int, b: BallView) {
+        moveAnim?.cancel()
+        val sx = ballAt.x
+        val sy = ballAt.y
+        if (sx == tx && sy == ty) return
+        moveAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 190
+            interpolator = Ease.out
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                ballAt.x = (sx + (tx - sx) * t).toInt()
+                ballAt.y = (sy + (ty - sy) * t).toInt()
+                if (ball === b && b.isAttachedToWindow) runCatching { wm.updateViewLayout(b, ballAt) }
+            }
+            start()
         }
     }
 
     override fun dragBy(dx: Int, dy: Int) {
+        moveAnim?.cancel()
         ballAt.x += dx
         ballAt.y += dy
         ball?.let { wm.updateViewLayout(it, ballAt) }
     }
 
     override fun dragEnd() {
+        moveAnim?.cancel()
         val screen = wm.maximumWindowMetrics.bounds
         val size = px(BallView.WINDOW)
         val right = ballAt.x + size / 2 > screen.width() / 2
@@ -283,6 +327,28 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         }
     }
 
+    /** 录音中或整理中长按悬浮球 0.45 秒：取消本次口述，整理结果不再上屏也不写历史。 */
+    override fun cancel() {
+        when (phase) {
+            Phase.RECORDING -> {
+                dictationSeq.incrementAndGet()
+                mic.stop()
+                screen.cancel()
+                Core.cancel()
+                close()
+                say("已取消")
+            }
+            Phase.WORKING -> {
+                dictationSeq.incrementAndGet()
+                screen.cancel()
+                Core.cancel()
+                close()
+                say("已取消")
+            }
+            Phase.IDLE -> {}
+        }
+    }
+
     override fun level(): Float = mic.level
 
     private fun begin() {
@@ -292,6 +358,12 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         }
         dismissMessage()
         learner.stop("开始新录音")
+        dictationSeq.incrementAndGet()
+        // 先立刻切到录音态给出手感反馈，麦克风初始化放到后台线程，第一次点球不再卡顿。
+        phase = Phase.RECORDING
+        recordingStartedAt = System.currentTimeMillis()
+        keepScreenOn(true)
+        ball?.show(BallView.State.LISTENING)
         Core.warm(this) { err ->
             if (err != lastDictError) {
                 lastDictError = err
@@ -299,18 +371,21 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             }
         }
         Core.start()
-        if (!mic.start()) {
-            Core.cancel()
-            say("麦克风打不开")
-            return
-        }
         if (store.deep && store.readScreen && store.hasApiKey) {
             screen.start { store.apiKey.isNotBlank() }
         }
-        phase = Phase.RECORDING
-        recordingStartedAt = System.currentTimeMillis()
-        keepScreenOn(true)
-        ball?.show(BallView.State.LISTENING)
+        thread(name = "valley-mic-start") {
+            val ok = mic.start()
+            if (!ok) {
+                main.post {
+                    if (phase == Phase.RECORDING) {
+                        Core.cancel()
+                        close()
+                        say("麦克风打不开")
+                    }
+                }
+            }
+        }
     }
 
     /** 说长段话时手不碰屏幕，别让系统熄屏。 */
@@ -323,6 +398,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private fun done() {
         if (phase != Phase.RECORDING) return
         phase = Phase.WORKING
+        val mySeq = dictationSeq.get()
         val tStopTap = SystemClock.elapsedRealtime()
         val silenced = mic.silenced
         ball?.show(BallView.State.WORKING)
@@ -352,6 +428,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
             // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞 commitText。
             main.post {
+                // 已被长按取消：后台结果直接丢弃，绝不上屏、绝不写历史。
+                if (dictationSeq.get() != mySeq) return@post
                 close()
                 val commitDispatchMs = SystemClock.elapsedRealtime() - tStopTap
                 when {
@@ -551,6 +629,10 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             "com.google.android.googlequicksearchbox",
             "com.deepseek.chat",
             "com.larus.doubaom",
+            "com.anthropic.claude",
+            "com.moonshot.kimichat",
+            "ai.perplexity.app.android",
+            "com.manus.im.app",
         )
         private val CHAT = setOf(
             "com.tencent.mm",
@@ -558,6 +640,10 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             "org.telegram.messenger",
             "com.alibaba.android.rimet",
             "com.ss.android.lark",
+            "com.discord",
+            "com.whatsapp",
+            "com.xingin.xhs",
+            "tv.danmaku.bili",
         )
 
         private fun styleFor(app: String?): String = when (app) {

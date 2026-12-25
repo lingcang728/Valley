@@ -139,6 +139,7 @@ fn is_cjk(c: char) -> bool {
 
 /// 仅做中英标点规范化（供云端整理返回后调用，不再二次执行删语气词/去口吃，避免误删模型保住的正文）。
 /// 紧挨着中文的 , ? ! : ; 改成全角，并去掉它后面多余的空格；英文和数字之间的不动（「3,000」「v2.1」「Hello, world」）。
+/// 最后统一补齐汉字与英文/数字之间的半角空格（见 `normalize_spacing`）。
 pub fn normalize_punct(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -168,10 +169,53 @@ pub fn normalize_punct(s: &str) -> String {
         }
         i += 1;
     }
+    normalize_spacing(&out)
+}
+
+/// 确定性补齐「汉字 ↔ ASCII 字母/数字」之间的单个半角空格（0ms、0 token、100% 不漏）：
+/// - 汉字紧邻 ASCII 字母或数字、或反过来，插一个空格（「山谷Valley」→「山谷 Valley」「2万行」→「2 万行」）；
+/// - 数字后的 `%` / `‰` / `°C` 紧邻汉字时，单位与汉字之间插空格（「50%左右」→「50% 左右」，「50%」内部不动）；
+/// - 全角中文标点与英文/数字之间不加空格；ASCII 与 ASCII 之间绝不动（`Qwen3-ASR`、`v2.1`、`3,000`）；
+/// - 同一非空白 token 含 `/` 或 `\\`（路径、URL）时整段跳过，绝不拆开中文路径与网址。
+pub fn normalize_spacing(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        if token.contains('/') || token.contains('\\') {
+            out.push_str(token);
+        } else {
+            let chars: Vec<char> = token.chars().collect();
+            for (i, &c) in chars.iter().enumerate() {
+                out.push(c);
+                let Some(&next) = chars.get(i + 1) else { continue };
+                let prev = if i > 0 { chars.get(i - 1).copied() } else { None };
+                let han_ascii = (is_han(c) && next.is_ascii_alphanumeric())
+                    || (c.is_ascii_alphanumeric() && is_han(next));
+                let unit_han = matches!(c, '%' | '‰') && is_han(next)
+                    || (c == 'C' && prev == Some('°') && is_han(next));
+                if han_ascii || unit_han {
+                    out.push(' ');
+                }
+            }
+        }
+        token.clear();
+    };
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            flush(&mut token, &mut out);
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    flush(&mut token, &mut out);
     out
 }
 
-/// 识别原文的确定性规范化：口头语 → 口吃式重复 → 口述文件名 → 中文旁半角标点转全角。
+/// 识别原文的确定性规范化：口头语 → 口吃式重复 → 口述文件名 → 中文旁半角标点转全角 → 中英/数字补空格。
 pub fn normalize(s: &str) -> String {
     let s = spoken_dots(&drop_stutter(&drop_fillers(s)));
     normalize_punct(&s)
@@ -204,8 +248,8 @@ mod tests {
         assert_eq!(normalize("我们研究研究再说，谢谢谢谢"), "我们研究研究再说，谢谢谢谢");
         assert_eq!(normalize("一个一个来，一步一步走"), "一个一个来，一步一步走");
         assert_eq!(normalize("是是是，看看哈哈"), "是是是，看看哈哈");
-        assert_eq!(normalize("帮我完成这个plan点md里未完成的内容"), "帮我完成这个plan.md里未完成的内容");
-        assert_eq!(normalize("补一个 agents 点 md，打开github点com"), "补一个 agents.md，打开github.com");
+        assert_eq!(normalize("帮我完成这个plan点md里未完成的内容"), "帮我完成这个 plan.md 里未完成的内容");
+        assert_eq!(normalize("补一个 agents 点 md，打开github点com"), "补一个 agents.md，打开 github.com");
         assert_eq!(normalize("一点五倍，三点开会"), "一点五倍，三点开会");
         assert_eq!(normalize("我希望你能，我希望你能帮我优化"), "我希望你能帮我优化");
         // 回归锁死：绝不误删合法短句、实义「嗯」与正常同字相连。
@@ -220,6 +264,21 @@ mod tests {
         assert_eq!(normalize("早就就位，成就就是这样，其他他人不管。"), "早就就位，成就就是这样，其他他人不管。");
         assert_eq!(normalize("我我觉得没问题"), "我觉得没问题");
         assert_eq!(super::normalize_punct("嗯, 我现在在家?"), "嗯，我现在在家？");
+    }
+
+    #[test]
+    fn spacing_between_han_and_ascii() {
+        let n = super::normalize_spacing;
+        assert_eq!(n("我这个山谷Valley移动端的所有错误"), "我这个山谷 Valley 移动端的所有错误");
+        assert_eq!(n("如果不分层，就是一个英伟达模型厂和usage的关系。"), "如果不分层，就是一个英伟达模型厂和 usage 的关系。");
+        assert_eq!(n("我的prompt有62 tokens，PR我看过了（SGLang）。"), "我的 prompt 有 62 tokens，PR 我看过了（SGLang）。");
+        assert_eq!(n("用Qwen3-ASR的识别，吞吐提升了50%左右，2万行代码。"), "用 Qwen3-ASR 的识别，吞吐提升了 50% 左右，2 万行代码。");
+        assert_eq!(n("打开 C:\\Users\\15pro\\MyProject\\山谷Valley\\app 看看 plan.md 的内容"), "打开 C:\\Users\\15pro\\MyProject\\山谷Valley\\app 看看 plan.md 的内容");
+        assert_eq!(n("访问 file:///c:/Users/15pro/山谷Valley 看看"), "访问 file:///c:/Users/15pro/山谷Valley 看看");
+        assert_eq!(n("Valley移动端 usage的 2万行 5月8号 2K屏"), "Valley 移动端 usage 的 2 万行 5 月 8 号 2K 屏");
+        assert_eq!(n("温度30°C左右，占比50‰以上"), "温度 30°C 左右，占比 50‰ 以上");
+        assert_eq!(n("版本 v2.1、3,000 人、run.sh、KV Cache 原样保留"), "版本 v2.1、3,000 人、run.sh、KV Cache 原样保留");
+        assert_eq!(super::normalize("我这个山谷Valley移动端"), "我这个山谷 Valley 移动端");
     }
 }
 

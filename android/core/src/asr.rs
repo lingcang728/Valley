@@ -4,7 +4,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use valley_text::speech::collapse_asr_loops;
 
@@ -185,22 +185,31 @@ fn unpin_all_cores() {
     set_cpu_affinity(&all);
 }
 
-/// 将识别线程绑定到最高频大核簇（ggml 子线程池自动继承），避免 M=1 解码漂移到低频核。
+/// 最高频大核列表只读一次 sysfs 并缓存；之后每次推理前微秒级重绑，修复退后台后内核 cpuset 洗掉亲和性、
+/// 回到前台却永久锁死在 4 颗小核（cpu0-3）的问题。
 #[cfg(target_os = "android")]
-fn pin_big_cores(n: usize) {
-    let mut freqs = Vec::new();
-    for cpu in 0..32usize {
-        let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            if let Ok(f) = raw.trim().parse::<u64>() {
-                if f > 0 {
-                    freqs.push((cpu, f));
+fn big_cores(n: usize) -> &'static [usize] {
+    static BIG_CORES: OnceLock<Vec<usize>> = OnceLock::new();
+    BIG_CORES.get_or_init(|| {
+        let mut freqs = Vec::new();
+        for cpu in 0..32usize {
+            let p = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                if let Ok(f) = raw.trim().parse::<u64>() {
+                    if f > 0 {
+                        freqs.push((cpu, f));
+                    }
                 }
             }
         }
-    }
-    let picked = pick_top_freq_cpus(freqs, n);
-    set_cpu_affinity(&picked);
+        pick_top_freq_cpus(freqs, n)
+    })
+}
+
+/// 将识别线程绑定到最高频大核簇（ggml 子线程池自动继承），避免 M=1 解码漂移到低频核。
+#[cfg(target_os = "android")]
+fn pin_big_cores(n: usize) {
+    set_cpu_affinity(big_cores(n));
 }
 
 pub struct Asr {
@@ -290,6 +299,9 @@ impl Asr {
     }
 
     pub fn transcribe(&mut self, pcm: &[f32]) -> Result<String, String> {
+        // 进程从后台回到前台后内核可能已把亲和性洗回小核，每次推理前重新绑回最高频大核（微秒级）。
+        #[cfg(target_os = "android")]
+        pin_big_cores(THREADS as usize);
         unsafe {
             let mut rp: RunParams = std::mem::zeroed();
             transcribe_run_params_init(&mut rp);

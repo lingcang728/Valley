@@ -39,11 +39,6 @@ class Store(context: Context) {
         get() = prefs.getBoolean("only_typing", true)
         set(v) = prefs.edit().putBoolean("only_typing", v).apply()
 
-    /** 识别模型常驻内存（默认开，手机随时开口秒出字；仅系统内存极紧时自动让出，关闭则空闲 10 分钟释放）。 */
-    var keepModelLoaded: Boolean
-        get() = prefs.getBoolean("keep_model_loaded", true)
-        set(v) = prefs.edit().putBoolean("keep_model_loaded", v).apply()
-
     /** 这台手机的持久化设备编号（同步用，首次生成后不变）。 */
     val deviceId: String
         get() {

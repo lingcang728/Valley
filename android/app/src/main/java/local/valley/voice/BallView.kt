@@ -1,5 +1,7 @@
 package local.valley.voice
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
@@ -28,6 +30,7 @@ import kotlin.math.sin
 class BallView(context: Context, private val on: Callbacks) : FrameLayout(context) {
     interface Callbacks {
         fun tap()
+        fun cancel()
         fun level(): Float
         fun dragBy(dx: Int, dy: Int)
         fun dragEnd()
@@ -53,6 +56,16 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
 
     private var state = State.IDLE
 
+    /** 录音中/整理中长按 0.45 秒触发震动并取消本次口述；外观仍是同一个圆球。 */
+    private var longPressTriggered = false
+    private val longPressRunnable = Runnable {
+        if (!dragging && (state == State.LISTENING || state == State.WORKING)) {
+            longPressTriggered = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            on.cancel()
+        }
+    }
+
     /** 声音条和字各自的显隐，切换时交叉淡入淡出。 */
     private var listen = 0f
     private var work = 0f
@@ -61,6 +74,11 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
     /** 0 是正常，1 是完全歇着。 */
     private var rest = 0f
     private var restAnim: ValueAnimator? = null
+
+    /** 出现/消失用缩放+淡入淡出，避免键盘弹起时突然蹦出来。 */
+    private var appear = 0f
+    private var appearAnim: ValueAnimator? = null
+    private var hidePending = false
     private val goRest = Runnable { if (state == State.IDLE) animateRest(1f) }
 
     private var tick = 0f
@@ -129,6 +147,46 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         wake()
     }
 
+    /** 平滑出现；如果正在消失会立刻取消隐藏并回弹到完整大小。 */
+    fun appearIn() {
+        hidePending = false
+        appearAnim?.cancel()
+        if (appear >= 0.999f) return
+        appearAnim = ValueAnimator.ofFloat(appear, 1f).apply {
+            duration = 190
+            interpolator = Ease.out
+            addUpdateListener {
+                appear = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    /** 平滑缩回并淡出，结束后回调以便移除窗口。 */
+    fun disappear(onEnd: () -> Unit) {
+        if (hidePending) return
+        hidePending = true
+        appearAnim?.cancel()
+        appearAnim = ValueAnimator.ofFloat(appear, 0f).apply {
+            duration = 130
+            interpolator = Ease.out
+            addUpdateListener {
+                appear = it.animatedValue as Float
+                invalidate()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (hidePending) {
+                        hidePending = false
+                        onEnd()
+                    }
+                }
+            })
+            start()
+        }
+    }
+
     /** 字写进去了：小球上打个勾。 */
     fun done() {
         ticking = true
@@ -186,8 +244,14 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
                 sentX = 0
                 sentY = 0
                 dragging = false
+                longPressTriggered = false
+                removeCallbacks(longPressRunnable)
+                if (state == State.LISTENING || state == State.WORKING) {
+                    postDelayed(longPressRunnable, 450L)
+                }
             }
             MotionEvent.ACTION_MOVE -> if (dragging || hypot(dx, dy) > slop) {
+                if (!dragging) removeCallbacks(longPressRunnable)
                 dragging = true
                 // 按总位移取整再减去已走的，小数不会越积越偏。
                 val x = dx.roundToInt()
@@ -197,9 +261,14 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
                 sentY = y
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPressRunnable)
+                val longPressed = longPressTriggered
+                longPressTriggered = false
                 val dragged = dragging
                 dragging = false
-                if (dragged) on.dragEnd() else if (e.actionMasked == MotionEvent.ACTION_UP) performClick()
+                if (!longPressed) {
+                    if (dragged) on.dragEnd() else if (e.actionMasked == MotionEvent.ACTION_UP) performClick()
+                }
                 wake()
             }
         }
@@ -220,10 +289,11 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         val moving = step(dt, now / 1000.0)
 
         val r = BALL_R * d
-        val alpha = 1f - 0.45f * rest
+        val alpha = (1f - 0.45f * rest) * appear
+        val scale = (0.72f + 0.28f * appear) * (1f - 0.2f * rest)
         c.save()
         c.translate(width / 2f + rest * 10 * d * if (right) 1 else -1, height / 2f)
-        c.scale(1f - 0.2f * rest, 1f - 0.2f * rest)
+        c.scale(scale, scale)
         disc.alpha = (255 * alpha).toInt()
         rim.alpha = disc.alpha
         c.drawCircle(0f, 0f, r, disc)

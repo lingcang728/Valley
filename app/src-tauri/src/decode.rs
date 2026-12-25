@@ -1,9 +1,9 @@
 //! 只有这个线程持有识别引擎。每个请求有自己的回信通道，放弃接收就不会串到下次口述。
 use super::{
-    audio, decode_piece,
+    audio,
     engine::{Engine, Style},
-    Piece,
 };
+use valley_text::speech::{decode_piece_mode, Decoded};
 use crossbeam_channel as mpsc;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,13 +11,14 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub(super) type Outcome = Result<Option<Piece>, String>;
+pub(super) type Outcome = Result<Decoded, String>;
 
 struct Job {
     request: [u64; 2],
     style: Style,
     samples: Vec<f32>,
     rate: u32,
+    live: bool,
     reply: mpsc::Sender<Outcome>,
     cancelled: Arc<AtomicBool>,
 }
@@ -59,7 +60,7 @@ impl Decoder {
                     if job.cancelled.load(Ordering::Acquire) {
                         continue;
                     }
-                    let result = run(job.samples, job.rate, &job.cancelled, |pcm| {
+                    let result = run(job.samples, job.rate, job.live, &job.cancelled, |pcm| {
                         if engine.is_none() {
                             engine = Some(Engine::spawn()?);
                         }
@@ -79,7 +80,7 @@ impl Decoder {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub fn submit(&self, samples: Vec<f32>, rate: u32, style: Style, request: [u64; 2]) -> Pending {
+    pub fn submit(&self, samples: Vec<f32>, rate: u32, style: Style, request: [u64; 2], live: bool) -> Pending {
         let (reply, rx) = mpsc::bounded(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = Pending {
@@ -93,6 +94,7 @@ impl Decoder {
             style,
             samples,
             rate,
+            live,
             reply,
             cancelled,
         });
@@ -103,6 +105,7 @@ impl Decoder {
 fn run(
     samples: Vec<f32>,
     rate: u32,
+    live: bool,
     cancelled: &AtomicBool,
     mut transcribe: impl FnMut(&[f32]) -> Result<(String, u64), String>,
 ) -> Outcome {
@@ -111,7 +114,7 @@ fn run(
     } else {
         audio::resample(&samples, rate)
     };
-    decode_piece(&pcm, |input| {
+    decode_piece_mode(&pcm, live, |input| {
         if cancelled.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
@@ -131,11 +134,11 @@ mod tests {
             ready: Arc::new(AtomicBool::new(true)),
         };
         let pcm = (0..16000).map(|i| (i as f32 * 0.12).sin() * 0.03).collect();
-        let old = decoder.submit(pcm, 16000, Style::Clean, [1, 0]);
+        let old = decoder.submit(pcm, 16000, Style::Clean, [1, 0], false);
         let old_job = rx.recv().unwrap();
-        let next = decoder.submit(vec![0.; 1600], 16000, Style::Clean, [2, 0]);
+        let next = decoder.submit(vec![0.; 1600], 16000, Style::Clean, [2, 0], false);
         let mut handle = Some(old);
-        let result = run(old_job.samples, old_job.rate, &old_job.cancelled, |_| {
+        let result = run(old_job.samples, old_job.rate, old_job.live, &old_job.cancelled, |_| {
             drop(handle.take().expect("must not retry after cancellation"));
             Ok((String::new(), 5))
         });
@@ -143,7 +146,7 @@ mod tests {
         assert!(old_job.reply.send(result).is_err());
         let new_job = rx.recv().unwrap();
         assert!(!new_job.cancelled.load(Ordering::Acquire));
-        new_job.reply.send(Ok(None)).ok().unwrap();
-        assert!(matches!(next.rx.recv(), Ok(Ok(None))));
+        new_job.reply.send(Ok(Decoded::Empty)).ok().unwrap();
+        assert!(matches!(next.rx.recv(), Ok(Ok(Decoded::Empty))));
     }
 }

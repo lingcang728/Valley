@@ -111,10 +111,46 @@ fn is_cn_stopword(s: &str) -> bool {
     )
 }
 
-/// 2–3 字母全大写缩写（如 FID、PTH）改词风险极高，绝不自动写入全局硬替换。
-fn is_short_allcaps_acronym(s: &str) -> bool {
+/// 2–3 位大写代号/字母数字代号（如 FID、PTH、D1、M5、V3）改词风险极高，绝不自动写入全局硬替换。
+fn is_short_code_token(s: &str) -> bool {
     let n = s.len();
-    (2..=3).contains(&n) && s.bytes().all(|b| b.is_ascii_uppercase())
+    (2..=3).contains(&n)
+        && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// 中文序数词（第一、第二、第1、第一年、第一次、第一个）与常见数词/数量短语（一两、两个、三个）。
+/// 这类词是日常高频表达，被听成任何别的东西都不能学成全局替换。
+fn is_cn_ordinal_or_quantifier(s: &str) -> bool {
+    let t = s.trim();
+    let chars: Vec<char> = t.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let is_num = |c: char| matches!(c, '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千' | '万' | '两') || c.is_ascii_digit();
+    let is_quant = |c: char| matches!(
+        c,
+        '个' | '次' | '年' | '天' | '月' | '日' | '点' | '条' | '位' | '名' | '种' | '样' | '步' | '批'
+            | '段' | '章' | '页' | '句' | '张' | '只' | '件' | '台' | '辆' | '本' | '套' | '份' | '层'
+            | '级' | '倍' | '成' | '周' | '秒' | '分' | '时' | '岁' | '元' | '块' | '米' | '号' | '届'
+            | '版' | '轮' | '遍' | '趟' | '回' | '下'
+    );
+    if chars[0] == '第' && chars.len() >= 2 && is_num(chars[1]) {
+        return true;
+    }
+    if chars[0] != '第' && is_num(chars[0]) {
+        if chars.iter().all(|&c| is_num(c)) {
+            return true;
+        }
+        if chars.len() >= 2 && chars.len() <= 4 {
+            let num_then_quant = chars[1..].iter().all(|&c| is_num(c) || is_quant(c))
+                && chars[1..].iter().any(|&c| is_quant(c));
+            if num_then_quant {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +253,43 @@ fn is_latin_gap(slice: &[char]) -> bool {
 
 pub fn corrections(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Vec<Edit> {
     corrections_why(pasted, prefix, suffix, after).unwrap_or_default()
+}
+
+/// 从「识别原话 → 整理成品」里抽取 1~16 字的非标点差异对（返回 `(wrong, right)`），供手机「收词」面板做一键候选芯片。
+/// 不设过滤阈值，只剔除纯标点/超长/相同项，避免把整句改写推荐给用户。
+pub fn suggest_pairs(raw: &str, polished: &str) -> Vec<(String, String)> {
+    let p: Vec<char> = raw.chars().collect();
+    let r: Vec<char> = polished.chars().collect();
+    if p.is_empty() || r.is_empty() || raw == polished {
+        return Vec::new();
+    }
+    let mut spans = lcs_diff_spans(&p, &r);
+    for s in &mut spans {
+        expand_latin_boundary(s, &p, &r);
+    }
+    let bad = |w: &str| {
+        w.chars().count() > 16
+            || !w.chars().any(char::is_alphanumeric)
+            || w.contains(['\n', '\r', '\t', '。', '，', '！', '？', '、', '；', '：', ',', '!', '?', ';', ':', '"', '\'', '“', '”', '‘', '’', '（', '）', '(', ')', '【', '】', '[', ']', '—', '…', '·'])
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for sp in spans {
+        if sp.p0 == sp.p1 || sp.r0 == sp.r1 {
+            continue;
+        }
+        let wrong = p[sp.p0..sp.p1].iter().collect::<String>().trim().to_owned();
+        let right = r[sp.r0..sp.r1].iter().collect::<String>().trim().to_owned();
+        if wrong.is_empty() || right.is_empty() || wrong == right || bad(&wrong) || bad(&right) {
+            continue;
+        }
+        if !out.iter().any(|(w, x)| w == &wrong && x == &right) {
+            out.push((wrong, right));
+        }
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
 }
 
 pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) -> Result<Vec<Edit>, &'static str> {
@@ -334,6 +407,7 @@ pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) ->
                 || word_added_or_removed(&wrong, &right)
                 || is_cn_stopword(&wrong)
                 || is_cn_stopword(&right)
+                || is_cn_ordinal_or_quantifier(&wrong)
             {
                 return None;
             }
@@ -350,19 +424,20 @@ pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) ->
             }
             if is_num_or_time_only(&wrong)
                 || crate::dict::is_common_english_word(&wrong)
-                || is_short_allcaps_acronym(&wrong)
+                || is_short_code_token(&wrong)
+                || is_short_code_token(&right)
             {
                 auto = false;
             }
             let han_only = |w: &str| w.chars().any(is_han) && !w.chars().any(|c| c.is_ascii_alphabetic());
             let ascii_only = |w: &str| w.chars().any(|c| c.is_ascii_alphabetic()) && !w.chars().any(is_han);
-            // 纯中文、两边字数差 2 个以上（「报了个诊断 → 误杀」）多半是改意思而不是听错，进待确认。
+            // 纯中文、两边字数差 2 个以上（「无视 → 重启断掉」「报了个诊断 → 误杀」）多半是改意思而不是听错，直接丢弃。
             if han_only(&wrong) && han_only(&right) && wrong.chars().count().abs_diff(right.chars().count()) >= 2 {
-                auto = false;
+                return None;
             }
-            // 较长纯中文词改写成纯英文单词（如「评测指标 → benchmark」「一代一代的 → Intelligent」）常见于意译/换措辞，不自动硬替换，进待确认。
+            // 较长纯中文词改写成纯英文单词（如「评测指标 → benchmark」「一代一代的 → Intelligent」）常见于意译/换措辞，直接丢弃。
             if han_only(&wrong) && wrong.chars().count() >= 4 && ascii_only(&right) && !right.contains(' ') {
-                auto = false;
+                return None;
             }
             Some(Edit { wrong, right, auto })
         })
@@ -424,16 +499,30 @@ mod tests {
         );
         assert!(corrections("发给千问模型", "", "", "发给 Qwen 模型")[0].auto);
         assert!(corrections("调一下精神测试", "", "", "调一下轻声测试")[0].auto);
-        // 历史踩坑的脏词模式：长中文换英文意译、短全大写缩写、常见虚词绝不自动写入全局词典。
-        let bm = corrections("看下这个评测指标如何", "", "", "看下这个benchmark如何");
-        assert_eq!((bm[0].wrong.as_str(), bm[0].right.as_str(), bm[0].auto), ("评测指标", "benchmark", false));
-        let intel = corrections("一代一代的演进", "", "", "Intelligent演进");
-        assert!(!intel[0].auto);
+        // 历史踩坑的脏词模式：长中文换英文意译直接丢弃，短大写/字母数字代号绝不自动写入全局词典。
+        assert!(corrections("看下这个评测指标如何", "", "", "看下这个benchmark如何").is_empty());
+        assert!(corrections("一代一代的演进", "", "", "Intelligent演进").is_empty());
         let fid = corrections("发到 FID 上", "", "", "发到 爱发电 上");
         assert!(!fid[0].auto);
         let pth = corrections("加载 PTH 权重", "", "", "加载 BTH 权重");
         assert!(!pth[0].auto);
+        // 序数词/数量词被听成代号：直接不学（既不自动也不进待确认）。
+        assert!(corrections("就第一个没有问题", "", "", "就 D1 个没有问题").is_empty());
+        assert!(corrections("就第一个没有问题", "", "", "就第1个没有问题").is_empty());
+        let two = corrections("先等两个星期", "", "", "先等 D1 个星期");
+        assert!(two.is_empty(), "{two:?}");
+        // 短代号出现在 right 侧同样不自动硬替换。
+        let d1r = corrections("看一下这个地铁一号线", "", "", "看一下这个 D1 号线");
+        assert!(d1r.iter().all(|e| !e.auto));
         assert!(corrections("然后我们看看这个方案", "", "", "但是我们看看那个方案").is_empty());
+        // 正常词条纠错仍自动学。
+        let valley = corrections("用三股同步一下", "前面已有内容：", "（末尾）", "前面已有内容：用山谷同步一下（末尾）");
+        assert_eq!(valley, vec![Edit { wrong: "三股".into(), right: "山谷".into(), auto: true }]);
+        let cloud = corrections("今天用 cloud code 写完这个模块", "", "", "今天用 Claude Code 写完这个模块");
+        assert_eq!(cloud, vec![Edit { wrong: "cloud code".into(), right: "Claude Code".into(), auto: true }]);
+        // 收词候选：从原话与成品差异中提取非标点短对。
+        let pairs = suggest_pairs("我这个山谷外立移动端", "我这个山谷Valley移动端");
+        assert_eq!(pairs, vec![("外立".to_string(), "Valley".to_string())]);
     }
 
     #[test]

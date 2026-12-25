@@ -35,7 +35,7 @@ SEED = 20261216
 def current_prompt_ver() -> str:
     src = (ROOT / "app" / "src-tauri" / "valley-text" / "src" / "polish.rs").read_text(encoding="utf-8")
     m = re.search(r'pub const DEEP_PROMPT_VER:\s*&str\s*=\s*"([^"]+)"', src)
-    return m.group(1) if m else "deep-v7+cb+screen+py"
+    return m.group(1) if m else "deep-v8+cb+screen+py"
 
 
 def stratum(ms: int) -> str:
