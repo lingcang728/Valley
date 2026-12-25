@@ -69,6 +69,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
 
     override fun onCreate(savedInstanceState: Bundle?) {
         store = Store(this)
+        store.clearLegacyCloudPrefs()
         UiKit.applyThemeMode(this, store.themeMode)
         super.onCreate(savedInstanceState)
         window.setDecorFitsSystemWindows(false)
@@ -174,8 +175,16 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
 
         selectTab(activeTab, initial = true)
 
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        val perms = buildList {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (perms.isNotEmpty()) {
+            requestPermissions(perms.toTypedArray(), 1)
         }
     }
 
@@ -195,7 +204,12 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         syncBackRegistration()
         main.removeCallbacks(watchModel)
         main.post(watchModel)
-        SyncManager.triggerNow(this)
+        // 无障碍服务若在冷启瞬间正在绑定，600ms 后再复查一次，避免闪现假掉线。
+        main.postDelayed({ if (resumed) refreshSetupAll() }, 600L)
+        if (store.paired) {
+            SyncManager.startWatching(applicationContext)
+            SyncManager.triggerNow(this)
+        }
         if (store.keepModelLoaded && model.state == ModelDownload.State.READY) {
             Core.preloadIfIdle(this)
         }
@@ -250,8 +264,9 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             "words_rev" -> {
                 if (activeTab == TAB_DICT) dictTab.refreshData()
             }
-            "sync_rev" -> if (activeTab == TAB_SETTINGS) settingsTab.refreshSyncState()
-            "sync_enabled", "sync_auto", "sync_token", "key" -> settingsTab.refresh(model)
+            "sync_rev", "lan_peer", "lan_last" -> if (activeTab == TAB_SETTINGS) settingsTab.refreshSyncState()
+            "service_rev" -> refreshSetupAll()
+            "key" -> settingsTab.refresh(model)
             "keep_model_loaded" -> settingsTab.refreshRuntimeSoon()
         }
     }

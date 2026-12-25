@@ -89,34 +89,15 @@ class Store(context: Context) {
 
     // 界面与调度只判断是否已保存，真正使用前在后台解密。
     val hasApiKey: Boolean get() = prefs.contains("key")
-    val hasSyncToken: Boolean get() = prefs.contains("sync_token")
 
     var apiKey: String
         get() = prefs.getString("key", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
         set(v) = prefs.edit().putString("key", v.trim().ifEmpty { null }?.let(::seal)).apply()
 
-    /** 云同步总开关与私人令牌（同样使用系统密钥库加密保存，不落明文）。 */
-    var syncEnabled: Boolean
-        get() = prefs.getBoolean("sync_enabled", false)
-        set(v) = prefs.edit().putBoolean("sync_enabled", v).apply()
-
-    /** 是否在听写/改词/切回前台/历史页自动触发同步（总开关关闭时不发任何请求）。 */
-    var syncAuto: Boolean
-        get() = prefs.getBoolean("sync_auto", true)
-        set(v) = prefs.edit().putBoolean("sync_auto", v).apply()
-
     /** 历史卡片手动翻译记住的目标语言代码（首次默认英语）。 */
     var translateLang: String
         get() = prefs.getString("translate_lang", "en").orEmpty().ifBlank { "en" }
         set(v) = prefs.edit().putString("translate_lang", v).apply()
-
-    var syncUrl: String
-        get() = prefs.getString("sync_url", "https://valley.lingcang.page").orEmpty().ifBlank { "https://valley.lingcang.page" }
-        set(v) = prefs.edit().putString("sync_url", v.trim().ifEmpty { "https://valley.lingcang.page" }).apply()
-
-    var syncToken: String
-        get() = prefs.getString("sync_token", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
-        set(v) = prefs.edit().putString("sync_token", v.trim().ifEmpty { null }?.let(::seal)).apply()
 
     val paired: Boolean get() = prefs.contains("lan_peer")
     var lanPeer: String
@@ -127,12 +108,39 @@ class Store(context: Context) {
         get() = prefs.getLong("lan_last", 0L)
         set(value) = prefs.edit().putLong("lan_last", value).apply()
 
+    /** 旧版升级后清理已停用的云同步配置与令牌，完整保留已有配对凭据与全部本地数据。 */
+    fun clearLegacyCloudPrefs() {
+        val keys = listOf("sync_enabled", "sync_auto", "sync_url", "sync_token")
+        if (keys.none { prefs.contains(it) }) return
+        prefs.edit().apply {
+            keys.forEach { remove(it) }
+        }.apply()
+    }
+
     var syncRevision: Long
         get() = prefs.getLong("sync_rev", 0L)
         set(v) = prefs.edit().putLong("sync_rev", v).apply()
 
     fun bumpSync() {
         syncRevision = syncRevision + 1L
+    }
+
+    /** 记录用户曾启用过悬浮球无障碍，用于在系统强杀掉线后主动补发提醒。 */
+    var a11yEverEnabled: Boolean
+        get() = prefs.getBoolean("a11y_ever_enabled", false)
+        set(v) = prefs.edit().putBoolean("a11y_ever_enabled", v).apply()
+
+    /** 本次掉线是否已发过提醒通知（服务重连后自动归零，避免重复打扰）。 */
+    var a11yDropNotified: Boolean
+        get() = prefs.getBoolean("a11y_drop_notified", false)
+        set(v) = prefs.edit().putBoolean("a11y_drop_notified", v).apply()
+
+    var serviceRevision: Long
+        get() = prefs.getLong("service_rev", 0L)
+        set(v) = prefs.edit().putLong("service_rev", v).apply()
+
+    fun bumpServiceState() {
+        serviceRevision = serviceRevision + 1L
     }
 
     fun onChange(listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener, on: Boolean) =

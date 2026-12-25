@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use valley_store::history::{self, HistoryDateBucket, HistoryPage, InsightsSummary, NewEntry};
-use valley_store::sync::{self, SyncConfig, SyncReport, SyncState};
+use valley_store::sync::lan::Replica;
 use valley_store::words::{self, DirtyRow, UndoStatus, UndoWordOp};
 use valley_text::dict::{Dict, WordState, WordsFile};
 
@@ -73,9 +73,8 @@ impl StoreHandle {
         }
     }
 
-    /// 原子写入 `words.json` 并尝试同一事务登记 `sync_outbox`。
-    /// 返回 `(最新 WordsFile, 是否已立即进入同步队列)`；若入队失败，本地改动依然安全保留，
-    /// 下次同步或查询状态时 `sync::reconcile_local_words_outbox` 会自动补传。
+    /// 原子写入 `words.json` 并尝试同一事务登记 `sync_outbox`（用于离线时显示待传条数）。
+    /// 直连同步按全量版本清单比对，即便入队失败也绝不漏传。
     fn commit_words_status(&mut self, next: WordsFile, dirty: &[DirtyRow]) -> Result<(WordsFile, bool), String> {
         words::write_atomic(&self.data_dir, &next)?;
         self.words = next;
@@ -260,26 +259,13 @@ impl StoreHandle {
         Ok(())
     }
 
-    pub fn sync_now(&mut self, endpoint: &str, token: &str) -> Result<SyncReport, String> {
-        let cfg = SyncConfig {
-            endpoint: if endpoint.trim().is_empty() {
-                sync::DEFAULT_ENDPOINT.to_string()
-            } else {
-                endpoint.trim().to_string()
-            },
-            token: token.trim().to_string(),
-            owner_id: self.owner.clone(),
-            device_id: self.device.clone(),
-        };
-        let report = sync::sync_http(&self.data_dir, &cfg)?;
-        if report.words_changed {
-            self.words = words::load_file(&self.data_dir, &self.device, false)?;
+    pub fn lan_pending_count(&self) -> Result<i64, String> {
+        Replica {
+            dir: &self.data_dir,
+            owner: &self.owner,
+            device: &self.device,
         }
-        Ok(report)
-    }
-
-    pub fn sync_state(&self) -> Result<SyncState, String> {
-        sync::read_state(&self.data_dir, &self.owner, &self.device)
+        .pending_count()
     }
 }
 
@@ -336,6 +322,7 @@ mod tests {
         assert_eq!(st2, UndoStatus::Reverted);
         let kept = handle.words.words.iter().find(|w| w.id == "noaliasword").unwrap();
         assert!(!kept.deleted && kept.aliases.is_empty());
+        assert!(handle.lan_pending_count().unwrap() >= 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

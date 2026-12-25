@@ -154,14 +154,6 @@ export function App() {
   const [theme, setTheme] = useTheme()
   const themeWrapRef = useRef<HTMLDivElement | null>(null)
 
-  useEffect(() => {
-    if (!isTauri()) return
-    const trigger = () => { void invoke('sync_trigger').catch(() => {}) }
-    trigger()
-    window.addEventListener('focus', trigger)
-    return () => window.removeEventListener('focus', trigger)
-  }, [])
-
   const go = (next: Page) => {
     if (next === page) return
     setPage(next)

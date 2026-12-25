@@ -73,10 +73,7 @@ object UiKit {
     }
 
     fun isAccessibilityEnabled(context: Context): Boolean =
-        Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-            .orEmpty()
-            .split(':')
-            .any { it.startsWith("${context.packageName}/") }
+        BallAlert.checkA11yState(context) == A11yState.RUNNING
 
     fun missingStepCount(context: Context, model: ModelDownload.Now): Int {
         var n = 0
@@ -86,7 +83,7 @@ object UiKit {
         return n
     }
 
-    /** 麦克风权限、悬浮球或模型未就绪时，在页顶展示紧凑引导卡。 */
+    /** 麦克风权限、悬浮球、后台保活或模型未就绪时，在页顶展示紧凑引导卡。 */
     fun populateSetupBanner(
         activity: Activity,
         container: LinearLayout,
@@ -94,19 +91,50 @@ object UiKit {
         onRestartModel: (Boolean) -> Unit,
     ) {
         container.removeAllViews()
-        val steps = buildList<View> {
+        val a11y = BallAlert.checkA11yState(activity)
+        val missingRequired = buildList<View> {
             if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 add(item(activity, "允许使用麦克风", pill(activity, "允许", primary = true) {
                     activity.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
                 }))
             }
-            if (!isAccessibilityEnabled(activity)) {
-                add(item(activity, "打开悬浮球无障碍服务", pill(activity, "去打开", primary = true) {
-                    activity.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                }))
+            when (a11y) {
+                A11yState.DISABLED -> add(item(
+                    activity,
+                    "打开悬浮球无障碍服务",
+                    pill(activity, "去打开", primary = true) { BallAlert.openAccessibilitySettings(activity) },
+                ))
+                A11yState.FAULTED -> {
+                    val sub = if (BallAlert.wasRecentlyKilledBySystem(activity)) {
+                        "已被系统后台清理导致掉线，请在无障碍里先关闭再重开"
+                    } else {
+                        "服务连接已断开，请在无障碍里先关闭再重开"
+                    }
+                    add(item(
+                        activity,
+                        "悬浮球无障碍已掉线",
+                        pill(activity, "去恢复", danger = true) { BallAlert.openAccessibilitySettings(activity) },
+                        subtitle = sub,
+                    ))
+                }
+                A11yState.RUNNING -> Unit
             }
             if (model.state != ModelDownload.State.READY) {
                 add(modelRow(activity, model, onRestartModel))
+            }
+        }
+        val needBattery = !BallAlert.isBatteryUnrestricted(activity)
+        val steps = buildList<View> {
+            addAll(missingRequired)
+            if (needBattery) {
+                add(item(
+                    activity,
+                    "允许后台无限制运行",
+                    pill(activity, "去允许", primary = missingRequired.isEmpty()) {
+                        BallAlert.openBatteryWhitelist(activity)
+                    },
+                    subtitle = "防止系统清理导致悬浮球无障碍掉线",
+                ))
             }
         }
         if (steps.isEmpty()) {
@@ -115,9 +143,15 @@ object UiKit {
         }
         container.visibility = View.VISIBLE
         val box = card(activity, radiusDp = 16)
+        val titleText = when {
+            a11y == A11yState.FAULTED -> "悬浮球无障碍已掉线，当前无法语音输入"
+            missingRequired.isNotEmpty() -> "还差 ${missingRequired.size} 步就可以语音输入"
+            else -> "建议完成保活设置，避免悬浮球掉线"
+        }
+        val titleColor = if (missingRequired.isNotEmpty()) R.color.danger else R.color.amber_ink
         val head = row(activity).apply {
             setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
-            addView(label(activity, "还差 ${steps.size} 步就可以语音输入", FS_HINT, R.color.danger, bold = true))
+            addView(label(activity, titleText, FS_HINT, titleColor, bold = true))
         }
         box.addView(head)
         steps.forEachIndexed { idx, step ->

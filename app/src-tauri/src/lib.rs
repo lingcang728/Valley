@@ -18,7 +18,6 @@ mod perf;
 pub mod polish;
 mod shake;
 mod lan;
-pub mod sync;
 #[cfg(windows)]
 pub mod typeless;
 pub use valley_text::{pipeline, text};
@@ -1699,7 +1698,6 @@ fn capsule_done(app: AppHandle) {
 }
 
 fn open_settings(app: &AppHandle) {
-    sync::trigger_now();
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
@@ -1739,9 +1737,6 @@ pub fn run() {
             lan::lan_pair,
             lan::lan_cancel,
             lan::lan_forget,
-            sync::sync_status,
-            sync::sync_trigger,
-            sync::sync_now,
             get_app_info,
             set_diagnostic,
             get_config,
@@ -1789,7 +1784,6 @@ pub fn run() {
             dict::init();
             let cfg = config::get();
             history::start(handle.clone());
-            sync::start(handle.clone());
             lan::start(handle.clone());
             if std::env::args_os().nth(1).is_some_and(|v| v == "--pair-phone") {
                 let _ = lan::export_pair(&handle);

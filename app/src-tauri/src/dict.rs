@@ -1,7 +1,7 @@
 //! 个人词典与纠错学习存储（桌面端薄封装，核心数据模型与持久化复用 `valley-store::words`）：
 //! - 统一存储为数据目录下的 `words.json`（词条 + 语境提示组 + 待确认建议）。
 //! - 首次启动若 `words.json` 不存在，自动从旧三文件 `dictionary-v2.json` / `learned.json` / `vocab.json` 迁移，旧文件原样留作备份。
-//! - 任何增删改均原子写盘、立即重建内存匹配器（免重启），并登记 `sync_outbox` 供跨设备同步。
+//! - 任何增删改均原子写盘并立即重建内存匹配器（免重启），局域网直连自动按版本同步。
 
 use std::collections::VecDeque;
 use std::sync::{OnceLock, RwLock};
@@ -64,15 +64,11 @@ impl State {
         }
     }
 
-    fn commit(&mut self, next: WordsFile, dirty: &[valley_store::words::DirtyRow]) -> Result<(), String> {
+    fn commit(&mut self, next: WordsFile, _dirty: &[valley_store::words::DirtyRow]) -> Result<(), String> {
         self.ensure_loaded()?;
         valley_store::words::write_atomic(&crate::config::dir(), &next)?;
         self.file = next;
         self.rebuild();
-        if !dirty.is_empty() {
-            crate::history::enqueue_outbox(dirty);
-            crate::sync::trigger_after(std::time::Duration::from_secs(2));
-        }
         Ok(())
     }
 }
@@ -123,17 +119,6 @@ pub(crate) fn exchange_lan(
         st.rebuild();
     }
     Ok(result)
-}
-
-/// 云同步拉取更新 `words.json` 后调用，免重启热重建词典匹配器。
-#[allow(dead_code)]
-pub fn reload_from_disk() -> Result<WordsFile, String> {
-    let mut st = cell().write().unwrap();
-    let file = valley_store::words::load_file(&crate::config::dir(), &device_id(), false)?;
-    st.file = file.clone();
-    st.load_error = None;
-    st.rebuild();
-    Ok(file)
 }
 
 pub fn with<R>(f: impl FnOnce(&Dict) -> R) -> R {

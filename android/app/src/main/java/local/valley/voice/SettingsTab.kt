@@ -38,12 +38,12 @@ class SettingsTab(
     private lateinit var setupBox: LinearLayout
     private lateinit var readyTag: TextView
     private lateinit var keyState: TextView
-    private lateinit var tokenState: TextView
-    private lateinit var syncStatusView: TextView
-    private lateinit var syncNowBtn: TextView
     private lateinit var lanStatus: TextView
     private lateinit var pairButton: TextView
     private lateinit var localSync: TextView
+    private lateinit var a11yStateView: TextView
+    private lateinit var batteryStateView: TextView
+    private lateinit var notifStateView: TextView
     val scanner = PairScanner(activity, io) { qr ->
         val host = qr.getJSONArray("hosts").getString(0)
         BottomSheet.showConfirm(
@@ -52,19 +52,24 @@ class SettingsTab(
             "配对并同步", danger = false,
         ) {
             lanStatus.text = "正在连接电脑…"
-            SyncManager.pair(activity, qr) { result ->
+            lanStatus.setTextColor(activity.getColor(R.color.muted))
+            SyncManager.pair(activity, qr) { outcome ->
                 if (!activity.isDestroyed) {
                     refreshSyncState()
-                    result.onFailure { e ->
-                        BottomSheet.showHelp(activity, "直连失败",
-                            if (e is IllegalStateException) e.message.orEmpty() else "请确认两端处于同一 Wi-Fi，并重新生成配对码。")
+                    if (outcome !is LanOutcome.Success) {
+                        val msg = when (outcome) {
+                            LanOutcome.NoWifi, LanOutcome.PcOffline -> "请确认手机与电脑连接同一 Wi-Fi，电脑上的山谷正在运行，并重新生成配对码。"
+                            is LanOutcome.PinMismatch -> "电脑身份校验未通过，请重新扫码。"
+                            is LanOutcome.Failed -> outcome.message
+                            LanOutcome.Unpaired -> "配对码已失效，请重新生成配对码。"
+                            is LanOutcome.Success -> ""
+                        }
+                        BottomSheet.showHelp(activity, "未能完成配对", msg)
                     }
                 }
             }
         }
     }
-    private lateinit var syncToggle: Toggle
-    private lateinit var syncAutoToggle: Toggle
     private lateinit var modelBox: LinearLayout
     private lateinit var runtimeStateView: TextView
     private lateinit var runtimeActionView: TextView
@@ -128,7 +133,7 @@ class SettingsTab(
                     BottomSheet.showHelp(
                         activity,
                         "整理时参考屏幕文字",
-                        "仅在「整理」模式下于后台读取当前窗口可见文字与光标上下文，用于辅助纠正专名和同音词。\n\n密码框不读；包含密码、密钥、验证码或链接的行会自动过滤；屏幕原文只在内存中临时使用，绝不写盘、不进历史也不上传云同步。",
+                        "仅在「整理」模式下于后台读取当前窗口可见文字与光标上下文，用于辅助纠正专名和同音词。\n\n密码框不读；包含密码、密钥、验证码或链接的行会自动过滤；屏幕原文只在内存中临时使用，绝不写盘、不进历史也不会同步到电脑。",
                     )
                 },
             ) { store.readScreen = it }
@@ -149,11 +154,12 @@ class SettingsTab(
             addView(learnRow)
         })
 
-        // 2. 云同步
+        // 2. 电脑直连
         page.addView(sectionLabel("电脑直连"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
-            lanStatus = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted).apply {
+            lanStatus = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 400).apply {
                 setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
+                setLineSpacing(0f, 1.3f)
             }
             addView(lanStatus)
             val actions = UiKit.row(activity).apply {
@@ -161,20 +167,31 @@ class SettingsTab(
             }
             pairButton = UiKit.pill(activity, "扫码配对") {
                 if (!store.paired) scanner.show() else {
-                    BottomSheet.showConfirm(activity, "解除电脑配对？", "仅移除本机连接凭据。保留两端历史、词典和云端队列。", "解除配对") {
-                        store.lanPeer = ""
-                        store.lanLast = 0
+                    BottomSheet.showConfirm(activity, "解除电脑配对？", "仅移除本机连接凭据，保留两端全部历史与词典。", "解除配对") {
+                        SyncManager.unpair(activity)
                         refreshSyncState()
                     }
                 }
             }.apply { minHeight = activity.px(44) }
             localSync = UiKit.pill(activity, "立即同步", primary = true) {
                 localSync.isEnabled = false
-                SyncManager.triggerNow(activity, manual = true) { result ->
+                lanStatus.text = "正在同步…"
+                lanStatus.setTextColor(activity.getColor(R.color.muted))
+                SyncManager.triggerNow(activity, manual = true) { outcome ->
                     if (!activity.isDestroyed) {
                         refreshSyncState()
-                        if (result.isFailure && store.lanLast == 0L) {
-                            BottomSheet.showHelp(activity, "电脑暂时未连接", "请确认已连接同一 Wi-Fi，电脑上的山谷正在运行。电脑网络地址变化后可重新配对。")
+                        when (outcome) {
+                            LanOutcome.Unpaired -> BottomSheet.showHelp(
+                                activity,
+                                "电脑端已解除配对",
+                                "请先点「解除配对」，再扫描电脑山谷的新二维码重新配对。",
+                            )
+                            is LanOutcome.PinMismatch -> BottomSheet.showHelp(
+                                activity,
+                                "电脑身份不匹配",
+                                "当前设备证书指纹与已配对电脑不一致，已拒绝连接。",
+                            )
+                            else -> Unit
                         }
                     }
                 }
@@ -182,83 +199,49 @@ class SettingsTab(
             actions.addView(pairButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             actions.addView(localSync, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(10) })
             addView(actions)
-            refreshLan()
-        })
-
-        page.addView(sectionLabel("云同步"), UiKit.wide(activity, top = 16, bottom = 6))
-        page.addView(UiKit.card(activity).apply {
-            val (masterRow, mToggle) = switchRow(
-                activity,
-                "开启云同步",
-                store.syncEnabled,
-                help = {
-                    BottomSheet.showHelp(
-                        activity,
-                        "私人云同步",
-                        "只同步山谷历史记录、删除墓碑与个人词典；绝不上传麦克风录音、API Key、模型或本地设置。关闭总开关后不会发出任何同步请求。",
-                    )
-                },
-            ) { on ->
-                store.syncEnabled = on
-                if (on) SyncManager.clearAuthError()
-                refreshSyncState()
-                if (on && store.syncAuto && store.hasSyncToken) {
-                    SyncManager.triggerNow(activity, manual = false)
-                }
-            }
-            syncToggle = mToggle
-            addView(masterRow)
-            addView(UiKit.line(activity))
-
-            val (autoRow, aToggle) = switchRow(activity, "自动同步", store.syncAuto) { on ->
-                store.syncAuto = on
-                refreshSyncState()
-                if (on && store.syncEnabled && store.hasSyncToken) {
-                    SyncManager.triggerNow(activity, manual = false)
-                }
-            }
-            syncAutoToggle = aToggle
-            addView(autoRow)
-            addView(UiKit.line(activity))
-
-            tokenState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(activity, "同步令牌", tokenState).apply {
-                background = UiKit.ripple(activity)
-                setOnClickListener { openSyncTokenSheet() }
-            })
-            addView(UiKit.line(activity))
-            syncNowBtn = UiKit.pill(activity, "立即同步", primary = true) {
-                if (!store.syncEnabled) {
-                    syncStatusView.text = "请先开启云同步"
-                    syncStatusView.setTextColor(activity.getColor(R.color.danger))
-                    return@pill
-                }
-                if (!store.hasSyncToken) {
-                    syncStatusView.text = "请先填写同步令牌"
-                    syncStatusView.setTextColor(activity.getColor(R.color.danger))
-                    return@pill
-                }
-                syncNowBtn.isEnabled = false
-                syncStatusView.text = "正在同步…"
-                syncStatusView.setTextColor(activity.getColor(R.color.muted))
-                SyncManager.triggerNow(activity, manual = true, cloudOnly = true) {
-                    syncNowBtn.isEnabled = true
-                    refreshSyncState()
-                }
-            }
-            val statusRow = UiKit.row(activity).apply {
-                minimumHeight = activity.px(56)
-                setPadding(activity.px(16), activity.px(10), activity.px(14), activity.px(10))
-                syncStatusView = UiKit.numLabel(activity, "未同步", UiKit.FS_HINT, R.color.muted, weight = 400)
-                addView(syncStatusView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(10) })
-                addView(syncNowBtn)
-            }
-            addView(statusRow)
+            renderLanStatus(pending = 0L)
         })
 
         // 3. 悬浮球与外观
         page.addView(sectionLabel("悬浮球与外观"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
+            a11yStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
+            addView(UiKit.item(activity, "悬浮球无障碍服务", a11yStateView).apply {
+                background = UiKit.ripple(activity)
+                setOnClickListener { BallAlert.openAccessibilitySettings(activity) }
+            })
+            addView(UiKit.line(activity))
+            batteryStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
+            addView(UiKit.item(
+                activity,
+                "后台无限制运行",
+                batteryStateView,
+                subtitle = "防止系统清理导致悬浮球掉线",
+            ).apply {
+                background = UiKit.ripple(activity)
+                setOnClickListener { BallAlert.openBatteryWhitelist(activity) }
+            })
+            addView(UiKit.line(activity))
+            notifStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
+            addView(UiKit.item(
+                activity,
+                "无障碍掉线提醒",
+                notifStateView,
+                subtitle = "服务被系统断开时发通知提醒",
+            ).apply {
+                background = UiKit.ripple(activity)
+                setOnClickListener {
+                    if (!BallAlert.hasNotificationPermission(activity)) {
+                        activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), BallAlert.REQ_NOTIFICATIONS)
+                    } else {
+                        val intent = android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                        }
+                        runCatching { activity.startActivity(intent) }
+                    }
+                }
+            })
+            addView(UiKit.line(activity))
             val (onlyRow, _) = switchRow(activity, "打字时才出现悬浮球", store.onlyWhileTyping) {
                 store.onlyWhileTyping = it
             }
@@ -326,9 +309,26 @@ class SettingsTab(
         )
 
         keyState.text = if (!store.hasApiKey) "未填  ›" else "已保存  ›"
-        tokenState.text = if (!store.hasSyncToken) "未填  ›" else "已保存  ›"
-        syncToggle.setChecked(store.syncEnabled)
-        syncAutoToggle.setChecked(store.syncAuto)
+        when (BallAlert.checkA11yState(activity)) {
+            A11yState.RUNNING -> {
+                a11yStateView.text = "运行中  ›"
+                a11yStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
+            }
+            A11yState.FAULTED -> {
+                a11yStateView.text = "已掉线，去恢复  ›"
+                a11yStateView.setTextColor(activity.getColor(R.color.danger))
+            }
+            A11yState.DISABLED -> {
+                a11yStateView.text = "未开启  ›"
+                a11yStateView.setTextColor(activity.getColor(R.color.danger))
+            }
+        }
+        val batOk = BallAlert.isBatteryUnrestricted(activity)
+        batteryStateView.text = if (batOk) "已允许  ›" else "去允许  ›"
+        batteryStateView.setTextColor(activity.getColor(if (batOk) R.color.accent_ink_soft else R.color.amber_ink))
+        val notifOk = BallAlert.hasNotificationPermission(activity)
+        notifStateView.text = if (notifOk) "已开启  ›" else "去开启  ›"
+        notifStateView.setTextColor(activity.getColor(if (notifOk) R.color.accent_ink_soft else R.color.muted))
 
         modelBox.removeAllViews()
         modelBox.addView(UiKit.modelRow(activity, model, onRestartModel))
@@ -486,67 +486,49 @@ class SettingsTab(
         }
     }
 
-    private val refreshAfterQuota = Runnable {
-        if (!activity.isDestroyed) refreshSyncState()
-    }
-
-    private fun refreshLan() {
+    private fun renderLanStatus(pending: Long) {
         val paired = store.paired
         val last = store.lanLast
         pairButton.text = if (paired) "解除配对" else "扫码配对"
         localSync.visibility = if (paired) View.VISIBLE else View.GONE
         localSync.isEnabled = !SyncManager.syncing
-        lanStatus.text = when {
-            !paired -> "同一 Wi-Fi 下与电脑直接同步历史和词典"
-            last > 0L -> "上次直连 " + SimpleDateFormat("M月d日 HH:mm:ss", Locale.CHINA).format(Date(last))
-            store.syncEnabled -> "电脑已配对 · 直连不可用时走云端"
-            else -> "电脑已配对 · 等待直连"
+        val fmtLast = if (last > 0L) {
+            "上次同步 " + SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(last))
+        } else {
+            ""
         }
+        val pendingPart = if (pending > 0L) "待传 $pending 条" else ""
+
+        val (text, isErr) = when {
+            !paired -> "同一 Wi-Fi 下与电脑自动同步历史和词典" to false
+            SyncManager.syncing -> "正在与电脑同步…" to false
+            SyncManager.status == LanStatus.UNPAIRED_BY_PC -> "电脑端已解除配对，请重新扫码" to true
+            SyncManager.status == LanStatus.PIN_MISMATCH -> "检测到电脑身份不匹配，已拒绝连接" to true
+            SyncManager.status == LanStatus.SYNCED -> {
+                val parts = listOf(fmtLast.ifEmpty { "已连接电脑" }, pendingPart).filter { it.isNotEmpty() }
+                parts.joinToString(" · ") to false
+            }
+            else -> {
+                // 不在家或电脑未开机属于正常状态，平和显示等待、上次同步时间与待传数量。
+                val parts = listOf("等待回到家里的网络", fmtLast, pendingPart).filter { it.isNotEmpty() }
+                parts.joinToString(" · ") to false
+            }
+        }
+        lanStatus.text = text
+        lanStatus.setTextColor(activity.getColor(if (isErr) R.color.danger else R.color.muted))
     }
 
     fun refreshSyncState() {
-        refreshLan()
+        if (!store.paired) {
+            renderLanStatus(pending = 0L)
+            return
+        }
         io.execute {
             Core.ensureStoreSync(activity)
-            val raw = runCatching { Core.syncState() }.getOrDefault("{}")
-            val o = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
-            val lastAt = o.optLong("last_sync_at", 0L)
-            val lastErr = o.optString("last_error")
-            val pending = o.optLong("pending", 0L)
-            val retryAt = o.optLong("retry_at")
+            val raw = runCatching { Core.lanPendingCount() }.getOrDefault("{}")
+            val pending = runCatching { JSONObject(raw).optLong("pending", 0L) }.getOrDefault(0L)
             activity.runOnUiThread {
-                val waiting = store.syncEnabled && retryAt > System.currentTimeMillis()
-                val (text, isErr) = when {
-                    SyncManager.syncing -> "正在同步…" to false
-                    !store.syncEnabled -> "云同步已关闭" to false
-                    !store.hasSyncToken -> "请先填写同步令牌" to true
-                    SyncManager.authFailed -> "令牌不对，请更新同步令牌后重试" to true
-                    waiting -> {
-                        val time = SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(retryAt))
-                        val action = if (store.syncAuto) "后自动续传" else "后可手动同步"
-                        "今日额度已用完 · 待传 $pending 条\n$time$action" to false
-                    }
-                    lastErr.isNotEmpty() -> {
-                        val extra = if (pending > 0) " · 待传 $pending 条" else ""
-                        "$lastErr$extra" to true
-                    }
-                    lastAt > 0L -> {
-                        val fmt = SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(lastAt))
-                        val extra = if (pending > 0) " · 待传 $pending 条" else ""
-                        val modeNote = if (!store.syncAuto) "（仅手动）" else ""
-                        "上次同步 $fmt$extra$modeNote" to false
-                    }
-                    else -> "尚未同步${if (pending > 0) " · 待传 $pending 条" else ""}" to false
-                }
-                syncStatusView.text = text
-                syncStatusView.setTextColor(activity.getColor(if (isErr) R.color.danger else R.color.muted))
-                syncNowBtn.isEnabled = !SyncManager.syncing && !waiting
-                syncNowBtn.text = if (waiting) "等待恢复" else "立即同步"
-                syncNowBtn.alpha = if (waiting) 0.55f else 1f
-                syncStatusView.removeCallbacks(refreshAfterQuota)
-                if (waiting && syncStatusView.isAttachedToWindow) {
-                    syncStatusView.postDelayed(refreshAfterQuota, (retryAt - System.currentTimeMillis()).coerceAtLeast(1L))
-                }
+                if (!activity.isDestroyed) renderLanStatus(pending)
             }
         }
     }
@@ -669,58 +651,5 @@ class SettingsTab(
         if (k.isBlank()) return "未填写"
         if (k.length <= 8) return "已保存（****）"
         return "${k.take(5)}••••${k.takeLast(4)}"
-    }
-
-    private fun openSyncTokenSheet() {
-        BottomSheet(activity, "同步令牌") { sheet, body ->
-            body.addView(
-                UiKit.label(activity, "令牌通过系统密钥库加密保存，只用于你的私人同步服务。", UiKit.FS_META, R.color.muted),
-                UiKit.wide(activity, bottom = 12),
-            )
-            val input = EditText(activity).apply {
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                hint = if (!store.hasSyncToken) "输入云同步私人令牌" else "已加密保存，输入新的会替换"
-                textSize = UiKit.FS_BODY
-                setTextColor(activity.getColor(R.color.ink))
-                setHintTextColor(activity.getColor(R.color.faint))
-                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
-                setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
-                isSingleLine = true
-            }
-            body.addView(input, UiKit.wide(activity, bottom = 14))
-            val errView = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
-                visibility = View.GONE
-            }
-            body.addView(errView, UiKit.wide(activity, bottom = 8))
-
-            body.addView(
-                UiKit.row(activity).apply {
-                    if (store.hasSyncToken) {
-                        addView(UiKit.pill(activity, "清空", danger = true) {
-                            store.syncToken = ""
-                            SyncManager.clearAuthError()
-                            tokenState.text = "未填  ›"
-                            refreshSyncState()
-                            sheet.dismiss()
-                        })
-                    }
-                    addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                    addView(UiKit.pill(activity, "保存", primary = true) {
-                        val value = input.text.toString().trim()
-                        if (value.isEmpty()) {
-                            errView.text = "请输入同步令牌"
-                            errView.visibility = View.VISIBLE
-                            return@pill
-                        }
-                        store.syncToken = value
-                        SyncManager.clearAuthError()
-                        tokenState.text = "已保存  ›"
-                        if (store.syncEnabled) SyncManager.triggerNow(activity, manual = true)
-                        refreshSyncState()
-                        sheet.dismiss()
-                    })
-                },
-            )
-        }.show()
     }
 }

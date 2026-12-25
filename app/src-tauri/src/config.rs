@@ -132,10 +132,6 @@ pub struct Config {
     pub api_base: String,
     pub api_key: String,
     pub api_model: String,
-    /// 个人云同步（Cloudflare Worker + D1，默认关，不传 DeepSeek Key 与 Typeless 历史）。
-    pub sync_enabled: bool,
-    pub sync_url: String,
-    pub sync_token: String,
     /// 识别运行库目录和模型文件，空着就用 runtime 里的默认值（见 engine::default_paths）。换模型或挪了运行库时填绝对路径，不用重新编译。
     pub asr_runtime: String,
     pub asr_model: String,
@@ -165,9 +161,6 @@ impl Default for Config {
             api_base: "https://api.deepseek.com".into(),
             api_key: String::new(),
             api_model: "deepseek-flash".into(),
-            sync_enabled: false,
-            sync_url: valley_store::sync::DEFAULT_ENDPOINT.into(),
-            sync_token: String::new(),
             asr_runtime: String::new(),
             asr_model: String::new(),
             owner_id: String::new(),

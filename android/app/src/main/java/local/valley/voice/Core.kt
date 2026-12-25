@@ -46,11 +46,10 @@ object Core {
     external fun saveContextGroup(id: String, triggersJson: String, termsJson: String): String
     external fun deleteContextGroup(id: String): String
 
-    // 云同步 JNI
-    external fun syncNow(endpoint: String, token: String): String
-    external fun syncState(): String
+    // 局域网直连同步 JNI
     external fun lanOffer(manifest: String): String
-    external fun lanFinish(delta: String): String
+    external fun lanFinish(delta: String, ack: String): String
+    external fun lanPendingCount(): String
 
     // DeepSeek 连通测速与历史卡片单条翻译 JNI（不占 STORE/DICT 锁）
     external fun testApi(base: String, key: String, model: String): String

@@ -20,15 +20,6 @@ fn open(path: &Path) -> Result<Connection> {
     valley_store::history::open(path, &owner, &device, true)
 }
 
-pub(crate) fn enqueue_outbox(rows: &[valley_store::words::DirtyRow]) {
-    if rows.is_empty() {
-        return;
-    }
-    if let Ok(mut db) = database() {
-        let _ = valley_store::history::enqueue_outbox_batch(&mut db, rows);
-    }
-}
-
 fn database() -> Result<Connection> {
     open(&config::dir().join("history.sqlite3"))
 }
@@ -177,7 +168,7 @@ fn insert(db: &mut Connection, mut item: Dictation) -> Result<()> {
         },
         &owner,
         &device,
-        true,
+        false,
     )?;
     Ok(())
 }
@@ -185,12 +176,8 @@ fn insert(db: &mut Connection, mut item: Dictation) -> Result<()> {
 pub(super) fn save(app: AppHandle, item: Dictation) {
     std::thread::spawn(move || {
         let result = database().and_then(|mut db| insert(&mut db, item));
-        let ok = result.is_ok();
         *SAVE_ERROR.lock().unwrap() = result.err().map(|e| format!("山谷记录保存失败 · {e}"));
         let _ = app.emit("history-changed", ());
-        if ok {
-            crate::sync::trigger_after(Duration::from_secs(2));
-        }
     });
 }
 
@@ -974,15 +961,11 @@ pub async fn history_download(app: AppHandle, id: String) -> std::result::Result
 
 fn remove(db: &mut Connection, id: &str) -> Result<()> {
     let (owner, device) = config::identity();
-    valley_store::history::delete_entry(db, id, &owner, &device, true)?;
+    valley_store::history::delete_entry(db, id, &owner, &device, false)?;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn history_delete(id: String) -> std::result::Result<(), String> {
-    let res = work(move || remove(&mut database()?, &id)).await;
-    if res.is_ok() {
-        crate::sync::trigger_after(Duration::from_secs(2));
-    }
-    res
+    work(move || remove(&mut database()?, &id)).await
 }

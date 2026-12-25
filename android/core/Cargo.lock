@@ -975,7 +975,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "ureq",
  "valley-text",
 ]
 

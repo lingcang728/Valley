@@ -78,10 +78,11 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
                 if (undo != null) 6000 else 4000,
             )
         }
+        store.clearLegacyCloudPrefs()
         store.onChange(this, true)
+        SyncManager.syncWatching(applicationContext)
         thread(name = "valley-store-init") {
             Core.ensureStoreSync(this@BallService)
-            SyncManager.restoreRetry(applicationContext)
             if (store.keepModelLoaded && Core.model(this@BallService) != null) {
                 Core.preloadIfIdle(this@BallService)
             }
@@ -106,11 +107,33 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             probeReceiver = r
         }
         running = true
+        store.a11yEverEnabled = true
+        store.a11yDropNotified = false
+        BallAlert.clearDroppedAlert(this)
+        BallAlert.scheduleWatchdog(this)
+        store.bumpServiceState()
         settleNow()
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        running = false
+        if (::store.isInitialized) {
+            store.bumpServiceState()
+            if (store.a11yEverEnabled && !store.a11yDropNotified) {
+                store.a11yDropNotified = true
+                BallAlert.notifyDropped(
+                    this,
+                    "无障碍服务已断开，悬浮球暂时无法出现，点此重新开启。",
+                )
+            }
+        }
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         running = false
+        if (::store.isInitialized) store.bumpServiceState()
+        SyncManager.stopWatching(applicationContext)
         probeReceiver?.let { runCatching { unregisterReceiver(it) } }
         probeReceiver = null
         if (::store.isInitialized) store.onChange(this, false)
@@ -155,6 +178,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
         if (key == "only_typing") settleSoon()
+        if (key == "lan_peer") SyncManager.syncWatching(applicationContext)
         if (key == "learn_auto" && !store.learnAuto && ::learner.isInitialized) learner.stop("开关已关")
         if (key == "keep_model_loaded") {
             if (store.keepModelLoaded) {

@@ -498,44 +498,7 @@ mod bridge {
         reply_res(&env, res)
     }
 
-    // ------------------------------------------------------------------ 云同步 JNI
-
-    #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_syncNow(
-        mut env: JNIEnv,
-        _: JClass,
-        endpoint: JString,
-        token: JString,
-    ) -> jstring {
-        let endpoint = string(&mut env, &endpoint);
-        let token = string(&mut env, &token);
-        // 先取路径和身份立刻释放 STORE 锁，绝不让网络请求阻塞录音落库和页面读写。
-        let info = with_store(|s| Ok((s.data_dir.clone(), s.owner.clone(), s.device.clone())));
-        let res = match info {
-            Ok((data_dir, owner, device)) => {
-                let cfg = valley_store::sync::SyncConfig {
-                    endpoint: if endpoint.trim().is_empty() {
-                        valley_store::sync::DEFAULT_ENDPOINT.to_string()
-                    } else {
-                        endpoint.trim().to_string()
-                    },
-                    token: token.trim().to_string(),
-                    owner_id: owner,
-                    device_id: device.clone(),
-                };
-                let r = valley_store::sync::sync_http(&data_dir, &cfg);
-                if let Ok(ref rep) = r {
-                    if rep.words_changed {
-                        let _ = with_store(|s| s.reload_words_from_disk());
-                        sync_dict_from_store();
-                    }
-                }
-                r
-            }
-            Err(e) => Err(e),
-        };
-        reply_res(&env, res)
-    }
+    // ------------------------------------------------------------------ 局域网直连同步 JNI
 
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_lanOffer(mut env: JNIEnv, _: JClass, input: JString) -> jstring {
@@ -543,18 +506,30 @@ mod bridge {
         let res = with_store(|s| {
             let peer = serde_json::from_str(&raw).map_err(|_| "电脑版本列表无效".to_string())?;
             let local = valley_store::sync::lan::Replica { dir: &s.data_dir, owner: &s.owner, device: &s.device };
-            local.offer(peer)
+            let (delta, ack) = local.offer_with_ack(peer)?;
+            Ok(serde_json::json!({ "delta": delta, "ack": ack }))
         });
         reply_res(&env, res)
     }
 
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_lanFinish(mut env: JNIEnv, _: JClass, input: JString) -> jstring {
+    extern "system" fn Java_local_valley_voice_Core_lanFinish(
+        mut env: JNIEnv,
+        _: JClass,
+        input: JString,
+        ack_json: JString,
+    ) -> jstring {
         let raw = string(&mut env, &input);
+        let raw_ack = string(&mut env, &ack_json);
         let res = with_store(|s| {
             let delta = serde_json::from_str(&raw).map_err(|_| "电脑直连数据无效".to_string())?;
+            let ack: Option<valley_store::sync::lan::AckSnap> = if raw_ack.trim().is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(&raw_ack).map_err(|_| "直连确认快照无效".to_string())?)
+            };
             let local = valley_store::sync::lan::Replica { dir: &s.data_dir, owner: &s.owner, device: &s.device };
-            let report = local.finish(delta)?;
+            let report = local.finish_with_ack(delta, ack.as_ref())?;
             if report.words_changed { s.reload_words_from_disk()?; }
             Ok(report)
         });
@@ -565,8 +540,8 @@ mod bridge {
     }
 
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_syncState(env: JNIEnv, _: JClass) -> jstring {
-        let res = with_store(|s| s.sync_state());
+    extern "system" fn Java_local_valley_voice_Core_lanPendingCount(env: JNIEnv, _: JClass) -> jstring {
+        let res = with_store(|s| s.lan_pending_count().map(|n| serde_json::json!({ "pending": n })));
         reply_res(&env, res)
     }
 

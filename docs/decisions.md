@@ -18,8 +18,9 @@
 - 手机整理风格与桌面一致：`com.openai.chatgpt`、`ai.x.grok`、`com.google.android.apps.bard` / `com.google.android.googlequicksearchbox`、`com.deepseek.chat`、`com.larus.doubaom` 走指令风格（`agent`），微信 / QQ / Telegram / 钉钉 / 飞书走聊天风格（`chat`），其余走默认风格。
 - 悬浮球默认只在键盘弹出时出现（用户定），开关在主界面。
 - 模型首次打开自动下载（用户定），和桌面 `scripts/models.json` 同一个文件、同一个校验值；交给系统下载服务，默认只走 Wi-Fi，校验过才启用。
-- 支持单台手机扫码配对，手机同一局域网优先直连电脑，离开后走已开启的私人云同步。界面用原生 View（交互使用 `androidx.recyclerview` / `androidx.viewpager2` / `androidx.dynamicanimation` 三个官方轻量 View 库，ZXing Core 仅负责本地解码二维码，不用 Compose 和 WebView）；深浅双主题对齐桌面 `styles.css`（「晨雾青谷 / 沉稳岩灰」，克制低饱和深松青 `#2F7D62` / `#56A587`，去荧光薄荷绿与暗绿底块）；底部导航采用原生 API 33+ `RenderNode` + `RenderEffect.createBlurEffect` 悬浮毛玻璃可拖动胶囊 `FloatingBlurDock`（仅 0.25× 裁剪降采样 60dp 投影区、按需刷新零静置开销、单遍绘制零重影、拖动动量弹簧落位）；接入 Android 13+ 预测性返回，字体跟随系统并强化 `tnum` 等宽数字与字重阶梯；历史页改 `RecyclerView` 后台预解析与紧凑单行元信息、词典页改 M3 Inset-Grouped 连续分组列表，仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
+- 支持单台手机扫码配对，手机与电脑仅走局域网自动直连（不再使用云同步）。界面用原生 View（交互使用 `androidx.recyclerview` / `androidx.viewpager2` / `androidx.dynamicanimation` 三个官方轻量 View 库，ZXing Core 仅负责本地解码二维码，不用 Compose 和 WebView）；深浅双主题对齐桌面 `styles.css`（「晨雾青谷 / 沉稳岩灰」，克制低饱和深松青 `#2F7D62` / `#56A587`，去荧光薄荷绿与暗绿底块）；底部导航采用原生 API 33+ `RenderNode` + `RenderEffect.createBlurEffect` 悬浮毛玻璃可拖动胶囊 `FloatingBlurDock`（仅 0.25× 裁剪降采样 60dp 投影区、按需刷新零静置开销、单遍绘制零重影、拖动动量弹簧落位）；接入 Android 13+ 预测性返回，字体跟随系统并强化 `tnum` 等宽数字与字重阶梯；历史页改 `RecyclerView` 后台预解析与紧凑单行元信息、词典页改 M3 Inset-Grouped 连续分组列表，仅停留在历史页时每 15 秒同步；电脑端历史页与洞察页同步补充「全部 / 电脑 / 手机」来源标注与筛选。
 - 2026-12-24 真机优化。录音开头检查进程换出量，超过 64 MiB 时，在识别线程按 8 MiB 分块预读重排后的模型权重，最多 2 秒，停麦或取消时停止，内核不支持即跳过。悬浮球整理转圈单独做旋转动画。滑页时底栏只跟实际页偏移，点按和拖动时只走底栏弹簧。历史正文下提供 48dp 翻译和复制按钮，包名转为可读应用名。
+- 2026-12-25 无障碍保活与掉线提醒（`BallAlert.kt`）：真实存活态同时核对 `Settings.Secure`、`AccessibilityManager` 活跃列表与 `BallService.running`（区分 `RUNNING / FAULTED / DISABLED`，杜绝被杀后界面仍显示「已就绪」）；提供一键「后台无限制运行」电池白名单引导防 ColorOS `o-kill`；`onUnbind` 即时通知并配 15 分钟极轻巡检 `AccessibilityWatchJob` 捕捉静默强杀，恢复后自动消通知。
 - 构建：`scripts/build-android.ps1 -Install`。
 
 ## 识别与整理
@@ -42,7 +43,7 @@
 
 ## 学词与收词（2026-12-23 修订）
 
-- **手动改词自动学词 + 原位撤销（2026-12-23 恢复并加固；2026-12-24 阶段五双端共用）**：将差分提取、防脏词护栏与稳定等待纯逻辑下沉至共享包 `valley-text::learn`，桌面端与安卓端严格共用同一套规则。桌面端后台监听 UIA，安卓端在 `BallService` 自定义 `AccessibilityService.InputMethod` 监听 `onUpdateSelection` 并通过 `getSurroundingText` 读回（拼音组字 `candidatesStart/End` 期间不判断，停下 0.9 秒后再判，最多观察 60 秒，换输入框/清空/新录音立即停止，文字只在内存用完即丢）。拦截纯中文停用词/语气词/单字/纯数字、禁止 ≥ 4 字中文自动映射为单个普通英文词、拦截 2～3 字母全大写缩写误杀；明确纠错立刻入 `words.json` 并触发云同步，同时在桌面胶囊 / 手机悬浮球旁弹出 `「已将 X 改为 Y」` + 一键 **`撤销`** 按钮；拿不准的进词典「待确认」。
+- **手动改词自动学词 + 原位撤销（2026-12-23 恢复并加固；2026-12-24 阶段五双端共用）**：将差分提取、防脏词护栏与稳定等待纯逻辑下沉至共享包 `valley-text::learn`，桌面端与安卓端严格共用同一套规则。桌面端后台监听 UIA，安卓端在 `BallService` 自定义 `AccessibilityService.InputMethod` 监听 `onUpdateSelection` 并通过 `getSurroundingText` 读回（拼音组字 `candidatesStart/End` 期间不判断，停下 0.9 秒后再判，最多观察 60 秒，换输入框/清空/新录音立即停止，文字只在内存用完即丢）。拦截纯中文停用词/语气词/单字/纯数字、禁止 ≥ 4 字中文自动映射为单个普通英文词、拦截 2～3 字母全大写缩写误杀；明确纠错立刻入 `words.json` 并触发局域网直连同步，同时在桌面胶囊 / 手机悬浮球旁弹出 `「已将 X 改为 Y」` + 一键 **`撤销`** 按钮；拿不准的进词典「待确认」。
 - **人工确认收词闭环**：在「历史」页双录对照卡右上角点「收词」，通过 Alight `ModalDialog` 弹出基于 LCS 锚点对齐的短差异片段供点击填入（过滤虚词/单字/整句改写噪音，避免 `这个 → 的` 误推荐），确认后调 `accept_suggestion` 入词典并支持撤销；「词典」页将 `learned.json` / `vocab.json` / Typeless 导入三源在界面上统一呈现为单一「我的词库」（不向用户暴露底层来源标签，全部条目统一支持行内编辑别名与删除），有待确认词条时自动挂在顶部，右上角「添加词条」统一走单目标 `ModalDialog`。
 - **松键锁目标交付与剪贴板如实反馈**（2026-12-22 修订）：允许录音中途切窗口，在松键那一刻快照 `release_target`；识别与 DeepSeek 整理结束后再次核对前台窗口，若松键后已切换窗口则拒绝错窗自动粘贴，改为复制并弹提示（≤ 40 字 Toast、> 40 字结果卡）；所有剪贴板复制分支必须校验结果，失败必弹结果卡如实报错，绝不假提示「已复制」。密码框照旧拦截。
 - **历史 `pairs` 视图 B-Tree 范围索引**（2026-12-21 定）：`schema.sql` 为 `entries b` 增加 `b.started` 范围谓词（`PAIRS_VERSION = 4`），实库 588 对配对耗时从 45.3 秒降至 9.4 ms，结果集 100% 逐对等价。
@@ -76,16 +77,13 @@
 - **个人用词合成单一文件 `words.json`**（改掉 2026-12-23「三文件原格式不变」的旧决定）：统一收编词条（`id = norm_key(canonical)`、`canonical`、`aliases`、`state` = 启用/待确认/忽略、`updated`、`deleted`、`device`）、语境提示组与待确认建议。改名等于删旧加新；删除词条真正留墓碑并移出匹配器（修复旧版导入词删不掉的问题）。首次启动时从旧三文件（`dictionary-v2.json`、`learned.json`、`vocab.json`）自动转换，旧文件原样留作备份不删除（2026-12-24 已在本机 942 条历史原文上验证转换前后替换 0 差异、语义召回 0 差异，18/18 黄金回放通过）。前端废弃的 `triage.ts` 与 `dictSync.ts` 已删除。
 - **保留的备份与目录属性**：2026-12-24 迁移前已在线备份至 `%APPDATA%\local.valley.voice\backup-sync-20261224`。数据目录是仓库 `data/` 的 Junction：`%APPDATA%\local.valley.voice` → `<repo>\data\settings`，`%LOCALAPPDATA%\local.valley.voice` → `<repo>\data\local`，属于现役数据，**绝不能当残留删除**。
 
-## 手机直连与私人云同步（2026-12-24，`sync/` + `valley-store::sync`）
+## 手机局域网直连（2026-12-25 取消云同步，改为纯局域网自动直连）
 
-- **手机直连**。电脑版「设置 → 系统与关于 → 手机直连」显示一次性二维码，3 分钟有效，手机设置扫码或从图片读取，确认后替换此前配对。二维码包含电脑私网 IPv4 地址、证书指纹和一次性票据。直连仅接受同网段私网来源，使用 TCP 38471 和 TLS 1.3，校验证书指纹后再交换凭据。电脑凭据由 Windows DPAPI 保护，手机凭据由 AndroidKeyStore 加密。任何一端可解除自身配对，电脑可撤销来访授权。电脑 IP 改变时可重新配对。
-- **同步路径**。已配对时手机优先通过 Wi-Fi 直连，失败后回到已启用的云端。直连交换历史、删除墓碑和词典各行的更新时间及来源设备，双向补齐差异，沿用云端冲突规则。直连不修改云端游标、待传队列和恢复时间。手动云同步与云端限额恢复任务单独走云端。
-- **限额与重试**。本地词典入队进度和队列同事务保存，避免每次分页把已确认行存回原队列。服务端相同内容、版本和设备的重复推送不改行或递增序号。D1 日额度耗尽返回 429 和 Retry-After，保留待传数据；安卓自动同步开启时由系统登记到期联网续传任务。
-
-- **服务端**：独立 Cloudflare Worker `valley-sync` + 独立 D1 数据库 `valley`（APAC），绑定自定义域名 `https://valley.lingcang.page`，关闭 `workers.dev` 与可观测性日志（`[observability] enabled = false`），代码不打印任何用户原文与令牌。
-- **鉴权与隐私**：只提供 `GET /health` 与 `POST /sync` 两个端点；`POST /sync` 必须带 `Authorization: Bearer <SYNC_TOKEN>`（恒定时间比对，缺错返 401）。只同步山谷历史（`source IN ('valley','phone')`）、删除墓碑与个人词典（`word` / `context` / `suggestion`）；不同步 Typeless 历史、音频、DeepSeek API Key、模型与设置。删除记录时云端清空 `data` 仅保留空墓碑。客户端同步令牌不写进 `localStorage`（桌面存本地 `config.json`，安卓用 `AndroidKeyStore` 加密存放）。
-- **冲突与断网策略**：一次 `POST /sync` 完成批量推送与按游标增量拉取，冲突按 LWW（`updated_at` 晚的赢，相同比 `device_id` 字典序）并在响应中带回胜者行保证收敛。推送前读取 `sync_outbox` 快照，成功后仅删除 `updated <= sent_updated`；拉取结果落盘不回写 `sync_outbox` 且拉取合并前重读 `words.json` 防止覆盖上传途中新改的词。同步全部在独立后台线程运行（安卓释放 `STORE` 锁后再发起 HTTP），断网/超时保留队列绝不阻塞录音与出字。
-- **触发时机**：说完一段/改词/删除后 2 秒、打开或切回前台立即同步、停在历史页时每 15 秒一次、设置页可手动「立即同步」。平时不在后台常驻轮询。
+- **单次扫码配对与加密通道**：电脑版「设置 → 系统与关于 → 手机直连」显示一次性二维码（3 分钟有效），手机扫码或从图片读取并确认后替换旧配对。二维码含电脑私网 IPv4、TLS 1.3 证书 SHA-256 指纹与一次性票据。直连仅接受同网段私网来源，走 TCP 38471 + TLS 1.3，严格校验证书指纹后再发送配对凭据与业务数据（假冒电脑在握手阶段即拒绝）。电脑凭据由 Windows DPAPI 保护（持久化上次直连时间），手机凭据由 `AndroidKeyStore` 加密。任何一端解除配对均保留两端全部本地数据；电脑撤销配对后向旧手机显式返回 `unpaired` 停止重试。
+- **匿名局域网发现与自动跟 IP**：手机连接时优先尝试已记住的电脑 IP；不可达时在物理 Wi-Fi 上通过匿名发现寻找新地址——主通道为 `wifi.bindSocket` 绑定的 UDP 38471 子网定向广播（绕过 VPN），辅通道为 API 33+ `NsdManager` 绑定同一 Wi-Fi `Network` 发现 `_valley._tcp.local.`（UDP 5353）。两端广播与探测仅携带由证书指纹派生的 16 字节匿名标签（`v-<16hex>` / `<16hex>.local.`），绝不包含设备名、用户名或任何文本内容；发现仅用于定位地址，身份仍完全依赖 TLS 1.3 证书指纹与配对凭据，连上后自动记住新 IP。
+- **常驻自动补传与低功耗退避**：已配对时由常驻无障碍服务 `BallService` 监听物理 Wi-Fi（`TRANSPORT_WIFI` + `NOT_VPN`，不要求能上外网，开 VPN 也能收到），接入或获得 IPv4 后延迟 1.5 秒去重触发同步，服务重启和配对变更自动恢复/注销监听。在家说完一段、改词或删除后 2 秒内自动双向同步；出门离线时本地照常保存并记录 `sync_outbox` 待传数量，设置页平和显示「等待回到家里的网络」、上次同步时间与待传条数，不当错误、不清空上次同步时间。若手机先到家而电脑后开机，在 Wi-Fi 下短暂挂接低功耗 `NsdManager`（全程复用进程级常驻 `nsdExecutor` 且永不 `shutdownNow`，避免异步停服回调在 `ConnectivityThread` 抛 `RejectedExecutionException` 闪退）捕捉电脑上线通告并配指数退避（15s→30s→1m→2m→5m），同步成功或离开 Wi-Fi 立即停止。
+- **数据一致与防丢防重**：每次直连先交换全量 `(tbl, id) -> (updated, device)` 版本清单，按 LWW（`updated` 晚的赢，同毫秒比 `device` 字典序）双向补齐山谷历史（`valley` / `phone`）、删除墓碑与 `words.json`（`word` / `context` / `suggestion`），不同步 Typeless 历史、录音、API Key、模型与设置。`offer_with_ack` 快照本轮覆盖条目，仅在 `finish_with_ack` 收到电脑回复并落盘后于同一事务清理 `updated <= sent_updated` 的待传记录，中断重试或在途新改动均不丢不重、不复活已删内容。
+- **停用云同步与权限说明**：两端已彻底移除云同步界面、令牌、自动触发、额度重试任务与 HTTP 请求代码，不再访问 `valley.lingcang.page`（Cloudflare Worker `valley-sync`、D1 数据库 `valley` 与域名暂保留不动，待直连稳定后再单独决定）。安卓保持 `targetSdk = 36`，暂不在清单声明 `ACCESS_LOCAL_NETWORK`（避免 Android 17 上 `REVOKE_WHEN_REQUESTED` 触发回撤，沿用系统兼容授予；未来升 `targetSdk = 37` 时统一补运行时授权）。
 ## Typeless 跟录（阶段 5，2026-12-16）
 
 - **代码都在 `app/src-tauri/src/typeless/`**：共用说话键、拦它的粘贴、藏它的录音条（`bar.rs`）、只读导入它的历史和录音（`history.rs`）。别处只调这个模块。

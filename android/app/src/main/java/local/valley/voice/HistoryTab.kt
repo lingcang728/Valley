@@ -309,17 +309,33 @@ class HistoryTab(
                 MotionEvent.ACTION_MOVE -> {
                     if (armed && e.y - startY > slop * 4f) {
                         armed = false
-                        if (store.paired || store.syncEnabled && store.hasSyncToken) {
+                        if (store.paired) {
                             pullStatus.text = "正在同步…"
                             pullStatus.setTextColor(activity.getColor(R.color.accent_ink_soft))
                             pullStatus.visibility = View.VISIBLE
-                            SyncManager.triggerNow(activity, manual = true) { res ->
-                                if (res.isSuccess) {
-                                    pullStatus.text = "已同步最新记录"
-                                    loadFirstPage()
-                                } else {
-                                    pullStatus.text = res.exceptionOrNull()?.message ?: "同步失败"
-                                    pullStatus.setTextColor(activity.getColor(R.color.danger))
+                            SyncManager.triggerNow(activity, manual = true) { outcome ->
+                                when (outcome) {
+                                    is LanOutcome.Success -> {
+                                        pullStatus.text = "已同步最新记录"
+                                        pullStatus.setTextColor(activity.getColor(R.color.accent_ink_soft))
+                                        loadFirstPage()
+                                    }
+                                    LanOutcome.NoWifi, LanOutcome.PcOffline -> {
+                                        pullStatus.text = "等待回到家里的网络"
+                                        pullStatus.setTextColor(activity.getColor(R.color.muted))
+                                    }
+                                    LanOutcome.Unpaired -> {
+                                        pullStatus.text = "电脑端已解除配对，请重新扫码"
+                                        pullStatus.setTextColor(activity.getColor(R.color.danger))
+                                    }
+                                    is LanOutcome.PinMismatch -> {
+                                        pullStatus.text = outcome.message
+                                        pullStatus.setTextColor(activity.getColor(R.color.danger))
+                                    }
+                                    is LanOutcome.Failed -> {
+                                        pullStatus.text = outcome.message
+                                        pullStatus.setTextColor(activity.getColor(R.color.muted))
+                                    }
                                 }
                                 main.postDelayed({ pullStatus.visibility = View.GONE }, 1800L)
                             }
