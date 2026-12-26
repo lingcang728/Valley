@@ -15,7 +15,9 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.TextView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import androidx.dynamicanimation.animation.DynamicAnimation
@@ -34,7 +36,9 @@ class BottomSheet(
     title: String,
     contentBuilder: (BottomSheet, LinearLayout) -> Unit,
 ) {
-    private val dialog = Dialog(activity).apply {
+    private val dialog = object : Dialog(activity) {
+        override fun cancel() = requestClose()
+    }.apply {
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         setCancelable(true)
         setCanceledOnTouchOutside(true)
@@ -43,12 +47,17 @@ class BottomSheet(
     private val sheetView: LinearLayout
     private val springBack: SpringAnimation
     private var dismissLocked = false
+    private val header: LinearLayout
+    private var hasChanges: () -> Boolean = { false }
+    private var firstInput: EditText? = null
+    private var confirming = false
+    val isShowing: Boolean get() = dialog.isShowing
 
     init {
         val density = activity.resources.displayMetrics.density
         val scrim = FrameLayout(activity).apply {
             setBackgroundColor(activity.getColor(R.color.sheet_scrim))
-            setOnClickListener { if (!dismissLocked) dismiss() }
+            setOnClickListener { requestClose() }
         }
 
         sheetView = UiKit.column(activity).apply {
@@ -82,7 +91,7 @@ class BottomSheet(
         attachSwipeDismiss(gripWrap)
         sheetView.addView(gripWrap, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        val head = UiKit.row(activity).apply {
+        header = UiKit.row(activity).apply {
             setPadding(0, 0, 0, activity.px(10))
             addView(
                 UiKit.label(activity, title, UiKit.FS_SECTION, R.color.ink, bold = true),
@@ -90,31 +99,32 @@ class BottomSheet(
             )
             val closeBtn = UiKit.iconButton(
                 activity, "关闭面板", R.drawable.ic_close, sizeDp = 36, iconSizeDp = 18,
-            ) { if (!dismissLocked) dismiss() }
+            ) { requestClose() }
             addView(closeBtn, LinearLayout.LayoutParams(activity.px(36), activity.px(36)))
         }
-        attachSwipeDismiss(head)
-        sheetView.addView(head)
+        attachSwipeDismiss(header)
+        sheetView.addView(header)
 
         val body = UiKit.column(activity)
         contentBuilder(this, body)
-        val scroll = ScrollView(activity).apply {
-            isFillViewport = false
+        val scroll = object : ScrollView(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val limit = (resources.displayMetrics.heightPixels * 0.72f).toInt()
+                val available = MeasureSpec.getSize(heightMeasureSpec)
+                val cap = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) limit else minOf(limit, available)
+                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+            }
+        }.apply {
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             addView(body, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
-        val maxBodyH = (activity.resources.displayMetrics.heightPixels * 0.72f).toInt()
         sheetView.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        scroll.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-            if (v.height > maxBodyH) {
-                v.layoutParams = (v.layoutParams as LinearLayout.LayoutParams).apply { height = maxBodyH }
-            }
-        }
 
         scrim.setOnApplyWindowInsetsListener { _, insets ->
             val sys = insets.getInsets(WindowInsets.Type.systemBars())
             val ime = insets.getInsets(WindowInsets.Type.ime())
-            val bottomPad = max(sys.bottom, ime.bottom) + activity.px(20)
+            val bottomPad = max(sys.bottom, ime.bottom) + activity.px(if (ime.bottom > 0) 12 else 20)
+            scrim.setPadding(0, sys.top, 0, 0)
             sheetView.setPadding(activity.px(18), activity.px(10), activity.px(18), bottomPad)
             insets
         }
@@ -122,6 +132,8 @@ class BottomSheet(
         scrim.addView(sheetView, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM))
         dialog.setContentView(scrim)
         dialog.window?.apply {
+            // 只使用页面自己的遮罩，避免再叠加 Dialog 默认的系统暗层。
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout(MATCH_PARENT, MATCH_PARENT)
             setGravity(Gravity.BOTTOM)
@@ -160,8 +172,8 @@ class BottomSheet(
                     val vy = vt?.yVelocity ?: 0f
                     vt?.recycle()
                     vt = null
-                    if (dragging && (sheetView.translationY > activity.px(72) || vy > 1200f)) {
-                        dismiss()
+                    if (e.actionMasked == MotionEvent.ACTION_UP && dragging && (sheetView.translationY > activity.px(72) || vy > 1200f)) {
+                        requestClose()
                     } else {
                         springBack.setStartVelocity(vy).start()
                     }
@@ -171,6 +183,46 @@ class BottomSheet(
                 else -> false
             }
         }
+    }
+
+    /** 保存入口固定在标题栏，内容和软键盘高度变化时始终可达。 */
+    fun editor(save: TextView, focus: EditText? = null, dirty: () -> Boolean) {
+        hasChanges = dirty
+        firstInput = focus
+        val title = header.getChildAt(0) as TextView
+        header.removeAllViews()
+        header.addView(UiKit.textAction(activity, "取消") { requestClose() }.apply {
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            minHeight = activity.px(44)
+        }, LinearLayout.LayoutParams(activity.px(72), WRAP_CONTENT))
+        title.gravity = Gravity.CENTER
+        title.maxLines = 1
+        title.ellipsize = android.text.TextUtils.TruncateAt.END
+        header.addView(title, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        header.addView(save, LinearLayout.LayoutParams(activity.px(72), WRAP_CONTENT))
+    }
+
+    private fun requestClose() {
+        if (dismissLocked || confirming) return
+        if (!hasChanges()) {
+            dismiss()
+            return
+        }
+        springBack.setStartVelocity(0f).start()
+        confirming = true
+        val warning = BottomSheet(activity, "放弃这次修改？") { sheet, body ->
+            body.addView(UiKit.row(activity).apply {
+                addView(UiKit.pill(activity, "继续编辑", primary = true, heightDp = 44) {
+                    sheet.dismiss()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(UiKit.pill(activity, "放弃修改", danger = true, heightDp = 44) {
+                    sheet.dismiss()
+                    dismiss()
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(10) })
+            })
+        }
+        warning.dialog.setOnDismissListener { confirming = false }
+        warning.show()
     }
 
     fun setLocked(locked: Boolean) {
@@ -183,11 +235,18 @@ class BottomSheet(
         sheetView.translationY = activity.px(42).toFloat()
         sheetView.alpha = 0f
         dialog.show()
+        firstInput?.let { input ->
+            input.requestFocus()
+            input.post {
+                if (dialog.isShowing && input.hasFocus()) input.windowInsetsController?.show(WindowInsets.Type.ime())
+            }
+        }
         sheetView.animate().alpha(1f).setDuration(160).start()
         springBack.setStartVelocity(0f).start()
     }
 
     fun dismiss() {
+        springBack.cancel()
         if (dialog.isShowing) dialog.dismiss()
     }
 

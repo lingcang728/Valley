@@ -67,7 +67,6 @@ class DictionaryTab(
     private var filteredWords: List<WordItem> = emptyList()
     private var filteredContexts: List<ContextItem> = emptyList()
 
-    private lateinit var countView: TextView
     private lateinit var searchBar: UiKit.SearchBar
     private lateinit var statusBanner: TextView
     private lateinit var pendingBox: LinearLayout
@@ -117,16 +116,14 @@ class DictionaryTab(
         val titleRow = UiKit.row(activity).apply {
             minimumHeight = activity.px(44)
             addView(UiKit.pageTitle(activity, "词典"))
-            countView = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 500).apply {
-                setPadding(activity.px(8), activity.px(2), 0, 0)
-            }
-            addView(countView)
-            countView.visibility = View.GONE
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             addWordBtn = UiKit.pill(activity, "添加", primary = true) {
                 if (sectionIdx == 1) openContextEditor(null) else openWordEditor(null)
             }.apply {
-                setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_plus, 0, 0, 0)
+                val icon = activity.getDrawable(R.drawable.ic_plus)!!.mutate().apply {
+                    setBounds(0, 0, activity.px(16), activity.px(16))
+                }
+                setCompoundDrawablesRelative(icon, null, null, null)
                 compoundDrawableTintList = activity.getColorStateList(R.color.primary_ink)
                 compoundDrawablePadding = activity.px(5)
             }
@@ -358,7 +355,6 @@ class DictionaryTab(
         }
         val visibleCount = if (sectionIdx == 1) filteredContexts.size else filteredWords.size
         val hasPending = sectionIdx == 0 && pendingBox.visibility == View.VISIBLE
-        countView.text = "${allWords.count { it.state == "active" }} 词"
         searchBar.input.hint = when (sectionIdx) {
             1 -> "搜索场景或参考词"
             2 -> "搜索已忽略词条"
@@ -395,6 +391,7 @@ class DictionaryTab(
                 stroke = on,
             )
         }
+        addWordBtn.text = if (sectionIdx == 1) "添加场景" else "添加词条"
         addWordBtn.visibility = if (sectionIdx == 2) View.GONE else View.VISIBLE
     }
     private fun mutate(op: () -> String, onDone: (error: String) -> Unit) {
@@ -421,476 +418,210 @@ class DictionaryTab(
         }
     }
 
-    private fun splitTokens(s: String): List<String> =
-        s.split(',', '，', '、', '\n', ';', '；').map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    private fun EditText.watch(change: () -> Unit) {
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = change()
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+    }
 
-    // ------------------------------------------------------------------ 词条编辑 BottomSheet
+    // 别名、场景触发词和参考词共用编辑规则。保存时也接收还没点加号的输入。
+    private inner class Tokens(
+        host: LinearLayout, label: String, hint: String, initial: List<String>,
+        private val changed: () -> Unit,
+    ) {
+        val input = UiKit.editorInput(activity, hint)
+        private val values = initial.toMutableList()
+        private val chips = UiKit.ChipFlowLayout(activity, hGapDp = 6, vGapDp = 6)
+
+        fun result() = editorTokens(values, input.text.toString())
+
+        private fun commit() {
+            if (input.text.isBlank()) return
+            val next = result()
+            values.clear()
+            values.addAll(next)
+            input.setText("")
+            render()
+        }
+
+        init {
+            host.addView(UiKit.label(activity, label, UiKit.FS_HINT, R.color.muted, bold = true))
+            val plus = UiKit.iconButton(activity, "添加$label", R.drawable.ic_plus, sizeDp = 44, iconSizeDp = 18) {
+                commit()
+                input.requestFocus()
+                input.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
+            }
+            val box = UiKit.row(activity).apply {
+                background = UiKit.editorBackground(activity, false)
+                setPadding(0, 0, activity.px(3), 0)
+                addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(plus)
+            }
+            input.background = null
+            input.setOnFocusChangeListener { _, focused -> box.background = UiKit.editorBackground(activity, focused) }
+            input.imeOptions = EditorInfo.IME_ACTION_DONE
+            input.setOnEditorActionListener { _, action, event ->
+                val enter = action == EditorInfo.IME_ACTION_DONE ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                if (enter && input.text.isNotBlank()) {
+                    commit()
+                    true
+                } else false
+            }
+            plus.alpha = 0.55f
+            input.watch {
+                plus.alpha = if (input.text.isBlank()) 0.55f else 1f
+                changed()
+            }
+            host.addView(box, UiKit.wide(activity, top = 7))
+            host.addView(chips, UiKit.wide(activity, top = 8))
+            render()
+        }
+
+        private fun render() {
+            chips.removeAllViews()
+            for (value in values) {
+                chips.addView(UiKit.row(activity).apply {
+                    background = UiKit.shape(activity, R.color.accent_soft, 18, false)
+                    val text = UiKit.textAction(activity, value, R.color.accent_ink_soft) {
+                        // 切换编辑目标前保留当前草稿。
+                        commit()
+                        values.remove(value)
+                        input.setText(value)
+                        input.requestFocus()
+                        input.setSelection(value.length)
+                        input.windowInsetsController?.show(android.view.WindowInsets.Type.ime())
+                        render()
+                    }
+                    text.maxWidth = activity.resources.displayMetrics.widthPixels - activity.px(98)
+                    text.maxLines = 1
+                    text.ellipsize = TextUtils.TruncateAt.END
+                    text.setPadding(activity.px(12), 0, activity.px(2), 0)
+                    text.contentDescription = "编辑$value"
+                    addView(text)
+                    addView(UiKit.iconButton(activity, "移除$value", R.drawable.ic_close, sizeDp = 34, iconSizeDp = 14) {
+                        values.remove(value)
+                        render()
+                        changed()
+                    })
+                })
+            }
+            chips.visibility = if (values.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    private inner class Editor(private val sheet: BottomSheet, val body: LinearLayout) {
+        val save = UiKit.pill(activity, "保存", primary = true, heightDp = 38) {}
+        private val message = UiKit.label(activity, "", UiKit.FS_HINT, R.color.danger).apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        private var saving = false
+
+        fun error(text: String = "") {
+            message.text = text
+            message.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+            if (text.isNotEmpty()) message.post {
+                message.requestRectangleOnScreen(android.graphics.Rect(0, 0, message.width, message.height))
+            }
+        }
+
+        fun submit(op: () -> String) {
+            if (saving) return
+            saving = true
+            sheet.setLocked(true)
+            save.isEnabled = false
+            save.text = "保存中"
+            mutate(op) { err ->
+                saving = false
+                sheet.setLocked(false)
+                save.isEnabled = true
+                save.text = "保存"
+                if (err.isEmpty()) sheet.dismiss() else error(err)
+            }
+        }
+
+        fun finish(
+            focus: EditText?, dirty: () -> Boolean,
+            deleteMessage: String? = null, delete: (() -> String)? = null, ignore: (() -> String)? = null,
+        ) {
+            sheet.editor(save, focus, dirty)
+            body.addView(message, UiKit.wide(activity, top = 8))
+            if (deleteMessage == null || delete == null) return
+            body.addView(UiKit.row(activity).apply {
+                if (ignore != null) addView(UiKit.textAction(activity, "移到已忽略") {
+                    if (!saving) BottomSheet.showConfirm(activity, "忽略这个词条？",
+                        "可在「已忽略」中恢复。未保存的修改将丢弃。", "忽略", danger = false) { submit(ignore) }
+                })
+                addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                addView(UiKit.textAction(activity, "删除", R.color.danger) {
+                    if (!saving) BottomSheet.showConfirm(activity, "确认删除？", deleteMessage, "删除") { submit(delete) }
+                })
+            }, UiKit.wide(activity, top = 14))
+        }
+    }
 
     private fun openWordEditor(existing: WordItem?) {
-        val title = if (existing == null) "添加词条" else "编辑词条"
-        BottomSheet(activity, title) { sheet, body ->
-            val aliases = ArrayList<String>(existing?.aliases.orEmpty())
-
-            val formBox = UiKit.column(activity)
-            val confirmBox = UiKit.column(activity).apply { visibility = View.GONE }
-
-            val nameInput = EditText(activity).apply {
-                hint = "例如 山谷 Valley"
-                textSize = UiKit.FS_BODY
-                minHeight = activity.px(46)
-                setTextColor(activity.getColor(R.color.ink))
-                setHintTextColor(activity.getColor(R.color.muted))
-                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
-                setPadding(activity.px(14), 0, activity.px(14), 0)
-                isSingleLine = true
-                setText(existing?.canonical.orEmpty())
+        BottomSheet(activity, if (existing == null) "添加词条" else "编辑词条") { sheet, body ->
+            val editor = Editor(sheet, body)
+            val original = existing?.canonical.orEmpty()
+            val name = UiKit.editorInput(activity, "例如 山谷 Valley", original)
+            name.imeOptions = EditorInfo.IME_ACTION_NEXT
+            body.addView(UiKit.label(activity, "正确写法", UiKit.FS_HINT, R.color.muted, bold = true))
+            body.addView(name, UiKit.wide(activity, top = 7, bottom = 18))
+            val aliases = Tokens(body, "容易听成", "添加易错写法（选填）", existing?.aliases.orEmpty()) { editor.error() }
+            name.watch { editor.error() }
+            name.setOnEditorActionListener { _, action, _ ->
+                action == EditorInfo.IME_ACTION_NEXT && aliases.input.requestFocus()
             }
-            formBox.addView(UiKit.label(activity, "正确写法", UiKit.FS_META, R.color.muted, bold = true))
-            formBox.addView(nameInput, UiKit.wide(activity, top = 6, bottom = 14))
-
-            formBox.addView(UiKit.label(activity, "容易听成", UiKit.FS_META, R.color.muted, bold = true))
-            val chipWrap = UiKit.ChipFlowLayout(activity, hGapDp = 8, vGapDp = 8)
-            formBox.addView(chipWrap, UiKit.wide(activity, top = 8))
-
-            val draftInput = EditText(activity).apply {
-                hint = "再加一种写法（回车或点 +）"
-                textSize = UiKit.FS_BODY
-                setTextColor(activity.getColor(R.color.ink))
-                setHintTextColor(activity.getColor(R.color.faint))
-                background = null
-                isSingleLine = true
-                imeOptions = EditorInfo.IME_ACTION_DONE
-                setPadding(activity.px(12), activity.px(10), activity.px(8), activity.px(10))
-            }
-            val addChipBtn = UiKit.iconButton(activity, "添加别名", R.drawable.ic_plus, sizeDp = 40, iconSizeDp = 18) {}
-            val addRow = UiKit.row(activity).apply {
-                minimumHeight = activity.px(46)
-                background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
-                setPadding(0, activity.px(2), activity.px(4), activity.px(2))
-                addView(draftInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(addChipBtn)
-            }
-            formBox.addView(addRow, UiKit.wide(activity, top = 8))
-
-            val previewRow = UiKit.well(activity, radiusDp = 14).apply {
-                setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
-                visibility = View.GONE
-            }
-            val previewText = UiKit.label(activity, "", UiKit.FS_HINT, R.color.accent_ink_soft, bold = true)
-            previewRow.addView(previewText)
-            formBox.addView(previewRow, UiKit.wide(activity, top = 12))
-
-            val errorLabel = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
-                setPadding(activity.px(2), activity.px(10), activity.px(2), 0)
-                visibility = View.GONE
-            }
-            formBox.addView(errorLabel)
-
-            fun showError(msg: String) {
-                errorLabel.text = msg
-                errorLabel.visibility = if (msg.isEmpty()) View.GONE else View.VISIBLE
-            }
-
-            fun mergedAliases(): List<String> {
-                val out = LinkedHashSet<String>()
-                aliases.forEach { out.add(it) }
-                splitTokens(draftInput.text.toString()).forEach { out.add(it) }
-                return out.toList()
-            }
-
-            fun refreshPreview() {
-                val can = nameInput.text.toString().trim()
-                val list = mergedAliases()
-                if (can.isNotEmpty() && list.isNotEmpty()) {
-                    previewText.text = "${list.first()}  →  $can"
-                    previewRow.visibility = View.VISIBLE
-                } else {
-                    previewRow.visibility = View.GONE
-                }
-            }
-
-            fun renderChips() {
-                chipWrap.removeAllViews()
-                aliases.forEach { alias ->
-                    val chip = UiKit.row(activity).apply {
-                        background = UiKit.shape(activity, R.color.accent_soft, AlightGlass.PILL_RADIUS_DP, stroke = false)
-                        setPadding(activity.px(12), activity.px(6), activity.px(8), activity.px(6))
-                        addView(UiKit.label(activity, alias, UiKit.FS_HINT, R.color.accent_ink_soft, bold = true))
-                        val rm = UiKit.vectorIcon(activity, R.drawable.ic_close, 14, R.color.accent_ink_soft, "移除 $alias")
-                        addView(rm)
-                        setOnClickListener {
-                            aliases.remove(alias)
-                            showError("")
-                            renderChips()
-                            refreshPreview()
-                        }
-                    }
-                    chipWrap.addView(chip)
-                }
-                chipWrap.visibility = if (aliases.isEmpty()) View.GONE else View.VISIBLE
-            }
-
-            fun commitDraftChip() {
-                val tokens = splitTokens(draftInput.text.toString())
-                if (tokens.isEmpty()) return
-                for (t in tokens) {
-                    if (aliases.none { it.equals(t, ignoreCase = true) }) aliases.add(t)
-                }
-                draftInput.setText("")
-                showError("")
-                renderChips()
-                refreshPreview()
-            }
-
-            addChipBtn.setOnClickListener { commitDraftChip() }
-            draftInput.setOnEditorActionListener { _, actionId, event ->
-                val enter = actionId == EditorInfo.IME_ACTION_DONE ||
-                    (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-                if (enter) {
-                    commitDraftChip()
-                    true
-                } else {
-                    false
-                }
-            }
-            val watcher = object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    showError("")
-                    refreshPreview()
-                }
-                override fun afterTextChanged(s: Editable?) = Unit
-            }
-            nameInput.addTextChangedListener(watcher)
-            draftInput.addTextChangedListener(watcher)
-
-            val saveBtn = UiKit.pill(activity, if (existing == null) "添加词条" else "保存修改", primary = true, heightDp = 46) {}
-            saveBtn.setOnClickListener {
-                val can = nameInput.text.toString().trim()
-                val list = mergedAliases()
-                if (can.isEmpty()) {
-                    showError("请填写正确写法")
-                    return@setOnClickListener
-                }
-                if (allWords.any { it.id != existing?.id && it.canonical.equals(can, ignoreCase = true) }) {
-                    showError("已有同名词条，请换一个写法")
-                    return@setOnClickListener
-                }
-                if (list.any { it.equals(can, ignoreCase = true) }) {
-                    showError("请移除与正确写法相同的标签")
-                    return@setOnClickListener
-                }
-                saveBtn.isEnabled = false
-                sheet.setLocked(true)
-                val arr = JSONArray(list).toString()
-                val state = existing?.state ?: "active"
-                val prevId = existing?.id.orEmpty()
-                mutate({ Core.saveWord(can, arr, state, prevId) }) { err ->
-                    saveBtn.isEnabled = true
-                    sheet.setLocked(false)
-                    if (err.isNotEmpty()) {
-                        showError(err)
-                    } else {
-                        sheet.dismiss()
+            editor.save.setOnClickListener {
+                val canonical = name.text.toString().trim()
+                val list = aliases.result()
+                when {
+                    canonical.isEmpty() -> { name.requestFocus(); editor.error("请填写正确写法") }
+                    allWords.any { it.id != existing?.id && it.canonical.equals(canonical, true) } ->
+                        editor.error("已有同名词条，请更换写法")
+                    list.any { it.equals(canonical, true) } -> editor.error("请移除与正确写法相同的别名")
+                    else -> editor.submit {
+                        Core.saveWord(canonical, JSONArray(list).toString(), existing?.state ?: "active", existing?.id.orEmpty())
                     }
                 }
             }
-
-            val actionRow = UiKit.row(activity).apply {
-                setPadding(0, activity.px(18), 0, 0)
-                if (existing != null) {
-                    addView(UiKit.pill(activity, "删除", danger = true) {
-                        formBox.visibility = View.GONE
-                        confirmBox.visibility = View.VISIBLE
-                    })
-                    addView(
-                        UiKit.pill(activity, "忽略") {
-                            sheet.setLocked(true)
-                            mutate({ Core.setWordState(existing.id, "ignored") }) { err ->
-                                sheet.setLocked(false)
-                                if (err.isNotEmpty()) showError(err) else sheet.dismiss()
-                            }
-                        },
-                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) },
-                    )
-                    addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                    addView(saveBtn, LinearLayout.LayoutParams(WRAP_CONTENT, activity.px(46)))
-                } else {
-                    addView(saveBtn, LinearLayout.LayoutParams(0, activity.px(46), 1f))
-                }
-            }
-            formBox.addView(actionRow)
-
-            if (existing != null) {
-                confirmBox.addView(
-                    UiKit.label(
-                        activity,
-                        "将从所有设备的词典中删除「${existing.canonical}」。确定继续吗？",
-                        UiKit.FS_BODY,
-                        R.color.muted,
-                    ).apply { setLineSpacing(0f, 1.35f) },
-                )
-                val delErr = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
-                    setPadding(0, activity.px(8), 0, 0)
-                    visibility = View.GONE
-                }
-                confirmBox.addView(delErr)
-                confirmBox.addView(
-                    UiKit.row(activity).apply {
-                        gravity = Gravity.END
-                        setPadding(0, activity.px(18), 0, 0)
-                        addView(UiKit.pill(activity, "返回") {
-                            confirmBox.visibility = View.GONE
-                            formBox.visibility = View.VISIBLE
-                        })
-                        addView(
-                            UiKit.pill(activity, "确认删除", danger = true) {
-                                sheet.setLocked(true)
-                                mutate({ Core.deleteWord(existing.id) }) { err ->
-                                    sheet.setLocked(false)
-                                    if (err.isNotEmpty()) {
-                                        delErr.text = err
-                                        delErr.visibility = View.VISIBLE
-                                    } else {
-                                        sheet.dismiss()
-                                    }
-                                }
-                            },
-                            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(10) },
-                        )
-                    },
-                )
-            }
-
-            renderChips()
-            refreshPreview()
-            body.addView(formBox)
-            body.addView(confirmBox)
+            editor.finish(
+                focus = if (existing == null) name else null,
+                dirty = { name.text.toString().trim() != original || aliases.result() != existing?.aliases.orEmpty() },
+                deleteMessage = existing?.let { "将从所有设备的词典中删除「${it.canonical}」。" },
+                delete = existing?.let { { Core.deleteWord(it.id) } },
+                ignore = existing?.let { { Core.setWordState(it.id, "ignored") } },
+            )
         }.show()
     }
 
-    // ------------------------------------------------------------------ 场景提示组编辑 BottomSheet
-
     private fun openContextEditor(existing: ContextItem?) {
-        val title = if (existing == null) "添加场景提示" else "编辑场景提示"
-        BottomSheet(activity, title) { sheet, body ->
-            val triggers = ArrayList<String>(existing?.triggers.orEmpty())
-            val terms = ArrayList<String>(existing?.terms.orEmpty())
-
-            val formBox = UiKit.column(activity)
-            val confirmBox = UiKit.column(activity).apply { visibility = View.GONE }
-
-            val trigChips = UiKit.ChipFlowLayout(activity)
-            val trigInput = EditText(activity).apply {
-                hint = "例如 前端开发（回车或点 +）"
-                textSize = UiKit.FS_BODY
-                setTextColor(activity.getColor(R.color.ink))
-                setHintTextColor(activity.getColor(R.color.faint))
-                background = null
-                isSingleLine = true
-                setPadding(activity.px(12), activity.px(10), activity.px(8), activity.px(10))
-            }
-            val addTrigBtn = UiKit.iconButton(activity, "添加场景", R.drawable.ic_plus, sizeDp = 40, iconSizeDp = 18) {}
-
-            val termChips = UiKit.ChipFlowLayout(activity)
-            val termInput = EditText(activity).apply {
-                hint = "输入提示词（如 React、Alight）"
-                textSize = UiKit.FS_BODY
-                setTextColor(activity.getColor(R.color.ink))
-                setHintTextColor(activity.getColor(R.color.faint))
-                background = null
-                isSingleLine = true
-                setPadding(activity.px(12), activity.px(10), activity.px(8), activity.px(10))
-            }
-            val addTermBtn = UiKit.iconButton(activity, "添加参考词", R.drawable.ic_plus, sizeDp = 40, iconSizeDp = 18) {}
-
-            val preview = UiKit.label(activity, "", UiKit.FS_HINT, R.color.accent_ink_soft).apply {
-                setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
-                background = UiKit.shape(activity, R.color.surface_low, 12, stroke = false)
-                visibility = View.GONE
-            }
-            val errLabel = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
-                setPadding(0, activity.px(10), 0, 0)
-                visibility = View.GONE
-            }
-
-            fun merged(base: List<String>, draft: EditText): List<String> =
-                (base + splitTokens(draft.text.toString())).distinctBy { it.lowercase() }
-
-            fun refreshPreview() {
-                val tr = merged(triggers, trigInput)
-                val tm = merged(terms, termInput)
-                if (tr.isNotEmpty() && tm.isNotEmpty()) {
-                    preview.text = "说到「${tr.joinToString(" / ")}」时，整理会参考 ${tm.joinToString("、")}。"
-                    preview.visibility = View.VISIBLE
-                } else {
-                    preview.visibility = View.GONE
-                }
-            }
-
-            fun renderList(wrap: UiKit.ChipFlowLayout, list: MutableList<String>) {
-                wrap.removeAllViews()
-                list.forEach { item ->
-                    val chip = UiKit.row(activity).apply {
-                        background = UiKit.shape(activity, R.color.accent_soft, AlightGlass.PILL_RADIUS_DP, stroke = false)
-                        setPadding(activity.px(12), activity.px(6), activity.px(8), activity.px(6))
-                        addView(UiKit.label(activity, item, UiKit.FS_HINT, R.color.accent_ink_soft, bold = true))
-                        addView(UiKit.vectorIcon(activity, R.drawable.ic_close, 14, R.color.accent_ink_soft), LinearLayout.LayoutParams(activity.px(14), activity.px(14)).apply { marginStart = activity.px(6) })
-                        setOnClickListener {
-                            list.remove(item)
-                            errLabel.visibility = View.GONE
-                            renderList(wrap, list)
-                            refreshPreview()
-                        }
-                    }
-                    wrap.addView(chip)
-                }
-                wrap.visibility = if (list.isEmpty()) View.GONE else View.VISIBLE
-            }
-
-            fun wireInput(input: EditText, btn: View, list: MutableList<String>, wrap: UiKit.ChipFlowLayout) {
-                fun commit() {
-                    val toks = splitTokens(input.text.toString())
-                    if (toks.isEmpty()) return
-                    toks.forEach { t -> if (list.none { it.equals(t, ignoreCase = true) }) list.add(t) }
-                    input.setText("")
-                    errLabel.visibility = View.GONE
-                    renderList(wrap, list)
-                    refreshPreview()
-                }
-                btn.setOnClickListener { commit() }
-                input.setOnEditorActionListener { _, actionId, event ->
-                    if (actionId == EditorInfo.IME_ACTION_DONE ||
-                        (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-                    ) {
-                        commit()
-                        true
-                    } else {
-                        false
+        BottomSheet(activity, if (existing == null) "添加场景" else "编辑场景") { sheet, body ->
+            val editor = Editor(sheet, body)
+            val triggers = Tokens(body, "提到这些话题时", "例如 前端开发", existing?.triggers.orEmpty()) { editor.error() }
+            body.addView(View(activity), UiKit.wide(activity).apply { height = activity.px(18) })
+            val terms = Tokens(body, "优先参考这些词", "例如 React、Alight", existing?.terms.orEmpty()) { editor.error() }
+            editor.save.setOnClickListener {
+                val tr = triggers.result()
+                val tm = terms.result()
+                when {
+                    tr.isEmpty() -> { triggers.input.requestFocus(); editor.error("请填写触发词") }
+                    tm.isEmpty() -> { terms.input.requestFocus(); editor.error("请填写参考词") }
+                    else -> editor.submit {
+                        Core.saveContextGroup(existing?.id.orEmpty(), JSONArray(tr).toString(), JSONArray(tm).toString())
                     }
                 }
-                input.addTextChangedListener(object : TextWatcher {
-                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                        errLabel.visibility = View.GONE
-                        refreshPreview()
-                    }
-                    override fun afterTextChanged(s: Editable?) = Unit
-                })
             }
-
-            wireInput(trigInput, addTrigBtn, triggers, trigChips)
-            wireInput(termInput, addTermBtn, terms, termChips)
-
-            formBox.addView(UiKit.label(activity, "提到这些话题时", UiKit.FS_META, R.color.muted, bold = true))
-            formBox.addView(trigChips, UiKit.wide(activity, top = 8))
-            formBox.addView(
-                UiKit.row(activity).apply {
-                    background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
-                    setPadding(0, activity.px(2), activity.px(4), activity.px(2))
-                    addView(trigInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                    addView(addTrigBtn)
-                },
-                UiKit.wide(activity, top = 8, bottom = 14),
+            editor.finish(
+                focus = if (existing == null) triggers.input else null,
+                dirty = { triggers.result() != existing?.triggers.orEmpty() || terms.result() != existing?.terms.orEmpty() },
+                deleteMessage = existing?.let { "将从所有设备删除这组场景提示。" },
+                delete = existing?.let { { Core.deleteContextGroup(it.id) } },
             )
-
-            formBox.addView(UiKit.label(activity, "优先参考这些词", UiKit.FS_META, R.color.muted, bold = true))
-            formBox.addView(termChips, UiKit.wide(activity, top = 8))
-            formBox.addView(
-                UiKit.row(activity).apply {
-                    background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
-                    setPadding(0, activity.px(2), activity.px(4), activity.px(2))
-                    addView(termInput, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                    addView(addTermBtn)
-                },
-                UiKit.wide(activity, top = 8),
-            )
-            formBox.addView(preview, UiKit.wide(activity, top = 12))
-            formBox.addView(errLabel)
-
-            val saveBtn = UiKit.pill(activity, if (existing == null) "添加" else "保存修改", primary = true) {}
-            saveBtn.setOnClickListener {
-                val tr = merged(triggers, trigInput)
-                val tm = merged(terms, termInput)
-                if (tr.isEmpty()) {
-                    errLabel.text = "请至少填写一个触发词"
-                    errLabel.visibility = View.VISIBLE
-                    return@setOnClickListener
-                }
-                if (tm.isEmpty()) {
-                    errLabel.text = "请至少添加一个提示词"
-                    errLabel.visibility = View.VISIBLE
-                    return@setOnClickListener
-                }
-                saveBtn.isEnabled = false
-                sheet.setLocked(true)
-                mutate({
-                    Core.saveContextGroup(
-                        existing?.id.orEmpty(),
-                        JSONArray(tr).toString(),
-                        JSONArray(tm).toString(),
-                    )
-                }) { err ->
-                    saveBtn.isEnabled = true
-                    sheet.setLocked(false)
-                    if (err.isNotEmpty()) {
-                        errLabel.text = err
-                        errLabel.visibility = View.VISIBLE
-                    } else {
-                        sheet.dismiss()
-                    }
-                }
-            }
-            formBox.addView(
-                UiKit.row(activity).apply {
-                    setPadding(0, activity.px(18), 0, 0)
-                    if (existing != null) {
-                        addView(UiKit.pill(activity, "删除", danger = true) {
-                            formBox.visibility = View.GONE
-                            confirmBox.visibility = View.VISIBLE
-                        })
-                    }
-                    addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                    addView(saveBtn)
-                },
-            )
-
-            if (existing != null) {
-                confirmBox.addView(UiKit.label(activity, "确定删除这组场景提示吗？", UiKit.FS_BODY, R.color.muted))
-                confirmBox.addView(
-                    UiKit.row(activity).apply {
-                        gravity = Gravity.END
-                        setPadding(0, activity.px(18), 0, 0)
-                        addView(UiKit.pill(activity, "返回") {
-                            confirmBox.visibility = View.GONE
-                            formBox.visibility = View.VISIBLE
-                        })
-                        addView(
-                            UiKit.pill(activity, "确认删除", danger = true) {
-                                sheet.setLocked(true)
-                                mutate({ Core.deleteContextGroup(existing.id) }) { err ->
-                                    sheet.setLocked(false)
-                                    if (err.isNotEmpty()) {
-                                        confirmBox.visibility = View.GONE
-                                        formBox.visibility = View.VISIBLE
-                                        errLabel.text = err
-                                        errLabel.visibility = View.VISIBLE
-                                    } else {
-                                        sheet.dismiss()
-                                    }
-                                }
-                            },
-                            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(10) },
-                        )
-                    },
-                )
-            }
-
-            renderList(trigChips, triggers)
-            renderList(termChips, terms)
-            refreshPreview()
-            body.addView(formBox)
-            body.addView(confirmBox)
         }.show()
     }
 
@@ -1003,3 +734,7 @@ class DictionaryTab(
         }
     }
 }
+
+internal fun editorTokens(saved: List<String>, draft: String): List<String> =
+    (saved + draft.split(',', '，', '、', '\n', ';', '；').map { it.trim() })
+        .filter { it.isNotEmpty() }.distinctBy { it.lowercase() }

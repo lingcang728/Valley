@@ -232,6 +232,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback) }
             backRegistered = false
         }
+        historyTab.dispose()
         io.shutdown()
         super.onDestroy()
     }

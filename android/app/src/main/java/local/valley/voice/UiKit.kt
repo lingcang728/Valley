@@ -355,6 +355,28 @@ object UiKit {
         fun hasQuery(): Boolean = input.text.isNotBlank()
     }
 
+    /** 单行模式会重设 TextView 的行高约束，统一在最后设置触控高度。 */
+    fun editorInput(context: Context, placeholder: String, value: String = "") = EditText(context).apply {
+        isSingleLine = true
+        textSize = FS_BODY
+        typeface = weight(500)
+        hint = placeholder
+        setText(value)
+        setSelection(length())
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        setTextColor(context.getColor(R.color.ink))
+        setHintTextColor(context.getColor(R.color.faint))
+        setPadding(context.px(14), context.px(10), context.px(14), context.px(10))
+        minHeight = context.px(50)
+        background = editorBackground(context, false)
+        setOnFocusChangeListener { _, focused -> background = editorBackground(context, focused) }
+    }
+
+    fun editorBackground(context: Context, focused: Boolean) =
+        shape(context, R.color.surface_high, 14, stroke = false).apply {
+            if (focused) setStroke(context.px(1), context.getColor(R.color.accent))
+        }
+
     fun searchBox(context: Context, hintText: String, onChange: (String) -> Unit): SearchBar {
         val d = context.resources.displayMetrics.density
         val normalBg = shape(context, R.color.surface_high, 14, stroke = false)
