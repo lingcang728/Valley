@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Path
+import android.graphics.Shader
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
@@ -41,7 +44,6 @@ import kotlin.math.round
 class InsightsTab(
     private val activity: Activity,
     private val io: ExecutorService,
-    private val onRestartModel: (Boolean) -> Unit,
     private val onContentScrolled: () -> Unit = {},
 ) {
     private val reqSeq = AtomicLong(0)
@@ -70,7 +72,7 @@ class InsightsTab(
         pageView = page
         val header = UiKit.row(activity).apply {
             minimumHeight = activity.px(44)
-            addView(UiKit.label(activity, "洞察", UiKit.FS_TITLE, R.color.ink, bold = true))
+            addView(UiKit.pageTitle(activity, "洞察"))
             streakTag = UiKit.tag(activity, "", R.color.accent_soft, R.color.accent_ink_soft).apply {
                 visibility = View.GONE
             }
@@ -99,11 +101,6 @@ class InsightsTab(
             setOnScrollChangeListener { _, _, _, _, _ -> onContentScrolled() }
             addView(page)
         }
-    }
-
-    /** 洞察页不挂载配置引导横幅，把看板空间全部留给数据。 */
-    fun refreshSetup(model: ModelDownload.Now) {
-        @Suppress("UNUSED_EXPRESSION") model
     }
 
     fun refreshData() {
@@ -147,17 +144,9 @@ class InsightsTab(
         val totalMs = o.optLong("total_ms")
         val totalCount = o.optLong("total_count")
         val wpm = o.optLong("wpm")
-        val todayChars = o.optLong("today_chars")
-        val todayMs = o.optLong("today_ms")
-        val todayCount = o.optLong("today_count")
         val streakCur = o.optLong("streak_current")
-        val streakBest = o.optLong("streak_best")
-        val activeYear = o.optLong("active_days_year")
         val totalCost = o.optDouble("total_cost", 0.0)
         val totalApiCalls = o.optLong("total_api_calls")
-        val totalPrompt = o.optLong("total_prompt")
-        val totalHit = o.optLong("total_hit")
-        val totalCompletion = o.optLong("total_completion")
         val todayStr = o.optString("today")
 
         if (streakCur > 0) {
@@ -189,7 +178,6 @@ class InsightsTab(
             }
         }
 
-        val avgPerTurn = if (totalCount > 0) round(totalChars.toDouble() / totalCount).toLong() else 0L
 
         // 1. 4 张核心数字卡（2×2，等宽数字齐线基线）
         val row1 = UiKit.row(activity).apply {
@@ -216,7 +204,7 @@ class InsightsTab(
         bodyBox.addView(row2, UiKit.wide(activity, top = 10))
 
         // 2. 活跃热力图
-        bodyBox.addView(buildHeatmapCard(dayMap, todayStr, activeYear, streakBest), UiKit.wide(activity, top = 12))
+        bodyBox.addView(buildHeatmapCard(dayMap, todayStr), UiKit.wide(activity, top = 12))
 
         // 3. 近 30 天口述字数
         val last30 = buildLast30(dayMap, todayStr)
@@ -224,7 +212,7 @@ class InsightsTab(
 
         // 4. DeepSeek 花费
         bodyBox.addView(
-            buildSpendCard(last30, dayMap, todayStr, totalCost, totalApiCalls, totalPrompt, totalHit, totalCompletion),
+            buildSpendCard(last30, totalCost, totalApiCalls),
             UiKit.wide(activity, top = 12),
         )
         bodyBox.post { onContentScrolled() }
@@ -255,27 +243,25 @@ class InsightsTab(
     }
 
     private fun kpiCard(title: String, value: CharSequence, brand: Boolean): View =
-        UiKit.card(activity, radiusDp = 18).apply {
+        UiKit.card(activity, heroTint = brand).apply {
             setPadding(activity.px(15), activity.px(16), activity.px(15), activity.px(16))
             addView(UiKit.label(activity, title, UiKit.FS_HINT, R.color.muted, bold = false))
             addView(
-                UiKit.numLabel(activity, "", UiKit.FS_DISPLAY, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 700).apply {
+                UiKit.numLabel(activity, "", if (brand) 28f else UiKit.FS_DISPLAY, R.color.ink, weight = 700).apply {
                     text = value
                     gravity = Gravity.CENTER_VERTICAL
                     maxLines = 1
-                    setPadding(0, activity.px(8), 0, 0)
+                    letterSpacing = if (brand) -0.03f else -0.01f
+                    setPadding(0, activity.px(6), 0, activity.px(5))
                 },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
             )
         }
-
     private fun buildHeatmapCard(
         dayMap: Map<String, DayRec>,
         todayStr: String,
-        activeYear: Long,
-        streakBest: Long,
     ): View {
-        val card = UiKit.card(activity, radiusDp = 18).apply {
+        val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(16))
         }
         card.addView(UiKit.label(activity, "活跃", UiKit.FS_SECTION, R.color.ink, bold = true))
@@ -313,24 +299,10 @@ class InsightsTab(
     }
 
     private fun buildWords30Card(slots: List<DaySlot>): View {
-        var sum = 0L
-        var active = 0
-        var peak = 0L
-        var totalN = 0L
-        for (s in slots) {
-            val r = s.rec ?: continue
-            if (r.chars > 0) {
-                sum += r.chars
-                totalN += r.count
-                active++
-                if (r.chars > peak) peak = r.chars
-            }
-        }
-        val avg = if (active > 0) sum / active else 0L
-
-        val card = UiKit.card(activity, radiusDp = 18).apply {
+        val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
+        val totalN = slots.sumOf { it.rec?.count ?: 0L }
         val head = UiKit.row(activity).apply {
             addView(UiKit.label(activity, "近 30 天口述字数", UiKit.FS_SECTION, R.color.ink, bold = true))
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
@@ -353,22 +325,10 @@ class InsightsTab(
 
     private fun buildSpendCard(
         slots: List<DaySlot>,
-        dayMap: Map<String, DayRec>,
-        todayStr: String,
         totalCost: Double,
         totalApiCalls: Long,
-        totalPrompt: Long,
-        totalHit: Long,
-        totalCompletion: Long,
     ): View {
-        val monthPrefix = if (todayStr.length >= 7) todayStr.substring(0, 7) else ""
-        var monthCost = 0.0
-        for ((k, v) in dayMap) {
-            if (monthPrefix.isNotEmpty() && k.startsWith(monthPrefix)) monthCost += v.cost
-        }
-        val hitRate = if (totalPrompt > 0) ((totalHit * 100.0) / totalPrompt).toInt().coerceIn(0, 100) else 0
-
-        val card = UiKit.card(activity, radiusDp = 18).apply {
+        val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val head = UiKit.row(activity).apply {
@@ -397,19 +357,6 @@ class InsightsTab(
         card.addView(chart, UiKit.wide(activity, top = 12))
         return card
     }
-
-    private fun miniStat(labelText: String, valueText: String, brand: Boolean): View =
-        UiKit.well(activity, radiusDp = 12).apply {
-            setPadding(activity.px(10), activity.px(10), activity.px(10), activity.px(10))
-            addView(UiKit.label(activity, labelText, UiKit.FS_META, R.color.muted))
-            addView(
-                UiKit.numLabel(activity, valueText, UiKit.FS_LABEL, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 600)
-                    .apply {
-                        setPadding(0, activity.px(4), 0, 0)
-                        maxLines = 1
-                    },
-            )
-        }
 
     private fun parseDayCal(dayStr: String): Calendar {
         val cal = Calendar.getInstance()
@@ -611,6 +558,14 @@ class InsightsTab(
         private val maxVal = values.maxOrNull() ?: 0.0
         private var selected = -1
         private val rect = RectF()
+        private val path = Path()
+        private val stubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = context.getColor(R.color.surface_high)
+            alpha = 89
+        }
+        private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = context.getColor(R.color.accent_soft)
+        }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
@@ -620,27 +575,58 @@ class InsightsTab(
 
         override fun onDraw(c: Canvas) {
             val w = width.toFloat()
-            val top = 18 * d
+            val top = 22 * d
             val bottom = height - 20 * d
             val chartH = (bottom - top).coerceAtLeast(10f)
             c.drawLine(0f, top, w, top, dashPaint)
             c.drawLine(0f, bottom, w, bottom, linePaint)
-            if (maxVal > 0.0) {
-                c.drawText(formatMax(maxVal), 0f, top - 4 * d, textPaint)
+            if (maxVal > 0.0 && selected < 0) {
+                c.drawText(formatMax(maxVal), 0f, top - 6 * d, textPaint)
             }
             val n = values.size.coerceAtLeast(1)
             val gap = 2.5f * d
             val barW = max(2f, (w - gap * (n - 1)) / n)
-            val normalColor = mix(context.getColor(R.color.card), context.getColor(R.color.accent), 0.85f)
             val activeColor = context.getColor(R.color.accent_ink_soft)
+            val accentColor = context.getColor(R.color.accent)
 
             values.forEachIndexed { i, v ->
-                if (v <= 0.0 || maxVal <= 0.0) return@forEachIndexed
-                val h = max(3f * d, ((v / maxVal) * chartH * 0.88).toFloat())
                 val x = i * (barW + gap)
-                barPaint.color = if (i == selected) activeColor else normalColor
+                if (v <= 0.0 || maxVal <= 0.0) {
+                    rect.set(x, bottom - 3 * d, x + barW, bottom)
+                    c.drawRoundRect(rect, 1.5f * d, 1.5f * d, stubPaint)
+                    return@forEachIndexed
+                }
+                val h = max(3f * d, ((v / maxVal) * chartH * 0.88).toFloat())
                 rect.set(x, bottom - h, x + barW, bottom)
-                c.drawRoundRect(rect, 2.5f * d, 2.5f * d, barPaint)
+                barPaint.shader = LinearGradient(
+                    0f, bottom - h, 0f, bottom,
+                    if (i == selected) activeColor else accentColor,
+                    if (i == selected) activeColor else mix(context.getColor(R.color.card), accentColor, 0.82f),
+                    Shader.TileMode.CLAMP,
+                )
+                val topR = 4 * d
+                val bottomR = 1.5f * d
+                path.reset()
+                path.addRoundRect(
+                    rect,
+                    floatArrayOf(topR, topR, topR, topR, bottomR, bottomR, bottomR, bottomR),
+                    Path.Direction.CW,
+                )
+                c.drawPath(path, barPaint)
+            }
+
+            if (selected in values.indices) {
+                val label = formatMax(values[selected])
+                textPaint.color = activeColor
+                textPaint.textAlign = Paint.Align.CENTER
+                val bubbleW = max(48 * d, textPaint.measureText(label) + 18 * d)
+                val cx = selected * (barW + gap) + barW / 2f
+                val left = (cx - bubbleW / 2f).coerceIn(0f, (w - bubbleW).coerceAtLeast(0f))
+                rect.set(left, 0f, left + bubbleW, 16 * d)
+                c.drawRoundRect(rect, 8 * d, 8 * d, bubblePaint)
+                c.drawText(label, left + bubbleW / 2f, 11.5f * d, textPaint)
+                textPaint.color = context.getColor(R.color.faint)
+                textPaint.textAlign = Paint.Align.LEFT
             }
 
             textPaint.textAlign = Paint.Align.LEFT

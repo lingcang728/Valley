@@ -335,7 +335,7 @@ class FloatingBlurDock(
     private val d = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val padDp = 4f
-    private val barHeightPx = (60f * d).roundToInt()
+    private val barHeightPx = (54f * d).roundToInt()
 
     private var stops: List<SegmentStops.Stop> = emptyList()
     private var selectedIndex = initialIndex.coerceIn(0, (titles.size - 1).coerceAtLeast(0))
@@ -398,21 +398,17 @@ class FloatingBlurDock(
     private val clipPath = Path()
     private val barRect = RectF()
     private val thumbRect = RectF()
-    private val iconRect = RectF()
+    private val navIcons = listOf(
+        R.drawable.ic_insights, R.drawable.ic_history, R.drawable.ic_dictionary, R.drawable.ic_settings,
+    ).map { context.getDrawable(it)!!.mutate() }
 
     private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val thumbRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-        strokeWidth = 1.85f * d
-    }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = min(12f * resources.displayMetrics.scaledDensity, 16f * d)
+        textSize = min(11.5f * resources.displayMetrics.scaledDensity, 15f * d)
         textAlign = Paint.Align.CENTER
         typeface = UiKit.weight(500)
     }
@@ -434,12 +430,12 @@ class FloatingBlurDock(
             outlineSpotShadowColor = 0xAA000000.toInt()
             outlineAmbientShadowColor = 0x80000000.toInt()
         } else {
-            outlineSpotShadowColor = 0x2E142E26
-            outlineAmbientShadowColor = 0x1A142E26
+            outlineSpotShadowColor = 0x22142E26
+            outlineAmbientShadowColor = 0x18142E26
         }
     }
 
-    /** 通知底层内容已滚动/翻页，下次 VSync 仅重录 60dp 胶囊投影条。 */
+    /** 通知底层内容已滚动/翻页，下次 VSync 仅重录 54dp 胶囊投影条。 */
     fun invalidateBlur() {
         if (capturing) return
         blurDirty = true
@@ -501,7 +497,7 @@ class FloatingBlurDock(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val maxW = MeasureSpec.getSize(widthMeasureSpec)
-        val desiredW = min(maxW, (360f * d).roundToInt())
+        val desiredW = min(maxW, (336f * d).roundToInt())
         setMeasuredDimension(resolveSize(desiredW, widthMeasureSpec), resolveSize(barHeightPx, heightMeasureSpec))
     }
 
@@ -602,7 +598,7 @@ class FloatingBlurDock(
         val mutedCol = context.getColor(R.color.muted)
         val thumbCenterDp = thumbLeftDp + thumbWidthDp / 2f
 
-        val iconSize = 19f * d
+        val iconSize = 18f * d
         val fm = labelPaint.fontMetrics
         val gap = 3f * d
         val iconTop = (h - iconSize - gap - (fm.descent - fm.ascent)) / 2f
@@ -754,37 +750,10 @@ class FloatingBlurDock(
     }
 
     private fun drawNavIcon(c: Canvas, kind: Int, ox: Float, oy: Float, s: Float, color: Int) {
-        iconPaint.color = color
-        iconPaint.style = Paint.Style.STROKE
-        when (kind) {
-            0 -> {
-                c.drawLine(ox + s * 0.22f, oy + s * 0.78f, ox + s * 0.22f, oy + s * 0.48f, iconPaint)
-                c.drawLine(ox + s * 0.50f, oy + s * 0.78f, ox + s * 0.50f, oy + s * 0.22f, iconPaint)
-                c.drawLine(ox + s * 0.78f, oy + s * 0.78f, ox + s * 0.78f, oy + s * 0.36f, iconPaint)
-            }
-            1 -> {
-                c.drawCircle(ox + s * 0.50f, oy + s * 0.50f, s * 0.36f, iconPaint)
-                c.drawLine(ox + s * 0.50f, oy + s * 0.50f, ox + s * 0.50f, oy + s * 0.30f, iconPaint)
-                c.drawLine(ox + s * 0.50f, oy + s * 0.50f, ox + s * 0.66f, oy + s * 0.58f, iconPaint)
-            }
-            2 -> {
-                iconRect.set(ox + s * 0.20f, oy + s * 0.16f, ox + s * 0.80f, oy + s * 0.84f)
-                c.drawRoundRect(iconRect, 2.5f * d, 2.5f * d, iconPaint)
-                c.drawLine(ox + s * 0.34f, oy + s * 0.38f, ox + s * 0.66f, oy + s * 0.38f, iconPaint)
-                c.drawLine(ox + s * 0.34f, oy + s * 0.54f, ox + s * 0.60f, oy + s * 0.54f, iconPaint)
-                c.drawLine(ox + s * 0.34f, oy + s * 0.70f, ox + s * 0.52f, oy + s * 0.70f, iconPaint)
-            }
-            else -> {
-                c.drawLine(ox + s * 0.16f, oy + s * 0.28f, ox + s * 0.84f, oy + s * 0.28f, iconPaint)
-                c.drawLine(ox + s * 0.16f, oy + s * 0.52f, ox + s * 0.84f, oy + s * 0.52f, iconPaint)
-                c.drawLine(ox + s * 0.16f, oy + s * 0.76f, ox + s * 0.84f, oy + s * 0.76f, iconPaint)
-                iconPaint.style = Paint.Style.FILL
-                c.drawCircle(ox + s * 0.36f, oy + s * 0.28f, 2.3f * d, iconPaint)
-                c.drawCircle(ox + s * 0.66f, oy + s * 0.52f, 2.3f * d, iconPaint)
-                c.drawCircle(ox + s * 0.42f, oy + s * 0.76f, 2.3f * d, iconPaint)
-                iconPaint.style = Paint.Style.STROKE
-            }
-        }
+        val icon = navIcons[kind.coerceIn(navIcons.indices)]
+        icon.setTint(color)
+        icon.setBounds(ox.roundToInt(), oy.roundToInt(), (ox + s).roundToInt(), (oy + s).roundToInt())
+        icon.draw(c)
     }
 }
 
@@ -991,16 +960,11 @@ fun switchRow(
         }
         addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.px(6) })
         if (help != null) {
-            val helpBtn = UiKit.label(context, "?", UiKit.FS_META, R.color.muted, bold = true).apply {
-                contentDescription = "${title}说明"
-                gravity = Gravity.CENTER
-                minWidth = context.px(32)
-                minHeight = context.px(32)
-                background = UiKit.ripple(context, R.color.surface_high, radiusDp = 16)
-                setOnClickListener { help() }
-            }
-            addView(helpBtn, LinearLayout.LayoutParams(context.px(32), context.px(32)).apply {
-                marginEnd = context.px(8)
+            val helpBtn = UiKit.iconButton(
+                context, "${title}说明", R.drawable.ic_help, sizeDp = 40, iconSizeDp = 18,
+            ) { help() }
+            addView(helpBtn, LinearLayout.LayoutParams(context.px(40), context.px(40)).apply {
+                marginEnd = context.px(4)
             })
         }
         addView(toggle)
