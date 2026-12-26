@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 历史页（原生安卓 M3 重构）：
- * - 紧凑单行顶栏（标题 + 计数 + 来源切换 + 日历图标）+ 纤薄搜索栏 + 轻量时间过滤芯片，告别 40% 屏高三明治堆叠；
+ * - 顶行按来源切换，搜索栏下方集中放置时间筛选和日历；每天一组，正文与复制键同排。
  * - 全面迁移至 `RecyclerView` + 后台预解析 `UiEntry`（滚动期零 JSON 解析 / 零 SimpleDateFormat 分配）+ 局部刷新；
  * - 右上角复制，点正文展开原话、耗时、翻译、收词与删除。
  */
@@ -115,7 +115,7 @@ class HistoryTab(
     private lateinit var setupBox: LinearLayout
     private lateinit var countView: TextView
     private lateinit var searchBar: UiKit.SearchBar
-    private val chipSpecs = listOf("全部" to 4, "今天" to 0, "近 7 天" to 1, "近 30 天" to 3)
+    private val chipSpecs = listOf("全部时间" to 4, "今天" to 0, "近 7 天" to 1, "近 30 天" to 3)
     private val rangeChips = ArrayList<TextView>()
     private lateinit var filterBanner: LinearLayout
     private lateinit var pullStatus: TextView
@@ -171,7 +171,7 @@ class HistoryTab(
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
         }
         val topBar = UiKit.column(activity).apply {
-            setPadding(activity.px(16), activity.px(14), activity.px(12), activity.px(10))
+            setPadding(activity.px(16), activity.px(10), activity.px(16), 0)
         }
         val titleRow = UiKit.row(activity).apply {
             minimumHeight = activity.px(44)
@@ -191,10 +191,6 @@ class HistoryTab(
                 loadFirstPage()
             }
             addView(seg)
-            val calBtn = UiKit.iconButton(activity, "按日期查找", R.drawable.ic_calendar) {
-                openDatePicker()
-            }
-            addView(calBtn, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(4) })
         }
         topBar.addView(titleRow)
 
@@ -206,31 +202,27 @@ class HistoryTab(
             main.removeCallbacks(searchDebouncer)
             main.postDelayed(searchDebouncer, 160L)
         }
-        topBar.addView(searchBar.view, UiKit.wide(activity, top = 8).apply { marginEnd = activity.px(4) })
+        topBar.addView(searchBar.view, UiKit.wide(activity, top = 8))
 
         // 轻量单行时间筛选芯片（替代厚重的双轨道堆叠）
-        val chipRow = UiKit.row(activity).apply {
-            setPadding(0, activity.px(8), activity.px(4), 0)
-        }
+        val chipRow = UiKit.row(activity)
         chipSpecs.forEachIndexed { pos, (label, idx) ->
             val chip = UiKit.numLabel(activity, label, UiKit.FS_META, R.color.muted, weight = 500).apply {
                 gravity = Gravity.CENTER
                 minHeight = activity.px(32)
                 includeFontPadding = false
-                setPadding(activity.px(12), 0, activity.px(12), 0)
+                setPadding(activity.px(10), 0, activity.px(10), 0)
                 UiKit.pressFeedback(this)
                 setOnClickListener {
                     pinnedDay = ""
                     rangeIdx = idx
-                    updateRangeChips()
                     clearTranslation()
-                    renderFilterBanner()
                     loadFirstPage()
                 }
             }
             rangeChips.add(chip)
             chipRow.addView(chip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                if (pos > 0) marginStart = activity.px(6)
+                if (pos > 0) marginStart = activity.px(4)
             })
         }
         updateRangeChips()
@@ -243,7 +235,13 @@ class HistoryTab(
                 false
             }
         }
-        topBar.addView(chipScroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        val dateTools = UiKit.row(activity).apply {
+            addView(chipScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(UiKit.iconButton(activity, "按日期查找", R.drawable.ic_calendar, sizeDp = 44) {
+                openDatePicker()
+            })
+        }
+        topBar.addView(dateTools, UiKit.wide(activity, top = 3))
 
         filterBanner = UiKit.row(activity).apply {
             setPadding(activity.px(2), activity.px(8), activity.px(4), 0)
@@ -286,13 +284,11 @@ class HistoryTab(
         val activeIdx = if (pinnedDay.isNotEmpty() || query.isNotEmpty()) -1 else rangeIdx
         rangeChips.forEachIndexed { pos, chip ->
             val on = chipSpecs[pos].second == activeIdx
-            chip.setTextColor(activity.getColor(if (on) R.color.ink else R.color.muted))
+            chip.isSelected = on
+            chip.setTextColor(activity.getColor(if (on) R.color.accent_ink_soft else R.color.muted))
             chip.typeface = UiKit.weight(if (on) 600 else 500)
             chip.background = UiKit.ripple(
-                activity,
-                if (on && AlightGlass.isDark(activity)) R.color.accent_soft else if (on) R.color.thumb else null,
-                radiusDp = AlightGlass.PILL_RADIUS_DP,
-                stroke = on,
+                activity, if (on) R.color.accent_soft else null, radiusDp = AlightGlass.PILL_RADIUS_DP,
             )
         }
     }
@@ -1122,8 +1118,9 @@ class HistoryTab(
     private class FooterVH(root: LinearLayout, val label: TextView, val actionRow: LinearLayout) : RecyclerView.ViewHolder(root)
 
     private class EntryVH(
-        root: LinearLayout,
         val card: LinearLayout,
+        val separator: View,
+        val metaRow: LinearLayout,
         val clockView: TextView,
         val sourceView: TextView,
         val durationView: TextView,
@@ -1147,7 +1144,9 @@ class HistoryTab(
         val translateBtn: TextView,
         val collectBtn: TextView,
         val deleteBtn: TextView,
-    ) : RecyclerView.ViewHolder(root)
+    ) : RecyclerView.ViewHolder(card) {
+        var shapeKey = -1
+    }
 
     private inner class HistoryAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount(): Int = rows.size
@@ -1165,7 +1164,6 @@ class HistoryTab(
                 val cnt = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted, weight = 500)
                 val box = UiKit.row(activity).apply {
                     layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-                    setPadding(activity.px(4), activity.px(16), activity.px(4), activity.px(8))
                     addView(lbl)
                     addView(sub, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) })
                     addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
@@ -1192,37 +1190,44 @@ class HistoryTab(
         }
 
         private fun createEntryVH(): EntryVH {
-            val wrap = UiKit.column(activity).apply {
+            val card = UiKit.column(activity).apply {
                 layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-                setPadding(0, 0, 0, activity.px(10))
+                setPadding(activity.px(16), 0, activity.px(6), 0)
             }
-            val card = UiKit.card(activity).apply {
-                setPadding(activity.px(14), activity.px(10), activity.px(14), activity.px(14))
-            }
+            val separator = UiKit.line(activity, startDp = 0, endDp = 10)
+            card.addView(separator)
 
-            val clockView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted, weight = 500)
+            // 复制键始终对齐首行，正文换行不改变命中区域。首行本身承担上下留白。
+            val bodyView = UiKit.label(activity, "", UiKit.FS_LABEL, R.color.ink).apply {
+                includeFontPadding = false
+                minHeight = activity.px(48)
+                gravity = Gravity.CENTER_VERTICAL
+                setLineSpacing(activity.px(5).toFloat(), 1f)
+                setPadding(0, activity.px(13), 0, activity.px(13))
+            }
+            val copyBtn = UiKit.iconButton(
+                activity, "复制记录", R.drawable.ic_copy, sizeDp = 48, iconSizeDp = 18,
+            ) {}
+            val summary = UiKit.row(activity).apply {
+                gravity = Gravity.TOP
+                isBaselineAligned = false
+                setPadding(0, activity.px(4), 0, activity.px(4))
+                addView(bodyView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(copyBtn, LinearLayout.LayoutParams(activity.px(48), activity.px(48)).apply {
+                    marginStart = activity.px(4)
+                })
+            }
+            card.addView(summary, UiKit.wide(activity))
+
+            val clockView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted)
             val sourceView = UiKit.tag(activity, "", R.color.accent_soft, R.color.accent_ink_soft)
             val durationView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.muted, weight = 400)
-            val copyBtn = UiKit.iconButton(
-                activity, "复制记录", R.drawable.ic_copy, sizeDp = 44, iconSizeDp = 18,
-            ) {}
-            val topRow = UiKit.row(activity).apply {
+            val metaRow = UiKit.row(activity).apply {
                 addView(clockView)
                 addView(sourceView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) })
                 addView(durationView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(8) })
-                addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-                addView(copyBtn, LinearLayout.LayoutParams(activity.px(44), activity.px(44)).apply {
-                    marginStart = activity.px(4)
-                    marginEnd = -activity.px(8)
-                })
             }
-            card.addView(topRow, UiKit.wide(activity))
-
-            val bodyView = UiKit.label(activity, "", UiKit.FS_LABEL, R.color.ink).apply {
-                setLineSpacing(0f, 1.48f)
-                setPadding(0, activity.px(2), activity.px(2), 0)
-            }
-            card.addView(bodyView, UiKit.wide(activity))
+            card.addView(metaRow, UiKit.wide(activity))
 
             val trBox = UiKit.well(activity, radiusDp = AlightGlass.INSET_RADIUS_DP).apply {
                 setPadding(activity.px(12), activity.px(10), activity.px(12), activity.px(10))
@@ -1253,7 +1258,7 @@ class HistoryTab(
                 marginStart = activity.px(8)
             })
             trBox.addView(trActionRow)
-            card.addView(trBox, UiKit.wide(activity, top = 10))
+            card.addView(trBox, UiKit.wide(activity, top = 10).apply { marginEnd = activity.px(10) })
 
             val detailBox = UiKit.column(activity).apply {
                 setPadding(0, activity.px(10), 0, 0)
@@ -1300,11 +1305,10 @@ class HistoryTab(
             detailBox.addView(draftView)
             detailBox.addView(metaView)
             detailBox.addView(detailActionRow)
-            card.addView(detailBox)
-            wrap.addView(card)
+            card.addView(detailBox, UiKit.wide(activity, bottom = 14).apply { marginEnd = activity.px(10) })
 
             return EntryVH(
-                wrap, card, clockView, sourceView, durationView, copyBtn, bodyView,
+                card, separator, metaRow, clockView, sourceView, durationView, copyBtn, bodyView,
                 trBox, trLangBtn, trCloseBtn, trContentView, trActionRow, trCopyBtn, trRetryBtn,
                 detailBox, rawHeaderRow, rawCopyBtn, rawView, draftLabel, draftView, metaView,
                 detailActionRow, translateBtn, collectBtn, deleteBtn,
@@ -1316,6 +1320,7 @@ class HistoryTab(
                 is Row.DayHeader -> {
                     val vh = holder as HeaderVH
                     val parts = row.label.split(" · ", limit = 2)
+                    vh.itemView.setPadding(activity.px(4), activity.px(if (position == 0) 6 else 18), activity.px(4), activity.px(8))
                     vh.label.text = parts[0]
                     vh.subLabel.text = parts.getOrElse(1) { "" }
                     vh.subLabel.visibility = if (parts.size > 1) View.VISIBLE else View.GONE
@@ -1348,7 +1353,18 @@ class HistoryTab(
                         vh.actionRow.visibility = View.GONE
                     }
                 }
-                is Row.Item -> bindEntry(holder as EntryVH, row.entry)
+                is Row.Item -> {
+                    val h = holder as EntryVH
+                    val first = rows.getOrNull(position - 1) !is Row.Item
+                    val last = rows.getOrNull(position + 1) !is Row.Item
+                    val shape = (if (first) 1 else 0) or (if (last) 2 else 0)
+                    if (h.shapeKey != shape) {
+                        h.shapeKey = shape
+                        h.card.background = AlightGlass.groupedRowRipple(activity, first, last)
+                        h.separator.visibility = if (first) View.GONE else View.VISIBLE
+                    }
+                    bindEntry(h, row.entry)
+                }
             }
         }
 
@@ -1359,10 +1375,7 @@ class HistoryTab(
             val copied = copiedId == e.id
             val rawCopied = copiedRawId == e.id
 
-            val metaVisibility = if (expanded) View.VISIBLE else View.GONE
-            h.clockView.visibility = metaVisibility
-            h.sourceView.visibility = metaVisibility
-            h.durationView.visibility = metaVisibility
+            h.metaRow.visibility = if (expanded) View.VISIBLE else View.GONE
             h.clockView.text = e.clockStr
             h.sourceView.text = if (e.source == "phone") "手机" else "电脑"
             h.durationView.text = e.durStr
@@ -1427,7 +1440,7 @@ class HistoryTab(
                 h.trBox.visibility = View.GONE
             }
 
-            if (expanded || rawMatch) {
+            if (expanded || (rawMatch && e.showRawDiff)) {
                 h.detailBox.visibility = View.VISIBLE
                 h.rawHeaderRow.visibility = if (e.showRawDiff) View.VISIBLE else View.GONE
                 h.rawView.visibility = if (e.showRawDiff) View.VISIBLE else View.GONE

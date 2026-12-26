@@ -10,13 +10,13 @@ import android.graphics.Shader
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
-import android.graphics.drawable.GradientDrawable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.AbsoluteSizeSpan
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -34,11 +34,28 @@ import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.round
+import kotlin.math.roundToLong
+
+/** 当日统计与累计统计使用同一来源筛选。语速是当日均值，不做累加。 */
+internal data class TodayStats(val chars: Long, val ms: Long, val count: Long) {
+    val speed: Long? get() = if (ms > 0) (chars * 60_000.0 / ms).roundToLong() else null
+
+    fun duration(): String {
+        val seconds = ms / 1000
+        val minutes = seconds / 60
+        return when {
+            ms in 1..999 -> "不足 1 秒"
+            seconds < 60 -> "$seconds 秒"
+            minutes < 60 -> "$minutes 分" + if (seconds % 60 > 0) " ${seconds % 60} 秒" else ""
+            else -> "${minutes / 60} 时" + if (minutes % 60 > 0) " ${minutes % 60} 分" else ""
+        }
+    }
+}
 
 /**
  * 洞察页（原生安卓 M3 重构）：
  * - 全指标开启 `tnum` 等宽齐线数字；「8 小时 37 分」用主数字 26sp + 柔和单位 13.5sp 与相邻卡片视觉基线齐平；
- * - 去除卡片内教学灰字（如「终稿字数 ÷ 录音时长」「点按或拖动方格查看当天字数」），默认展示最近真实活跃日数据；
+ * - 去除卡片内教学灰字（如「终稿字数 ÷ 录音时长」「点按或拖动方格查看当天字数」），点选热力图时显示对应日期和字数；
  * - 热力图与柱状图横滑时干净锁住外层 `ViewPager2`，避免手势误切页。
  */
 class InsightsTab(
@@ -148,6 +165,7 @@ class InsightsTab(
         val totalCost = o.optDouble("total_cost", 0.0)
         val totalApiCalls = o.optLong("total_api_calls")
         val todayStr = o.optString("today")
+        val today = TodayStats(o.optLong("today_chars"), o.optLong("today_ms"), o.optLong("today_count"))
 
         if (streakCur > 0) {
             streakTag.text = "连续 $streakCur 天"
@@ -178,25 +196,24 @@ class InsightsTab(
             }
         }
 
-
         // 1. 4 张核心数字卡（2×2，等宽数字齐线基线）
         val row1 = UiKit.row(activity).apply {
             addView(
-                kpiCard("口述字数", UiKit.formatCount(totalChars), brand = true),
+                kpiCard("口述字数", UiKit.formatCount(totalChars), "+${UiKit.formatCount(today.chars)} 字", brand = true),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = activity.px(10) },
             )
             addView(
-                kpiCard("总口述时长", styledDuration(totalMs), brand = false),
+                kpiCard("总口述时长", styledDuration(totalMs), today.duration()),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f),
             )
         }
         val row2 = UiKit.row(activity).apply {
             addView(
-                kpiCard("每分钟字数", UiKit.formatCount(wpm), brand = false),
+                kpiCard("每分钟字数", UiKit.formatCount(wpm), today.speed?.let { "${UiKit.formatCount(it)} 字/分" } ?: "—"),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { marginEnd = activity.px(10) },
             )
             addView(
-                kpiCard("听写次数", UiKit.formatCount(totalCount), brand = false),
+                kpiCard("听写次数", UiKit.formatCount(totalCount), "+${UiKit.formatCount(today.count)} 次"),
                 LinearLayout.LayoutParams(0, MATCH_PARENT, 1f),
             )
         }
@@ -242,21 +259,24 @@ class InsightsTab(
         return sb
     }
 
-    private fun kpiCard(title: String, value: CharSequence, brand: Boolean): View =
+    private fun kpiCard(title: String, value: CharSequence, daily: String, brand: Boolean = false): View =
         UiKit.card(activity, heroTint = brand).apply {
-            setPadding(activity.px(15), activity.px(16), activity.px(15), activity.px(16))
+            setPadding(activity.px(15), activity.px(13), activity.px(15), activity.px(13))
             addView(UiKit.label(activity, title, UiKit.FS_HINT, R.color.muted, bold = false))
             addView(
                 UiKit.numLabel(activity, "", if (brand) 28f else UiKit.FS_DISPLAY, R.color.ink, weight = 700).apply {
                     text = value
                     gravity = Gravity.CENTER_VERTICAL
                     maxLines = 1
+                    setAutoSizeTextTypeUniformWithConfiguration(18, if (brand) 28 else 26, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
                     letterSpacing = if (brand) -0.03f else -0.01f
-                    setPadding(0, activity.px(6), 0, activity.px(5))
+                    setPadding(0, activity.px(4), 0, activity.px(4))
                 },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
             )
+            addView(UiKit.numLabel(activity, "今日 $daily", UiKit.FS_META, R.color.accent_ink_soft))
         }
+
     private fun buildHeatmapCard(
         dayMap: Map<String, DayRec>,
         todayStr: String,
@@ -264,8 +284,15 @@ class InsightsTab(
         val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(16))
         }
-        card.addView(UiKit.label(activity, "活跃", UiKit.FS_SECTION, R.color.ink, bold = true))
-        val heatmap = HeatmapView(activity, dayMap, todayStr) { _, _ -> }
+        val selectedDay = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.accent_ink_soft)
+        card.addView(UiKit.row(activity).apply {
+            addView(UiKit.label(activity, "活跃", UiKit.FS_SECTION, R.color.ink, bold = true),
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(selectedDay)
+        })
+        val heatmap = HeatmapView(activity, dayMap, todayStr) { date, rec ->
+            selectedDay.text = "$date · ${UiKit.formatCount(rec?.chars ?: 0L)} 字"
+        }
         val scroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -280,19 +307,17 @@ class InsightsTab(
         return card
     }
 
-    private data class DaySlot(val key: String, val label: String, val shortDate: String, val rec: DayRec?)
+    private data class DaySlot(val shortDate: String, val rec: DayRec?)
 
     private fun buildLast30(dayMap: Map<String, DayRec>, todayStr: String): List<DaySlot> {
         val cal = parseDayCal(todayStr)
         val fmtKey = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        val weekdays = arrayOf("日", "一", "二", "三", "四", "五", "六")
         cal.add(Calendar.DAY_OF_MONTH, -29)
         return List(30) {
             val key = fmtKey.format(cal.time)
             val m = cal.get(Calendar.MONTH) + 1
             val d = cal.get(Calendar.DAY_OF_MONTH)
-            val w = weekdays[(cal.get(Calendar.DAY_OF_WEEK) - 1).coerceIn(0, 6)]
-            val slot = DaySlot(key, "${m}月${d}日 周$w", "$m/$d", dayMap[key])
+            val slot = DaySlot("$m/$d", dayMap[key])
             cal.add(Calendar.DAY_OF_MONTH, 1)
             slot
         }
@@ -316,9 +341,9 @@ class InsightsTab(
         val chart = BarChartView(
             activity,
             values,
-            slots.first().shortDate,
+            slots.map { it.shortDate },
             formatMax = { "${UiKit.formatCount(it.toLong())} 字" },
-        ) { _ -> }
+        )
         card.addView(chart, UiKit.wide(activity, top = 12))
         return card
     }
@@ -351,9 +376,9 @@ class InsightsTab(
         val chart = BarChartView(
             activity,
             slots.map { it.rec?.cost ?: 0.0 },
-            slots.first().shortDate,
+            slots.map { it.shortDate },
             formatMax = { UiKit.formatYuan(it) },
-        ) { _ -> }
+        )
         card.addView(chart, UiKit.wide(activity, top = 12))
         return card
     }
@@ -534,9 +559,8 @@ class InsightsTab(
     private class BarChartView(
         context: Context,
         private val values: List<Double>,
-        private val firstDate: String,
+        private val dates: List<String>,
         private val formatMax: (Double) -> String,
-        private val onPick: (Int) -> Unit,
     ) : View(context) {
         private val d = resources.displayMetrics.density
         private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -616,7 +640,7 @@ class InsightsTab(
             }
 
             if (selected in values.indices) {
-                val label = formatMax(values[selected])
+                val label = "${dates[selected]} · ${formatMax(values[selected])}"
                 textPaint.color = activeColor
                 textPaint.textAlign = Paint.Align.CENTER
                 val bubbleW = max(48 * d, textPaint.measureText(label) + 18 * d)
@@ -630,22 +654,46 @@ class InsightsTab(
             }
 
             textPaint.textAlign = Paint.Align.LEFT
-            c.drawText(firstDate, 0f, height - 3 * d, textPaint)
+            c.drawText(dates.first(), 0f, height - 3 * d, textPaint)
             textPaint.textAlign = Paint.Align.RIGHT
             c.drawText("今天", w, height - 3 * d, textPaint)
             textPaint.textAlign = Paint.Align.LEFT
         }
 
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private var downX = 0f
+        private var downY = 0f
+        private var dragging = false
+
+        private fun pick(x: Float) {
+            val idx = (x / width.coerceAtLeast(1) * values.size).toInt().coerceIn(values.indices)
+            if (idx != selected) {
+                selected = idx
+                invalidate()
+            }
+        }
+
         override fun onTouchEvent(e: MotionEvent): Boolean {
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
-                    val idx = ((e.x / width.coerceAtLeast(1)) * values.size).toInt().coerceIn(0, values.lastIndex)
-                    if (idx != selected) {
-                        selected = idx
-                        invalidate()
-                        onPick(idx)
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x
+                    downY = e.y
+                    dragging = false
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = abs(e.x - downX)
+                    val dy = abs(e.y - downY)
+                    if (!dragging && dy > slop && dy > dx) {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        return false
                     }
-                    if (e.actionMasked == MotionEvent.ACTION_DOWN) parent?.requestDisallowInterceptTouchEvent(true)
+                    if (dx > slop) dragging = true
+                    if (dragging) pick(e.x)
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (dragging || abs(e.y - downY) <= slop) pick(e.x)
+                    parent?.requestDisallowInterceptTouchEvent(false)
                 }
                 MotionEvent.ACTION_CANCEL -> parent?.requestDisallowInterceptTouchEvent(false)
             }

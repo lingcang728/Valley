@@ -1,12 +1,12 @@
 <!-- 深色「沉稳岩灰」· 低饱和深松青，无荧光薄荷绿 -->
 <resources>
     <color name="canvas">#14171A</color>
-    <color name="canvas_glow">#0B3D8E70</color>
+    <color name="canvas_glow">#0854B997</color>
     <color name="surface_low">#1A1E22</color>
     <color name="card">#1F2428</color>
     <color name="card_top">#23282D</color>
     <color name="card_bottom">#1D2226</color>
-    <color name="hero_card_top">#21302B</color>
+    <color name="hero_card_top">#20312F</color>
     <color name="hero_card_bottom">#1D2226</color>
     <color name="card_rim">#12FFFFFF</color>
     <color name="card_highlight_start">#22FFFFFF</color>
@@ -19,16 +19,16 @@
     <color name="faint">#89959B</color>
     <color name="line">#14FFFFFF</color>
     <color name="outline">#22FFFFFF</color>
-    <color name="accent">#2F7D62</color>
-    <color name="accent_ink">#E8F2EE</color>
-    <color name="accent_soft">#242F7D62</color>
-    <color name="accent_ink_soft">#82BDA5</color>
-    <color name="primary_top">#472C7A5F</color>
-    <color name="primary_bottom">#3822624C</color>
-    <color name="primary_stroke">#524D9A7D</color>
+    <color name="accent">#338C73</color>
+    <color name="accent_ink">#F2FBF7</color>
+    <color name="accent_soft">#1A55C49D</color>
+    <color name="accent_ink_soft">#79CDB0</color>
+    <color name="primary_top">#237862</color>
+    <color name="primary_bottom">#1E6A58</color>
+    <color name="primary_stroke">#4075CBAA</color>
     <color name="primary_highlight_start">#24FFFFFF</color>
     <color name="primary_highlight_end">#06FFFFFF</color>
-    <color name="primary_ink">#86C5AC</color>
+    <color name="primary_ink">#F6FFFB</color>
     <color name="tonal_top">#282E34</color>
     <color name="tonal_bottom">#24292E</color>
     <color name="tonal_stroke">#16FFFFFF</color>
@@ -40,10 +40,10 @@
     <color name="bar_bg">#14171A</color>
     <color name="dock_glass_tint">#BF1B2024</color>
     <color name="dock_glass_rim">#24FFFFFF</color>
-    <color name="dock_thumb_fill">#262F8566</color>
-    <color name="dock_thumb_rim">#2EFFFFFF</color>
+    <color name="dock_thumb_fill">#2853B891</color>
+    <color name="dock_thumb_rim">#3377CFAE</color>
     <color name="dock_scrim">#B314171A</color>
-    <color name="mark_bg">#242F7D62</color>
+    <color name="mark_bg">#3355C49D</color>
     <color name="sheet_bg">#20252A</color>
     <color name="sheet_scrim">#78000000</color>
 </resources>
