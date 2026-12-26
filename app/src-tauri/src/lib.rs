@@ -693,6 +693,14 @@ fn check_delivery_target(release_target: isize, current_fg: isize, overlay_hwnd:
     }
 }
 
+fn tail_failure_message(error: &str, partial: String, copy: impl FnOnce(&str) -> bool) -> Capsule {
+    if partial.is_empty() {
+        return Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() };
+    }
+    let note = if copy(&partial) { "末段失败 · 已复制前文" } else { "末段失败 · 复制失败，请重试" };
+    Capsule { state: CapsuleState::Card, text: partial, note: note.into() }
+}
+
 /// 复制到剪贴板并如实反馈：仅在 `copied == true` 时展示「已复制」提示，复制失败必弹结果卡报错。
 fn finish_clipboard_delivery(
     app: &AppHandle,
@@ -1255,10 +1263,12 @@ impl Controller {
             }
             Ok(Decoded::Empty) | Ok(Decoded::Deferred) => {}
             Err(error) => {
-                typeless::allow_paste_for(st.id);
-                let partial = text::join_parts(&st.committed_aliased);
-                if !partial.is_empty() {
-                    let _ = copy_to_clipboard(&partial);
+                let message = tail_failure_message(&error, text::join_parts(&st.committed_aliased), copy_to_clipboard);
+                let is_error = message.state == CapsuleState::Error;
+                if is_error {
+                    typeless::allow_paste_for(st.id);
+                } else {
+                    let partial = &message.text;
                     *app.state::<Arc<Shared>>().last.lock().unwrap() = partial.clone();
                     if st.cfg.keep_history && config::get().keep_history {
                         let meta = serde_json::json!({
@@ -1280,13 +1290,10 @@ impl Controller {
                         });
                     }
                 }
-                let message = if partial.is_empty() {
-                    Capsule { state: CapsuleState::Error, text: format!("识别失败：{error}"), note: "no-copy".into() }
-                } else {
-                    Capsule { state: CapsuleState::Card, text: partial, note: "末段识别失败，已复制已识别部分".into() }
-                };
                 let g = show(app, st.target, message);
-                hide_later(app, g, Duration::from_secs(12));
+                if is_error {
+                    hide_later(app, g, Duration::from_secs(12));
+                }
                 return None;
             }
         }
@@ -1662,10 +1669,14 @@ fn delete_context_group(app: AppHandle, id: String) -> Result<dict::WordsFile, S
 }
 
 #[tauri::command]
-fn capsule_copy(app: AppHandle, id: u64) {
-    if id != OVERLAY.generation() { return; }
-    let text = app.state::<Arc<Shared>>().last.lock().unwrap().clone();
-    if copy_to_clipboard(&text) { send_ev(&app, Ev::Hide(id)); }
+fn capsule_copy(app: AppHandle, id: u64, text: String) -> bool {
+    // 复制用户看到的这一张卡片，避免刚展示时读到上一段听写。
+    if id == 0 || id != OVERLAY.generation() || id != OVERLAY.panel() || text.is_empty() {
+        return false;
+    }
+    let copied = copy_to_clipboard(&text);
+    if copied { send_ev(&app, Ev::Hide(id)); }
+    copied
 }
 
 #[tauri::command]
@@ -1877,6 +1888,23 @@ pub fn run() {
 #[cfg(test)]
 mod pipeline_tests {
     use super::*;
+
+    #[test]
+    fn tail_failure_preserves_text_and_reports_actual_copy_status() {
+        let empty = tail_failure_message("超时", String::new(), |_| panic!("nothing to copy"));
+        assert_eq!(empty.state, CapsuleState::Error);
+        assert_eq!(empty.note, "no-copy");
+        for copied in [false, true] {
+            let message = tail_failure_message("超时", "前半段".into(), |text| {
+                assert_eq!(text, "前半段");
+                copied
+            });
+            assert_eq!(message.state, CapsuleState::Card);
+            assert_eq!(message.text, "前半段");
+            assert_eq!(message.note.contains("已复制"), copied);
+            assert_eq!(message.note.contains("复制失败"), !copied);
+        }
+    }
 
     #[test]
     fn keyboard_capsule_clears_the_toolbar() {

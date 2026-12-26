@@ -80,7 +80,7 @@ function CapsuleApp() {
       note={payload.note}
       onCancel={() => void invoke('capsule_cancel')}
       onDone={() => void invoke('capsule_done')}
-      onCopy={() => void invoke('capsule_copy', { id: payload.generation })}
+      onCopy={() => invoke<boolean>('capsule_copy', { id: payload.generation, text: payload.text }).catch(() => false)}
       onClose={() => void invoke('capsule_close', { id: payload.generation })}
     />
   )

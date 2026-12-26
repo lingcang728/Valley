@@ -31,7 +31,7 @@ export interface CapsuleViewProps {
   note?: string
   onCancel?: () => void
   onDone?: () => void
-  onCopy?: () => void
+  onCopy?: () => Promise<boolean>
   onClose?: () => void
   generation?: number
   dragId?: number
@@ -284,7 +284,7 @@ function ResultPanel({
   onCopy,
 }: Pick<CapsuleViewProps, 'text' | 'note' | 'preview' | 'onClose' | 'onCopy'> & { id: number }) {
   const [expanded, setExpanded] = useState(false)
-  const [copied, setCopied] = useState(false)
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle')
   const cardRef = useRef<HTMLDivElement | null>(null)
   const prevExpandedRef = useRef(false)
   const copyTimerRef = useRef<number | undefined>(undefined)
@@ -323,14 +323,15 @@ function ResultPanel({
     setExpanded(next)
   }
 
-  const handleCopy = () => {
-    if (preview) {
-      void navigator.clipboard?.writeText(text).catch(() => {})
-    }
-    setCopied(true)
+  const handleCopy = async () => {
+    const ok = preview
+      ? await navigator.clipboard?.writeText(text).then(() => true, () => false)
+      : await onCopy?.()
     window.clearTimeout(copyTimerRef.current)
-    copyTimerRef.current = window.setTimeout(() => setCopied(false), 850)
-    onCopy?.()
+    setCopyStatus(ok ? 'copied' : 'failed')
+    if (ok && preview) {
+      copyTimerRef.current = window.setTimeout(() => setCopyStatus('idle'), 850)
+    }
   }
 
   const charCount = text.length
@@ -357,7 +358,7 @@ function ResultPanel({
             }`}
           >
             <span className="size-1.5 shrink-0 rounded-full bg-brand" aria-hidden />
-            <span className="truncate text-meta font-semibold text-[#16221e]">{note || '听写结果'}</span>
+            <span className="truncate text-meta font-semibold text-[#16221e]">{copyStatus === 'failed' ? '复制失败，请重试' : note || '听写结果'}</span>
           </span>
 
           <div className="flex shrink-0 items-center gap-1">
@@ -373,7 +374,7 @@ function ResultPanel({
               className="capsule-act-primary"
               onClick={handleCopy}
             >
-              {copied ? (
+              {copyStatus === 'copied' ? (
                 <>
                   <HugeiconsIcon icon={Tick02Icon} size={13} />
                   已复制
