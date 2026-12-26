@@ -39,6 +39,7 @@ class SettingsTab(
     private lateinit var readyTag: TextView
     private lateinit var keyState: TextView
     private lateinit var lanStatus: TextView
+    private lateinit var lanStatusDot: View
     private lateinit var pairButton: TextView
     private lateinit var localSync: TextView
     private lateinit var a11yStateView: TextView
@@ -102,7 +103,7 @@ class SettingsTab(
         pageView = page
         val header = UiKit.row(activity).apply {
             minimumHeight = activity.px(44)
-            addView(UiKit.label(activity, "设置", UiKit.FS_TITLE, R.color.ink, bold = true))
+            addView(UiKit.pageTitle(activity, "设置"))
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             readyTag = UiKit.tag(activity, "")
             addView(readyTag)
@@ -120,7 +121,7 @@ class SettingsTab(
             }))
             addView(UiKit.line(activity))
             keyState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(activity, "DeepSeek 接口与测速", keyState).apply {
+            addView(UiKit.item(activity, "DeepSeek 接口与测速", keyState, showChevron = true).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener { openApiPanel() }
             })
@@ -158,10 +159,16 @@ class SettingsTab(
         page.addView(sectionLabel("电脑直连"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             lanStatus = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 400).apply {
-                setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
                 setLineSpacing(0f, 1.3f)
             }
-            addView(lanStatus)
+            lanStatusDot = View(activity).apply {
+                background = UiKit.shape(activity, R.color.muted, AlightGlass.PILL_RADIUS_DP, stroke = false)
+            }
+            addView(UiKit.row(activity).apply {
+                setPadding(activity.px(16), activity.px(12), activity.px(16), activity.px(4))
+                addView(lanStatusDot, LinearLayout.LayoutParams(activity.px(8), activity.px(8)).apply { marginEnd = activity.px(8) })
+                addView(lanStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
             val actions = UiKit.row(activity).apply {
                 setPadding(activity.px(14), activity.px(8), activity.px(14), activity.px(12))
             }
@@ -172,7 +179,7 @@ class SettingsTab(
                         refreshSyncState()
                     }
                 }
-            }.apply { minHeight = activity.px(44) }
+            }
             localSync = UiKit.pill(activity, "立即同步", primary = true) {
                 localSync.isEnabled = false
                 lanStatus.text = "正在同步…"
@@ -195,7 +202,7 @@ class SettingsTab(
                         }
                     }
                 }
-            }.apply { minHeight = activity.px(44) }
+            }
             actions.addView(pairButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             actions.addView(localSync, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(10) })
             addView(actions)
@@ -206,7 +213,7 @@ class SettingsTab(
         page.addView(sectionLabel("悬浮球与外观"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             a11yStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(activity, "悬浮球无障碍服务", a11yStateView).apply {
+            addView(UiKit.item(activity, "悬浮球无障碍服务", a11yStateView, showChevron = true).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener { BallAlert.openAccessibilitySettings(activity) }
             })
@@ -217,6 +224,7 @@ class SettingsTab(
                 "后台无限制运行",
                 batteryStateView,
                 subtitle = "防止系统清理导致悬浮球掉线",
+                showChevron = true,
             ).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener { BallAlert.openBatteryWhitelist(activity) }
@@ -228,6 +236,7 @@ class SettingsTab(
                 "无障碍掉线提醒",
                 notifStateView,
                 subtitle = "服务被系统断开时发通知提醒",
+                showChevron = true,
             ).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener {
@@ -308,26 +317,26 @@ class SettingsTab(
             activity.getColor(if (missing == 0) R.color.accent_soft else R.color.danger_soft),
         )
 
-        keyState.text = if (!store.hasApiKey) "未填  ›" else "已保存  ›"
+        keyState.text = if (!store.hasApiKey) "未填" else "已保存"
         when (BallAlert.checkA11yState(activity)) {
             A11yState.RUNNING -> {
-                a11yStateView.text = "运行中  ›"
+                a11yStateView.text = "运行中"
                 a11yStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
             }
             A11yState.FAULTED -> {
-                a11yStateView.text = "已掉线，去恢复  ›"
+                a11yStateView.text = "已掉线，去恢复"
                 a11yStateView.setTextColor(activity.getColor(R.color.danger))
             }
             A11yState.DISABLED -> {
-                a11yStateView.text = "未开启  ›"
+                a11yStateView.text = "未开启"
                 a11yStateView.setTextColor(activity.getColor(R.color.danger))
             }
         }
         val batOk = BallAlert.isBatteryUnrestricted(activity)
-        batteryStateView.text = if (batOk) "已允许  ›" else "去允许  ›"
+        batteryStateView.text = if (batOk) "已允许" else "去允许"
         batteryStateView.setTextColor(activity.getColor(if (batOk) R.color.accent_ink_soft else R.color.amber_ink))
         val notifOk = BallAlert.hasNotificationPermission(activity)
-        notifStateView.text = if (notifOk) "已开启  ›" else "去开启  ›"
+        notifStateView.text = if (notifOk) "已开启" else "去开启"
         notifStateView.setTextColor(activity.getColor(if (notifOk) R.color.accent_ink_soft else R.color.muted))
 
         modelBox.removeAllViews()
@@ -368,22 +377,22 @@ class SettingsTab(
         modelBox.addView(UiKit.item(activity, "运行状态", runtimeEnd))
         modelBox.addView(UiKit.line(activity))
 
-        memStateView = UiKit.numLabel(activity, "—", UiKit.FS_META, R.color.ink, weight = 500)
+        memStateView = UiKit.numLabel(activity, "未检测", UiKit.FS_META, R.color.ink, weight = 500)
         modelBox.addView(UiKit.item(activity, "内存占用", memStateView))
         modelBox.addView(UiKit.line(activity))
 
-        accelStateView = UiKit.numLabel(activity, "—", UiKit.FS_META, R.color.muted, weight = 500)
+        accelStateView = UiKit.numLabel(activity, "未检测", UiKit.FS_META, R.color.muted, weight = 500)
         modelBox.addView(UiKit.item(activity, "加速引擎", accelStateView))
         val t = Core.lastTiming
         if (t != null) {
             modelBox.addView(UiKit.line(activity))
             val summary = buildString {
                 append("录音 ").append(fmtSec(t.audioMs))
-                append(" · 识别 ").append(fmtSec(t.asrMs))
+                append("\n识别 ").append(fmtSec(t.asrMs))
                 if (t.loadMs > 0) append("（冷装载 ").append(fmtSec(t.loadMs)).append("）")
-                if (t.polishMs > 0) append(" · 整理 ").append(fmtSec(t.polishMs))
-                append(" · 停麦后共 ").append(fmtSec(t.commitDispatchMs))
-                append(" · 读回 ").append(
+                if (t.polishMs > 0) append("\n整理 ").append(fmtSec(t.polishMs))
+                append("\n停麦后共 ").append(fmtSec(t.commitDispatchMs))
+                append("\n读回 ").append(
                     when (t.readbackStatus) {
                         "verified" -> "已核实"
                         "unreadable" -> "不可读回"
@@ -440,7 +449,7 @@ class SettingsTab(
                 val suffix = if (st == "loaded") "（含模型）" else "（待机）"
                 "${fmtMem(memMb)}$suffix"
             } else {
-                "—"
+                "未检测"
             }
             activity.runOnUiThread {
                 if (::runtimeStateView.isInitialized) runtimeStateView.text = label
@@ -506,16 +515,22 @@ class SettingsTab(
             SyncManager.status == LanStatus.PIN_MISMATCH -> "检测到电脑身份不匹配，已拒绝连接" to true
             SyncManager.status == LanStatus.SYNCED -> {
                 val parts = listOf(fmtLast.ifEmpty { "已连接电脑" }, pendingPart).filter { it.isNotEmpty() }
-                parts.joinToString(" · ") to false
+                parts.joinToString("，") to false
             }
             else -> {
                 // 不在家或电脑未开机属于正常状态，平和显示等待、上次同步时间与待传数量。
                 val parts = listOf("等待回到家里的网络", fmtLast, pendingPart).filter { it.isNotEmpty() }
-                parts.joinToString(" · ") to false
+                parts.joinToString("，") to false
             }
         }
         lanStatus.text = text
         lanStatus.setTextColor(activity.getColor(if (isErr) R.color.danger else R.color.muted))
+        val dotColor = when {
+            isErr -> R.color.danger
+            paired && (SyncManager.syncing || SyncManager.status == LanStatus.SYNCED) -> R.color.accent_ink_soft
+            else -> R.color.faint
+        }
+        lanStatusDot.background = UiKit.shape(activity, dotColor, AlightGlass.PILL_RADIUS_DP, stroke = false)
     }
 
     fun refreshSyncState() {
@@ -547,7 +562,7 @@ class SettingsTab(
                 hint = if (!store.hasApiKey) "输入 sk-… 密钥" else "输入新密钥以替换"
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
-                setHintTextColor(activity.getColor(R.color.faint))
+                setHintTextColor(activity.getColor(R.color.muted))
                 background = UiKit.shape(activity, R.color.surface_high, 14, stroke = false)
                 setPadding(activity.px(14), activity.px(12), activity.px(14), activity.px(12))
                 isSingleLine = true
@@ -586,7 +601,7 @@ class SettingsTab(
                 store.apiKey = entered
                 keyInput.setText("")
                 curKeyLabel.text = maskKey(store.apiKey)
-                keyState.text = "已保存  ›"
+                keyState.text = "已保存"
                 delBtn.visibility = View.VISIBLE
                 statusView.text = "密钥已加密保存，可点击「测试连通」验证"
                 statusView.setTextColor(activity.getColor(R.color.accent_ink_soft))
@@ -596,7 +611,7 @@ class SettingsTab(
                 store.apiKey = ""
                 keyInput.setText("")
                 curKeyLabel.text = maskKey("")
-                keyState.text = "未填  ›"
+                keyState.text = "未填"
                 delBtn.visibility = View.GONE
                 statusView.text = "已删除保存的密钥"
                 statusView.setTextColor(activity.getColor(R.color.muted))

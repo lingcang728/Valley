@@ -88,12 +88,9 @@ class BottomSheet(
                 UiKit.label(activity, title, UiKit.FS_SECTION, R.color.ink, bold = true),
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
             )
-            val closeBtn = UiKit.label(activity, "×", 20f, R.color.muted, bold = true).apply {
-                contentDescription = "关闭面板"
-                gravity = Gravity.CENTER
-                background = UiKit.ripple(activity, R.color.surface_high, radiusDp = 18)
-                setOnClickListener { if (!dismissLocked) dismiss() }
-            }
+            val closeBtn = UiKit.iconButton(
+                activity, "关闭面板", R.drawable.ic_close, sizeDp = 36, iconSizeDp = 18,
+            ) { if (!dismissLocked) dismiss() }
             addView(closeBtn, LinearLayout.LayoutParams(activity.px(36), activity.px(36)))
         }
         attachSwipeDismiss(head)

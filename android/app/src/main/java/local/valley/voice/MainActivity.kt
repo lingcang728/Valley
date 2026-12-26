@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -77,7 +76,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         activeTab = savedInstanceState?.getInt(STATE_TAB, TAB_HISTORY) ?: TAB_HISTORY
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(getColor(R.color.canvas))
+            background = AlightGlass.canvasDrawable(this@MainActivity)
         }
 
         val onScrolled: () -> Unit = {
@@ -121,10 +120,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         }
 
         bottomScrim = View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0x00000000, getColor(R.color.dock_scrim)),
-            )
+            background = AlightGlass.bottomScrimDrawable(this@MainActivity)
             isClickable = false
             isFocusable = false
         }
@@ -134,7 +130,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
         }
 
         root.addView(pager, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        root.addView(bottomScrim, FrameLayout.LayoutParams(MATCH_PARENT, px(76), Gravity.BOTTOM))
+        root.addView(bottomScrim, FrameLayout.LayoutParams(MATCH_PARENT, px(88), Gravity.BOTTOM))
         root.addView(
             dock,
             FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
@@ -163,7 +159,7 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
                 bottomMargin = sys.bottom + px(10)
             }
             dock.requestLayout()
-            (bottomScrim.layoutParams as FrameLayout.LayoutParams).height = sys.bottom + px(58)
+            (bottomScrim.layoutParams as FrameLayout.LayoutParams).height = sys.bottom + px(88)
             bottomScrim.requestLayout()
             insightsTab.setBottomInset(sys.bottom)
             historyTab.setBottomInset(sys.bottom)

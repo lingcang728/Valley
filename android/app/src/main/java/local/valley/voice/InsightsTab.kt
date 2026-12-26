@@ -4,6 +4,9 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Path
+import android.graphics.Shader
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
@@ -71,7 +74,7 @@ class InsightsTab(
         pageView = page
         val header = UiKit.row(activity).apply {
             minimumHeight = activity.px(44)
-            addView(UiKit.label(activity, "洞察", UiKit.FS_TITLE, R.color.ink, bold = true))
+            addView(UiKit.pageTitle(activity, "洞察"))
             streakTag = UiKit.tag(activity, "", R.color.accent_soft, R.color.accent_ink_soft).apply {
                 visibility = View.GONE
             }
@@ -282,28 +285,32 @@ class InsightsTab(
     }
 
     private fun kpiCard(title: String, value: CharSequence, meta: String, brand: Boolean): View =
-        UiKit.card(activity, radiusDp = 18).apply {
+        UiKit.card(activity, heroTint = brand).apply {
             setPadding(activity.px(15), activity.px(14), activity.px(15), activity.px(14))
             addView(UiKit.label(activity, title, UiKit.FS_META, R.color.muted, bold = false))
             addView(
-                UiKit.numLabel(activity, "", UiKit.FS_DISPLAY, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 700).apply {
+                UiKit.numLabel(activity, "", if (brand) 28f else UiKit.FS_DISPLAY, R.color.ink, weight = 700).apply {
                     text = value
                     gravity = Gravity.CENTER_VERTICAL
                     maxLines = 1
-                    setPadding(0, activity.px(6), 0, activity.px(4))
+                    letterSpacing = if (brand) -0.03f else -0.01f
+                    setPadding(0, activity.px(6), 0, activity.px(5))
                 },
                 LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT),
             )
-            addView(UiKit.numLabel(activity, meta, UiKit.FS_META, R.color.faint, weight = 400))
+            if (brand) {
+                addView(UiKit.tag(activity, meta, R.color.accent_soft, R.color.accent_ink_soft))
+            } else {
+                addView(UiKit.numLabel(activity, meta, UiKit.FS_META, R.color.faint, weight = 400))
+            }
         }
-
     private fun buildHeatmapCard(
         dayMap: Map<String, DayRec>,
         todayStr: String,
         activeYear: Long,
         streakBest: Long,
     ): View {
-        val card = UiKit.card(activity, radiusDp = 18).apply {
+        val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val top = UiKit.row(activity).apply {
@@ -315,7 +322,7 @@ class InsightsTab(
 
         val latest = dayMap.values.filter { it.count > 0 }.maxByOrNull { it.day }
         val initDetail = if (latest != null) {
-            "${latest.day.replace('-', '/')} · ${UiKit.formatCount(latest.chars)} 字 · ${UiKit.formatCount(latest.count)} 次"
+            "${latest.day.replace('-', '/')} · ${UiKit.formatCount(latest.chars)} 字，${UiKit.formatCount(latest.count)} 次"
         } else {
             "暂无听写记录"
         }
@@ -325,7 +332,7 @@ class InsightsTab(
 
         val heatmap = HeatmapView(activity, dayMap, todayStr) { dateLabel, rec ->
             detail.text = if (rec != null && rec.count > 0) {
-                "$dateLabel · ${UiKit.formatCount(rec.chars)} 字 · ${UiKit.formatCount(rec.count)} 次"
+                "$dateLabel · ${UiKit.formatCount(rec.chars)} 字，${UiKit.formatCount(rec.count)} 次"
             } else {
                 "$dateLabel · 没有记录"
             }
@@ -427,7 +434,7 @@ class InsightsTab(
         }
         val avg = if (active > 0) sum / active else 0L
 
-        val card = UiKit.card(activity, radiusDp = 18).apply {
+        val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val head = UiKit.row(activity).apply {
@@ -457,7 +464,7 @@ class InsightsTab(
             val s = slots[idx]
             val r = s.rec
             detail.text = if (r != null && r.chars > 0) {
-                "${s.label} · ${UiKit.formatCount(r.chars)} 字 · ${UiKit.formatCount(r.count)} 次 · ${UiKit.formatDuration(r.ms)}"
+                "${s.label} · ${UiKit.formatCount(r.chars)} 字，${UiKit.formatCount(r.count)} 次，${UiKit.formatDuration(r.ms)}"
             } else {
                 "${s.label} · 没有记录"
             }
@@ -467,10 +474,11 @@ class InsightsTab(
 
         val stats = UiKit.row(activity).apply {
             addView(miniStat("30 天合计", UiKit.formatCount(sum), brand = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("活跃日均", if (active > 0) UiKit.formatCount(avg) else "—", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("单日峰值", if (peak > 0) UiKit.formatCount(peak) else "—", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(miniStat("活跃日均", if (active > 0) UiKit.formatCount(avg) else "0", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
+            addView(miniStat("单日峰值", if (peak > 0) UiKit.formatCount(peak) else "0", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        card.addView(stats, UiKit.wide(activity, top = 10))
+        card.addView(UiKit.line(activity), UiKit.wide(activity, top = 12))
+        card.addView(stats, UiKit.wide(activity, top = 2))
         return card
     }
 
@@ -491,7 +499,7 @@ class InsightsTab(
         }
         val hitRate = if (totalPrompt > 0) ((totalHit * 100.0) / totalPrompt).toInt().coerceIn(0, 100) else 0
 
-        val card = UiKit.card(activity, radiusDp = 18).apply {
+        val card = UiKit.card(activity).apply {
             setPadding(activity.px(16), activity.px(14), activity.px(16), activity.px(14))
         }
         val head = UiKit.row(activity).apply {
@@ -528,7 +536,7 @@ class InsightsTab(
             val s = slots[idx]
             val r = s.rec
             detail.text = if (r != null && r.apiCalls > 0) {
-                "${s.label} · ${UiKit.formatYuan(r.cost)} · ${UiKit.formatCount(r.apiCalls)} 次 · ${UiKit.formatCount(r.prompt + r.completion)} token"
+                "${s.label} · ${UiKit.formatYuan(r.cost)}，${UiKit.formatCount(r.apiCalls)} 次，${UiKit.formatCount(r.prompt + r.completion)} token"
             } else {
                 "${s.label} · 没有记录"
             }
@@ -539,25 +547,25 @@ class InsightsTab(
         val stats = UiKit.row(activity).apply {
             addView(miniStat("本月", UiKit.formatYuan(monthCost), brand = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
             addView(miniStat("每次平均", UiKit.formatYuan(totalCost / totalApiCalls), brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-            addView(miniStat("缓存命中", if (totalPrompt > 0) "$hitRate%" else "—", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(miniStat("缓存命中", if (totalPrompt > 0) "$hitRate%" else "0", brand = false), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
-        card.addView(stats, UiKit.wide(activity, top = 10))
+        card.addView(UiKit.line(activity), UiKit.wide(activity, top = 12))
+        card.addView(stats, UiKit.wide(activity, top = 2))
         return card
     }
 
     private fun miniStat(labelText: String, valueText: String, brand: Boolean): View =
-        UiKit.well(activity, radiusDp = 12).apply {
-            setPadding(activity.px(10), activity.px(10), activity.px(10), activity.px(10))
+        UiKit.column(activity).apply {
+            setPadding(0, activity.px(10), 0, 0)
             addView(UiKit.label(activity, labelText, UiKit.FS_META, R.color.muted))
             addView(
-                UiKit.numLabel(activity, valueText, UiKit.FS_LABEL, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 600)
+                UiKit.numLabel(activity, valueText, 16.5f, if (brand) R.color.accent_ink_soft else R.color.ink, weight = 600)
                     .apply {
                         setPadding(0, activity.px(4), 0, 0)
                         maxLines = 1
                     },
             )
         }
-
     private fun parseDayCal(dayStr: String): Calendar {
         val cal = Calendar.getInstance()
         cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -758,6 +766,14 @@ class InsightsTab(
         private val maxVal = values.maxOrNull() ?: 0.0
         private var selected = -1
         private val rect = RectF()
+        private val path = Path()
+        private val stubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = context.getColor(R.color.surface_high)
+            alpha = 89
+        }
+        private val bubblePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = context.getColor(R.color.accent_soft)
+        }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
@@ -767,27 +783,58 @@ class InsightsTab(
 
         override fun onDraw(c: Canvas) {
             val w = width.toFloat()
-            val top = 18 * d
+            val top = 22 * d
             val bottom = height - 20 * d
             val chartH = (bottom - top).coerceAtLeast(10f)
             c.drawLine(0f, top, w, top, dashPaint)
             c.drawLine(0f, bottom, w, bottom, linePaint)
-            if (maxVal > 0.0) {
-                c.drawText(formatMax(maxVal), 0f, top - 4 * d, textPaint)
+            if (maxVal > 0.0 && selected < 0) {
+                c.drawText(formatMax(maxVal), 0f, top - 6 * d, textPaint)
             }
             val n = values.size.coerceAtLeast(1)
             val gap = 2.5f * d
             val barW = max(2f, (w - gap * (n - 1)) / n)
-            val normalColor = mix(context.getColor(R.color.card), context.getColor(R.color.accent), 0.85f)
             val activeColor = context.getColor(R.color.accent_ink_soft)
+            val accentColor = context.getColor(R.color.accent)
 
             values.forEachIndexed { i, v ->
-                if (v <= 0.0 || maxVal <= 0.0) return@forEachIndexed
-                val h = max(3f * d, ((v / maxVal) * chartH * 0.88).toFloat())
                 val x = i * (barW + gap)
-                barPaint.color = if (i == selected) activeColor else normalColor
+                if (v <= 0.0 || maxVal <= 0.0) {
+                    rect.set(x, bottom - 3 * d, x + barW, bottom)
+                    c.drawRoundRect(rect, 1.5f * d, 1.5f * d, stubPaint)
+                    return@forEachIndexed
+                }
+                val h = max(3f * d, ((v / maxVal) * chartH * 0.88).toFloat())
                 rect.set(x, bottom - h, x + barW, bottom)
-                c.drawRoundRect(rect, 2.5f * d, 2.5f * d, barPaint)
+                barPaint.shader = LinearGradient(
+                    0f, bottom - h, 0f, bottom,
+                    if (i == selected) activeColor else accentColor,
+                    if (i == selected) activeColor else mix(context.getColor(R.color.card), accentColor, 0.82f),
+                    Shader.TileMode.CLAMP,
+                )
+                val topR = 4 * d
+                val bottomR = 1.5f * d
+                path.reset()
+                path.addRoundRect(
+                    rect,
+                    floatArrayOf(topR, topR, topR, topR, bottomR, bottomR, bottomR, bottomR),
+                    Path.Direction.CW,
+                )
+                c.drawPath(path, barPaint)
+            }
+
+            if (selected in values.indices) {
+                val label = formatMax(values[selected])
+                textPaint.color = activeColor
+                textPaint.textAlign = Paint.Align.CENTER
+                val bubbleW = max(48 * d, textPaint.measureText(label) + 18 * d)
+                val cx = selected * (barW + gap) + barW / 2f
+                val left = (cx - bubbleW / 2f).coerceIn(0f, (w - bubbleW).coerceAtLeast(0f))
+                rect.set(left, 0f, left + bubbleW, 16 * d)
+                c.drawRoundRect(rect, 8 * d, 8 * d, bubblePaint)
+                c.drawText(label, left + bubbleW / 2f, 11.5f * d, textPaint)
+                textPaint.color = context.getColor(R.color.faint)
+                textPaint.textAlign = Paint.Align.LEFT
             }
 
             textPaint.textAlign = Paint.Align.LEFT
