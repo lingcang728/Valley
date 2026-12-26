@@ -1332,7 +1332,10 @@ mod tests {
         let url = format!("http://{}/chat/completions", server.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut sock, _) = server.accept().unwrap();
-            let _ = sock.read(&mut [0u8; 4096]);
+            // 读干请求再回包，避免 Windows 上带着未读字节关闭触发 RST 让重试分类抖动。
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(30)));
+            let mut drain = [0u8; 4096];
+            while sock.read(&mut drain).is_ok_and(|n| n > 0) {}
             let sse = concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n",
                 ": keep-alive\n\n",
@@ -1361,7 +1364,9 @@ mod tests {
         let url = format!("http://{}/chat/completions", server.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut bad, _) = server.accept().unwrap();
-            let _ = bad.read(&mut [0u8; 4096]);
+            let _ = bad.set_read_timeout(Some(Duration::from_millis(30)));
+            let mut drain = [0u8; 4096];
+            while bad.read(&mut drain).is_ok_and(|n| n > 0) {}
             let _ = bad.write_all(concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"半句\"},\"finish_reason\":null}]}\n\n",
@@ -1369,7 +1374,8 @@ mod tests {
             drop(bad);
 
             let (mut ok, _) = server.accept().unwrap();
-            let _ = ok.read(&mut [0u8; 4096]);
+            let _ = ok.set_read_timeout(Some(Duration::from_millis(30)));
+            while ok.read(&mut drain).is_ok_and(|n| n > 0) {}
             let _ = ok.write_all(concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"content\":\"<output>完整句子。</output>\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1386,7 +1392,9 @@ mod tests {
         let url2 = format!("http://{}/chat/completions", server2.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut stall, _) = server2.accept().unwrap();
-            let _ = stall.read(&mut [0u8; 4096]);
+            let _ = stall.set_read_timeout(Some(Duration::from_millis(30)));
+            let mut drain2 = [0u8; 4096];
+            while stall.read(&mut drain2).is_ok_and(|n| n > 0) {}
             let _ = stall.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
             for _ in 0..8 {
                 if stall.write_all(b": keep-alive\n\n").is_err() {
@@ -1397,7 +1405,8 @@ mod tests {
             drop(stall);
 
             let (mut ok, _) = server2.accept().unwrap();
-            let _ = ok.read(&mut [0u8; 4096]);
+            let _ = ok.set_read_timeout(Some(Duration::from_millis(30)));
+            while ok.read(&mut drain2).is_ok_and(|n| n > 0) {}
             let _ = ok.write_all(concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 "data: {\"model\":\"deepseek-flash\",\"choices\":[{\"delta\":{\"content\":\"<output>重试成功。</output>\"},\"finish_reason\":\"stop\"}]}\n\n",

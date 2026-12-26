@@ -1,7 +1,7 @@
-//! 一次口述：麦克风样本进来，满 28 秒遇到停顿就切一段交给识别线程，松手后只剩最后一小段要等。
+//! 一次口述：麦克风样本进来，满 14 秒遇到停顿就切一段交给识别线程，松手后只剩最后一小段要等。
 //! 不依赖 JNI，识别器也是传进来的，可以在电脑上测。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,11 +16,30 @@ use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts, Piec
 const RATE: u32 = 16_000;
 /// 每多录半秒才看一次能不能切。
 const CHECK_EVERY: usize = 8_000;
+/// 界面阶段：0 空闲，1 本地识别中，2 云端整理中。
+static WORK_STAGE: AtomicU8 = AtomicU8::new(0);
+
+pub fn work_stage() -> u8 {
+    WORK_STAGE.load(Ordering::Acquire)
+}
+
+pub fn set_work_stage(stage: u8) {
+    WORK_STAGE.store(stage, Ordering::Release);
+}
 
 pub struct DecodedPiece {
     pub piece: Option<Piece>,
     pub load_ms: u64,
     pub queue_ms: u64,
+    pub backend: String,
+}
+
+/// 局域网电脑识别返回的单段结果。
+pub struct RemotePiece {
+    pub text: String,
+    pub ms: u64,
+    pub gain_db: f32,
+    pub empty: bool,
 }
 
 type Decoded = Result<DecodedPiece, String>;
@@ -31,6 +50,8 @@ pub enum Job {
     Prefetch(Arc<AtomicBool>),
     Decode {
         pcm: Vec<f32>,
+        live: bool,
+        model_path: String,
         enqueued_at: Instant,
         cancelled: Arc<AtomicBool>,
         reply: Sender<Decoded>,
@@ -42,10 +63,14 @@ pub fn worker<R>(
     jobs: Receiver<Job>,
     open: impl Fn(&str) -> Result<R, String>,
     prefetch: impl Fn(&mut R, &AtomicBool),
+    mut remote: impl FnMut(&[f32], bool) -> Result<Option<RemotePiece>, String>,
+    local_kind: impl Fn(&R) -> &'static str,
     mut run: impl FnMut(&mut R, &[f32]) -> Result<String, String>,
 ) {
     let mut path = String::new();
     let mut engine: Option<R> = None;
+    // 最近一次 Job::Load 的起止时间；排在它后面的 Decode 把等装载的毫秒数算进 load_ms。
+    let mut last_load: Option<(Instant, Instant)> = None;
     for job in jobs {
         match job {
             Job::Load(p, reply) => {
@@ -56,11 +81,13 @@ pub fn worker<R>(
                     match open(&path) {
                         Ok(e) => engine = Some(e),
                         Err(e) => {
+                            last_load = Some((t, Instant::now()));
                             let _ = reply.send(Err(e));
                             continue;
                         }
                     }
                 }
+                last_load = Some((t, Instant::now()));
                 let _ = reply.send(Ok(t.elapsed().as_millis() as u64));
             }
             Job::Unload => engine = None,
@@ -71,19 +98,42 @@ pub fn worker<R>(
                     }
                 }
             }
-            Job::Decode { pcm, enqueued_at, cancelled, reply } => {
+            Job::Decode { pcm, live, model_path, enqueued_at, cancelled, reply } => {
                 if cancelled.load(Ordering::Acquire) {
                     continue;
                 }
-                let queue_ms = enqueued_at.elapsed().as_millis() as u64;
+                let wait_ms = enqueued_at.elapsed().as_millis() as u64;
+                let load_wait_ms = last_load
+                    .filter(|&(_, end)| enqueued_at < end)
+                    .map(|(start, end)| end.saturating_duration_since(enqueued_at.max(start)).as_millis() as u64)
+                    .unwrap_or(0);
+                let queue_ms = wait_ms.saturating_sub(load_wait_ms);
                 let out = (|| {
-                    let mut load_ms = 0u64;
+                    // 先走局域网电脑显卡：在线时手机不必把本地模型装进内存；失败则原地回退本地同一段 pcm。
+                    if !cancelled.load(Ordering::Acquire) {
+                        if let Ok(Some(remote_piece)) = remote(&pcm, live) {
+                            let piece = if remote_piece.empty {
+                                None
+                            } else {
+                                Some(Piece {
+                                    text: remote_piece.text,
+                                    ms: remote_piece.ms,
+                                    gain_db: remote_piece.gain_db,
+                                })
+                            };
+                            return Ok(DecodedPiece { piece, load_ms: 0, queue_ms, backend: "lan_pc".into() });
+                        }
+                    }
+                    let mut load_ms = load_wait_ms;
                     if engine.is_none() {
                         let t_load = Instant::now();
-                        engine = Some(open(&path)?);
+                        let use_path = if model_path.is_empty() { path.clone() } else { model_path.clone() };
+                        engine = Some(open(&use_path)?);
+                        path = use_path;
                         load_ms = t_load.elapsed().as_millis() as u64;
                     }
                     let engine = engine.as_mut().unwrap();
+                    let backend = local_kind(engine).to_string();
                     let piece = decode_piece(&pcm, |input| {
                         if cancelled.load(Ordering::Acquire) {
                             return Err("已取消".into());
@@ -91,7 +141,7 @@ pub fn worker<R>(
                         let t = Instant::now();
                         run(engine, input).map(|text| (text, t.elapsed().as_millis() as u64))
                     })?;
-                    Ok(DecodedPiece { piece, load_ms, queue_ms })
+                    Ok(DecodedPiece { piece, load_ms, queue_ms, backend })
                 })();
                 let _ = reply.send(out);
             }
@@ -139,10 +189,13 @@ pub struct Outcome {
     pub asr_queue_ms: u64,
     /// 每一段推理耗时（毫秒）。
     pub piece_ms: Vec<u64>,
+    /// 识别后端：lan_pc / local_sme2 / local_qwen3。
+    pub asr_backend: String,
 }
 
 pub struct Dictation {
     jobs: Sender<Job>,
+    model_path: String,
     pcm: Vec<f32>,
     from: usize,
     checked: usize,
@@ -157,11 +210,16 @@ pub struct Dictation {
 
 impl Dictation {
     pub fn new(jobs: Sender<Job>) -> Self {
+        Self::new_at(jobs, String::new())
+    }
+
+    pub fn new_at(jobs: Sender<Job>, model_path: String) -> Self {
         let stop_prefetch = Arc::new(AtomicBool::new(false));
         let _ = jobs.send(Job::Prefetch(stop_prefetch.clone()));
         Self {
             stop_prefetch,
             jobs,
+            model_path,
             pcm: Vec::with_capacity(RATE as usize * 60),
             from: 0,
             checked: 0,
@@ -190,18 +248,20 @@ impl Dictation {
             return;
         }
         if let Some(n) = cut_segment(&self.pcm[self.from..], RATE, Cuts::PHONE) {
-            self.submit(self.from + n);
+            self.submit(self.from + n, true);
         }
     }
 
     /// 送去识别 `from..end`，往前多带 1.2 秒，切口处的字才有上下文。
-    fn submit(&mut self, end: usize) {
+    fn submit(&mut self, end: usize, live: bool) {
         self.stop_prefetch.store(true, Ordering::Release);
         let lead = overlap_samples(RATE).min(self.from);
         let (reply, rx) = mpsc::channel();
         let pcm = self.pcm[self.from - lead..end].to_vec();
         let _ = self.jobs.send(Job::Decode {
             pcm,
+            live,
+            model_path: self.model_path.clone(),
             enqueued_at: Instant::now(),
             cancelled: self.cancelled.clone(),
             reply,
@@ -217,15 +277,16 @@ impl Dictation {
             self.released_at = Some(Instant::now());
         }
         if self.pcm.len() > self.from {
-            self.submit(self.pcm.len());
+            self.submit(self.pcm.len(), false);
         }
     }
 
     pub fn finish(mut self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
+        set_work_stage(1);
         let released = self.released_at.unwrap_or_else(Instant::now);
         let audio_ms = self.pcm.len() as u64 * 1000 / RATE as u64;
         if self.pcm.len() > self.from {
-            self.submit(self.pcm.len());
+            self.submit(self.pcm.len(), false);
         }
         let mut segments = Vec::new();
         let mut pieces = Vec::new();
@@ -235,12 +296,18 @@ impl Dictation {
         let mut asr_queue_ms = 0u64;
         let mut max_gain = 0.0f32;
         let mut failed = None;
+        let mut asr_backend = String::new();
         for (rx, overlapped) in &self.parts {
             match rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into())) {
                 Ok(decoded) => {
                     load_ms += decoded.load_ms;
                     asr_queue_ms += decoded.queue_ms;
                     if let Some(piece) = decoded.piece {
+                        if asr_backend.is_empty() || asr_backend == "lan_pc" || decoded.backend != "lan_pc" {
+                            if asr_backend != decoded.backend {
+                                asr_backend = decoded.backend.clone();
+                            }
+                        }
                         asr_ms += piece.ms;
                         piece_ms.push(piece.ms);
                         max_gain = max_gain.max(piece.gain_db);
@@ -278,6 +345,7 @@ impl Dictation {
                     load_ms,
                     asr_queue_ms,
                     piece_ms,
+                    asr_backend,
                     ..Default::default()
                 }),
             };
@@ -299,6 +367,7 @@ impl Dictation {
             load_ms,
             asr_queue_ms,
             piece_ms,
+            asr_backend,
             ..Default::default()
         };
         if how.deep {
@@ -311,6 +380,7 @@ impl Dictation {
                 } else {
                     String::new()
                 };
+                set_work_stage(2);
                 let (polished, usage) = pipeline::deep_styled(&api, &faithful.text, &faithful.hits, &terms, &screen_text, how.style);
                 out.polish_ms = t.elapsed().as_millis() as u64;
                 out.polished = !polished.used_fallback;
@@ -344,7 +414,7 @@ mod tests {
 
     fn start(run: impl FnMut(&mut (), &[f32]) -> Result<String, String> + Send + 'static) -> Sender<Job> {
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || worker(rx, |_| Ok(()), |_, _| {}, run));
+        std::thread::spawn(move || worker(rx, |_| Ok(()), |_, _| {}, |_, _| Ok(None), |_| "local", run));
         tx
     }
 
@@ -361,14 +431,15 @@ mod tests {
         });
         let mut d = Dictation::new(tx);
         for _ in 0..3 {
-            let mut chunk = voice(29);
+            let mut chunk = voice(15);
             chunk.extend([0i16; 12800]);
             chunk.chunks(1600).for_each(|c| d.push(c));
         }
         assert!(d.parts.len() >= 2, "{}", d.parts.len());
-        assert!(d.pcm.len() - d.from < 34 * 16000);
+        assert!(d.pcm.len() - d.from < 22 * 16000);
         let out = d.finish(&Dict::default(), &Finish::default()).unwrap();
-        assert!(out.text.starts_with("第1段") && out.text.contains("第3段"), "{out:?}");
+        assert_eq!(out.pieces, vec!["第1段", "第2段", "第3段"], "{out:?}");
+        assert!(out.text.contains('1') && out.text.contains('3'), "{out:?}");
         assert!(!out.polished && out.note.is_empty());
     }
 

@@ -338,6 +338,18 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
     }
 
     private fun restartModel(metered: Boolean) {
+        // 切换档位时当前档位已下载：释放旧模型并刷新，不重复下载；未下载才走系统下载服务。
+        if (Core.model(this) != null) {
+            Core.releaseNow {
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    model = download.now()
+                    refreshSetupAll()
+                    settingsTab.refreshRuntimeSoon()
+                }
+            }
+            return
+        }
         model = download.start(metered)
         refreshSetupAll()
         main.removeCallbacks(watchModel)

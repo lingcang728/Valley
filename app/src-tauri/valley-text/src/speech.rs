@@ -19,10 +19,9 @@ pub struct Cuts {
 
 impl Cuts {
     pub const DESKTOP: Cuts = Cuts { segment: SEGMENT_SECONDS * 50, soft: 40 * 50, hard: 46 * 50 };
-    /// 2026-12-24 bench_ls200 100 条长录音四组单变量对照定为 28/34/40 秒：
-    /// 12/16/20 整理后 cer_core 40.49%（落后桌面 3.79 pp）；28/34/40 降至 37.45%（距桌面 0.75 pp，专名命中率 90.40%），
-    /// 真实分布中位尾段等待仅 +0.67s，兼顾准确率与等待时间。
-    pub const PHONE: Cuts = Cuts { segment: 28 * 50, soft: 34 * 50, hard: 40 * 50 };
+    /// 2026-12-26 手机端改为 14/18/22 秒：配合持久大核线程池，说话途中每 ~15 秒消化一段，
+    /// 停麦只剩 5~7 秒尾段，本地等待压进 0.7~1.2 秒且不积压队列。
+    pub const PHONE: Cuts = Cuts { segment: 14 * 50, soft: 18 * 50, hard: 22 * 50 };
 
     pub const fn from_secs(segment: usize, soft: usize, hard: usize) -> Self {
         Self { segment: segment * 50, soft: soft * 50, hard: hard * 50 }
@@ -427,19 +426,19 @@ mod tests {
     }
 
     #[test]
-    fn phone_cuts_at_the_pause_after_twenty_eight_seconds() {
-        let mut pcm = voiced(32);
-        pcm[27 * 16000..27 * 16000 + 9600].fill(0.0);
-        assert_eq!(cut_segment(&pcm[..28 * 16000], 16000, Cuts::PHONE), None);
-        assert_eq!(cut_segment(&pcm[..29 * 16000], 16000, Cuts::PHONE), Some(27 * 16000 + 4800));
+    fn phone_cuts_at_the_pause_after_fourteen_seconds() {
+        let mut pcm = voiced(18);
+        pcm[13 * 16000..13 * 16000 + 9600].fill(0.0);
+        assert_eq!(cut_segment(&pcm[..14 * 16000], 16000, Cuts::PHONE), None);
+        assert_eq!(cut_segment(&pcm[..15 * 16000], 16000, Cuts::PHONE), Some(13 * 16000 + 4800));
         assert_eq!(cut_segment(&pcm, 16000, Cuts::DESKTOP), None);
     }
 
     #[test]
     fn phone_never_lets_a_segment_run_past_the_hard_cap() {
-        let mut pcm = voiced(41);
+        let mut pcm = voiced(23);
         for (i, s) in pcm.iter_mut().enumerate() {
-            *s *= 0.6 + 0.4 * ((i / 1600) % 3) as f32;
+            *s *= if (i / 1600) % 2 == 0 { 1.0 } else { 0.15 };
         }
         assert!(cut_segment(&pcm, 16000, Cuts::PHONE).is_some());
     }

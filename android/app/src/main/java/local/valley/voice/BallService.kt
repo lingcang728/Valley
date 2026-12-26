@@ -60,6 +60,14 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     private var probeReceiver: BroadcastReceiver? = null
     private var screenOffReceiver: BroadcastReceiver? = null
     private val dictationSeq = AtomicLong(0L)
+    private var stagePolling = false
+    private val stagePoll = object : Runnable {
+        override fun run() {
+            if (!stagePolling || phase != Phase.WORKING) return
+            if (Core.workStage() >= 2) ball?.show(BallView.State.POLISHING)
+            main.postDelayed(this, 60)
+        }
+    }
 
     private val settle = Runnable { settleNow() }
     private val hideMessage = Runnable { dismissMessage() }
@@ -259,7 +267,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             ball = BallView(this, this).also {
                 it.right = store.ballRight
                 wm.addView(it, ballAt)
-                if (phase == Phase.WORKING) it.show(BallView.State.WORKING)
+                if (phase == Phase.WORKING) it.show(if (Core.workStage() >= 2) BallView.State.POLISHING else BallView.State.WORKING)
                 if (phase == Phase.RECORDING) it.show(BallView.State.LISTENING)
                 it.appearIn()
             }
@@ -352,7 +360,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
     override fun level(): Float = mic.level
 
     private fun begin() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || Core.model(this) == null) {
+        val modelFile = Core.model(this)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || modelFile == null) {
             startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return
         }
@@ -364,13 +373,23 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         recordingStartedAt = System.currentTimeMillis()
         keepScreenOn(true)
         ball?.show(BallView.State.LISTENING)
-        Core.warm(this) { err ->
-            if (err != lastDictError) {
-                lastDictError = err
-                say("词典读取失败，先用自带词典：$err")
+        Core.start(modelFile.path)
+        LanAsr.attach(applicationContext)
+        // 180ms 极速探活：电脑在线锁定 LAN GPU 通道，不在家立刻预热本机模型；绝不卡录音。
+        val probeSeq = dictationSeq.get()
+        thread(name = "valley-lan-probe") {
+            val lan = LanAsr.probe(this@BallService)
+            if (dictationSeq.get() != probeSeq) return@thread
+            Core.setLanAsr(lan)
+            if (!lan) {
+                Core.warm(this@BallService) { err ->
+                    if (err != lastDictError) {
+                        lastDictError = err
+                        main.post { say("词典读取失败，先用自带词典：$err") }
+                    }
+                }
             }
         }
-        Core.start()
         if (store.deep && store.readScreen && store.hasApiKey) {
             screen.start { store.apiKey.isNotBlank() }
         }
@@ -402,6 +421,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         val tStopTap = SystemClock.elapsedRealtime()
         val silenced = mic.silenced
         ball?.show(BallView.State.WORKING)
+        stagePolling = true
+        main.removeCallbacks(stagePoll)
+        main.postDelayed(stagePoll, 60)
         val target = target()
         val startedAt = if (recordingStartedAt > 0L) recordingStartedAt else System.currentTimeMillis()
         val deepMode = store.deep
@@ -492,16 +514,19 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             readbackStatus = readbackStatus,
             chars = out.text.length,
             segments = out.segments,
+            asrBackend = out.asrBackend,
         )
         Log.i(
             TAG,
-            "TIMING ${out.timing} mic_stop=$micStopMs scr_wait=$screenWaitMs commit=$commitDispatchMs " +
+            "TIMING ${out.timing} backend=${out.asrBackend} mic_stop=$micStopMs scr_wait=$screenWaitMs commit=$commitDispatchMs " +
                 "readback=$readbackStatus/${readbackMs}ms chars=${out.text.length} err=${out.error.isNotEmpty()}",
         )
     }
 
     private fun close() {
         phase = Phase.IDLE
+        stagePolling = false
+        main.removeCallbacks(stagePoll)
         Core.rest(this)
         keepScreenOn(false)
         ball?.show(BallView.State.IDLE)

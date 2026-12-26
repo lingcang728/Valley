@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use std::sync::{Mutex, OnceLock};
 
 use valley_text::speech::collapse_asr_loops;
+use valley_text::vocab_bias;
 
 #[repr(C)]
 struct ModelLoadParams {
@@ -47,6 +48,7 @@ struct RunParams {
 
 const BACKEND_CPU: c_int = 1;
 const STYLE_CLEAN: c_int = 2;
+const FEATURE_VOCABULARY: c_int = 7;
 /// 4 线程对齐天玑 9500 的 1×C1-Ultra + 3×C1-Premium 大核簇，避免跨簇忙等屏障拖慢。
 const THREADS: c_int = 4;
 
@@ -57,12 +59,15 @@ extern "C" {
     fn transcribe_model_load_file(path: *const c_char, p: *const ModelLoadParams, out: *mut *mut c_void) -> c_int;
     fn transcribe_model_free(model: *mut c_void);
     fn valley_repacked_buffer(model: *mut c_void, index: usize, size: *mut usize) -> *mut c_void;
+    fn valley_bind_cpu_threadpool(model: *mut c_void, n_threads: c_int, cpu_ids: *const c_int, n_cpu_ids: c_int) -> c_int;
+    fn valley_unbind_cpu_threadpool(model: *mut c_void);
     fn transcribe_session_params_init(p: *mut SessionParams);
     fn transcribe_session_init(model: *mut c_void, p: *const SessionParams, out: *mut *mut c_void) -> c_int;
     fn transcribe_session_free(session: *mut c_void);
     fn transcribe_run_params_init(p: *mut RunParams);
     fn transcribe_run(session: *mut c_void, pcm: *const f32, n: c_int, p: *const RunParams) -> c_int;
     fn transcribe_full_text(session: *mut c_void) -> *const c_char;
+    fn transcribe_model_supports(model: *const c_void, feature: c_int) -> bool;
     fn transcribe_status_string(status: c_int) -> *const c_char;
 }
 
@@ -149,7 +154,7 @@ fn pick_top_freq_cpus(mut freqs: Vec<(usize, u64)>, n: usize) -> Vec<usize> {
     freqs.into_iter().take(n).map(|(id, _)| id).collect()
 }
 
-/// 将识别线程绑定到最高频大核簇（ggml 子线程池自动继承），避免 M=1 解码漂移到低频核。
+/// 将线程绑定到指定大核集合，避免 M=1 解码漂移到低频核。
 #[cfg(target_os = "android")]
 fn set_cpu_affinity(cpus: &[usize]) {
     #[repr(C)]
@@ -206,7 +211,7 @@ fn big_cores(n: usize) -> &'static [usize] {
     })
 }
 
-/// 将识别线程绑定到最高频大核簇（ggml 子线程池自动继承），避免 M=1 解码漂移到低频核。
+/// 将识别主线程绑定到最高频大核簇，与持久线程池的大核集合保持一致。
 #[cfg(target_os = "android")]
 fn pin_big_cores(n: usize) {
     set_cpu_affinity(big_cores(n));
@@ -215,6 +220,7 @@ fn pin_big_cores(n: usize) {
 pub struct Asr {
     model: *mut c_void,
     session: *mut c_void,
+    supports_vocabulary: bool,
 }
 
 // 只有识别线程持有它，不会被并发调用。
@@ -222,14 +228,20 @@ unsafe impl Send for Asr {}
 
 impl Asr {
     pub fn open(path: &str) -> Result<Self, String> {
-        // 混合加速：编码器(GEMM)走 Arm KleidiAI SME2，解码器(M=1 GEMV)与旧机走 CPU_REPACK。
-        // 天玑 9500 实测 GGML_KLEIDIAI_SME=3 + 大核亲和性把 6.5s 语音从 1910ms 压到 1054ms (6x 实时)；
+        // 混合加速只对 Cohere 2.0 的权重布局验证过（混合分流重排把编码器送 SME2、解码器送 CPU_REPACK）。
+        // 轻量档 Fun-ASR / Qwen3 的混合重排会在 ggml_backend_sched_split_graph 崩溃，故只在 Cohere 上启用。
         // 注意不要设 GGML_TOTAL_THREADS，会触发上游 KleidiAI 单槽打包缺陷导致空输出。
-        std::env::set_var("TRANSCRIBE_CPU_REPACK", "1");
-        let sme2 = has_sme2_cpu();
-        if sme2 && std::env::var_os("GGML_KLEIDIAI_SME").is_none() {
-            std::env::set_var("GGML_KLEIDIAI_SME", "3");
+        let cohere = path.to_ascii_lowercase().contains("cohere");
+        if cohere {
+            std::env::set_var("TRANSCRIBE_CPU_REPACK", "1");
+            if has_sme2_cpu() && std::env::var_os("GGML_KLEIDIAI_SME").is_none() {
+                std::env::set_var("GGML_KLEIDIAI_SME", "3");
+            }
+        } else {
+            std::env::remove_var("TRANSCRIBE_CPU_REPACK");
+            std::env::remove_var("GGML_KLEIDIAI_SME");
         }
+        let sme2 = has_sme2_cpu();
         // 冷装载放开全部核心做并行重排；装载完成后再把推理线程池锁到最高频 4 核。
         unpin_all_cores();
         ACCEL_FLAGS.store(0, Ordering::Relaxed);
@@ -242,15 +254,34 @@ impl Asr {
             let mut lp: ModelLoadParams = std::mem::zeroed();
             transcribe_model_load_params_init(&mut lp);
             lp.backend = BACKEND_CPU;
-            let mut asr = Asr { model: std::ptr::null_mut(), session: std::ptr::null_mut() };
+            let mut asr = Asr { model: std::ptr::null_mut(), session: std::ptr::null_mut(), supports_vocabulary: false };
             let s = transcribe_model_load_file(path.as_ptr(), &lp, &mut asr.model);
             if s != 0 || asr.model.is_null() {
                 return Err(format!("识别模型装载失败：{}", why(s)));
+            }
+            asr.supports_vocabulary = transcribe_model_supports(asr.model, FEATURE_VOCABULARY);
+            // 模型级持久大核线程池：一次创建常驻，避免每张计算图都新建并销毁 pthread，
+            // 并把 4 个推理线程一对一锁在最高频大核上（同频旧机保持默认亲和性）。
+            let cores = big_cores(THREADS as usize);
+            let ids: Vec<c_int> = cores.iter().map(|&c| c as c_int).collect();
+            let bound = valley_bind_cpu_threadpool(
+                asr.model,
+                THREADS,
+                if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() },
+                ids.len() as c_int,
+            );
+            if bound != 0 {
+                __android_log_write(
+                    5,
+                    c"Valley".as_ptr(),
+                    c"valley_bind_cpu_threadpool failed; using disposable threadpool".as_ptr(),
+                );
             }
             pin_big_cores(THREADS as usize);
             let mut sp: SessionParams = std::mem::zeroed();
             transcribe_session_params_init(&mut sp);
             sp.n_threads = THREADS;
+            sp.kv_type = 2; // TRANSCRIBE_KV_TYPE_F16：半精度 KV Cache，减半解码注意力的内存带宽
             let s = transcribe_session_init(asr.model, &sp, &mut asr.session);
             if s != 0 || asr.session.is_null() {
                 return Err(format!("识别会话建立失败：{}", why(s)));
@@ -263,6 +294,11 @@ impl Asr {
             }
             Ok(asr)
         }
+    }
+
+    /// 本地识别后端标识（写进历史 meta_json 的 asr_backend）。
+    pub fn backend_kind(&self) -> &'static str {
+        if self.supports_vocabulary { "local_qwen3" } else { "local_sme2" }
     }
 
     /// 手机待机后模型对象还在，权重却可能已被换出。只在录音时预读，不锁页、不保活。
@@ -298,16 +334,44 @@ impl Asr {
         }
     }
 
-    pub fn transcribe(&mut self, pcm: &[f32]) -> Result<String, String> {
-        // 进程从后台回到前台后内核可能已把亲和性洗回小核，每次推理前重新绑回最高频大核（微秒级）。
+    /// 单段识别。支持 vocabulary 的模型（如 Qwen3-ASR）会带上 Top-30 专名词表；
+    /// 若末尾分句完全由词表词拼成（静音回声幻觉），立刻用空词表对同一段音频重验并裁掉回声。
+    pub fn transcribe(&mut self, pcm: &[f32], vocab: &[String]) -> Result<String, String> {
+        // 进程从后台回到前台后内核可能已把亲和性洗回小核，每次推理前把主线程重新绑回
+        // 最高频大核（微秒级）；工作线程由其持久线程池的 cpumask 长期保持在大核上。
         #[cfg(target_os = "android")]
         pin_big_cores(THREADS as usize);
+        let use_vocab = self.supports_vocabulary && !vocab.is_empty();
+        if !use_vocab {
+            return self.run_once(pcm, None);
+        }
+        let first = self.run_once(pcm, Some(vocab))?;
+        if !vocab_bias::is_vocabulary_echo(&first, vocab) {
+            return Ok(first);
+        }
+        let clean = self.run_once(pcm, None)?;
+        if !vocab_bias::contains_any_term(&clean, vocab) {
+            Ok(clean)
+        } else {
+            Ok(first)
+        }
+    }
+
+    fn run_once(&mut self, pcm: &[f32], vocab: Option<&[String]>) -> Result<String, String> {
         unsafe {
             let mut rp: RunParams = std::mem::zeroed();
             transcribe_run_params_init(&mut rp);
             rp.language = c"zh".as_ptr();
             rp.timestamps = 0;
             rp.transcript_style = STYLE_CLEAN;
+            let terms: Vec<CString> = vocab
+                .map(|v| v.iter().filter_map(|t| CString::new(t.as_str()).ok()).collect())
+                .unwrap_or_default();
+            let ptrs: Vec<*const c_char> = terms.iter().map(|t| t.as_ptr()).collect();
+            if !ptrs.is_empty() {
+                rp.vocabulary = ptrs.as_ptr();
+                rp.n_vocabulary = ptrs.len() as c_int;
+            }
             let s = transcribe_run(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
             if s != 0 {
                 return Err(why(s));
@@ -328,6 +392,7 @@ impl Drop for Asr {
                 transcribe_session_free(self.session);
             }
             if !self.model.is_null() {
+                valley_unbind_cpu_threadpool(self.model);
                 transcribe_model_free(self.model);
             }
         }

@@ -36,7 +36,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         fun dragEnd()
     }
 
-    enum class State { IDLE, LISTENING, WORKING }
+    enum class State { IDLE, LISTENING, WORKING, POLISHING }
 
     var right = true
         set(v) {
@@ -56,10 +56,10 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
 
     private var state = State.IDLE
 
-    /** 录音中/整理中长按 0.45 秒触发震动并取消本次口述；外观仍是同一个圆球。 */
+    /** 录音中/识别整理中长按 0.45 秒触发震动并取消本次口述；外观仍是同一个圆球。 */
     private var longPressTriggered = false
     private val longPressRunnable = Runnable {
-        if (!dragging && (state == State.LISTENING || state == State.WORKING)) {
+        if (!dragging && (state == State.LISTENING || state == State.WORKING || state == State.POLISHING)) {
             longPressTriggered = true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             on.cancel()
@@ -130,10 +130,15 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
     }
 
     fun show(s: State) {
+        if (state == s) {
+            if (s == State.WORKING || s == State.POLISHING) wake()
+            return
+        }
         state = s
         spinner.animate().cancel()
-        spinner.visibility = if (s == State.WORKING) VISIBLE else INVISIBLE
-        if (s == State.WORKING) {
+        val busy = s == State.WORKING || s == State.POLISHING
+        spinner.visibility = if (busy) VISIBLE else INVISIBLE
+        if (busy) {
             spinner.rotation = 0f
             spinner.animate().rotationBy(360f * 300).setDuration(360_000L)
                 .setInterpolator(LinearInterpolator()).start()
@@ -141,7 +146,8 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         contentDescription = when (s) {
             State.IDLE -> "山谷，点一下开始说话"
             State.LISTENING -> "正在录音，点一下结束"
-            State.WORKING -> "整理中"
+            State.WORKING -> "识别中"
+            State.POLISHING -> "整理中"
         }
         if (s == State.LISTENING) bars.fill(0f)
         wake()
@@ -310,7 +316,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         if (listen > 0f) drawBars(c, listen)
         if (work > 0f) {
             label.alpha = (255 * work).toInt()
-            c.drawText("整理中", 0f, 4.3f * d, label)
+            c.drawText(if (state == State.POLISHING) "整理中" else "识别中", 0f, 4.3f * d, label)
         }
         if (tick > 0f && state == State.IDLE) {
             line.color = MINT
@@ -325,7 +331,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
     /** 往目标走一步，返回还要不要继续画。歇着的时候一帧都不画。 */
     private fun step(dt: Float, t: Double): Boolean {
         val listenTo = if (state == State.LISTENING) 1f else 0f
-        val workTo = if (state == State.WORKING) 1f else 0f
+        val workTo = if (state == State.WORKING || state == State.POLISHING) 1f else 0f
         listen = toward(listen, listenTo, dt / 160f)
         work = toward(work, workTo, dt / 160f)
         if (listen > 0f) {

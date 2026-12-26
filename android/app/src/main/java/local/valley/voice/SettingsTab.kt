@@ -42,6 +42,8 @@ class SettingsTab(
     private lateinit var lanStatusDot: View
     private lateinit var pairButton: TextView
     private lateinit var localSync: TextView
+    private var lanAsrRow: View? = null
+    private var lastBackendView: TextView? = null
     private lateinit var a11yStateView: TextView
     private lateinit var batteryStateView: TextView
     private var batteryRow: LinearLayout? = null
@@ -215,6 +217,11 @@ class SettingsTab(
             actions.addView(pairButton, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             actions.addView(localSync, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = activity.px(10) })
             addView(actions)
+            val (asrLanRow, _) = switchRow(activity, "同 Wi-Fi 借用电脑显卡识别", store.lanAsr) { store.lanAsr = it }
+            asrLanRow.visibility = if (store.paired) View.VISIBLE else View.GONE
+            lanAsrRow = asrLanRow
+            addView(UiKit.line(activity))
+            addView(asrLanRow)
             renderLanStatus(pending = 0L)
         })
 
@@ -374,7 +381,24 @@ class SettingsTab(
         notifStateView.setTextColor(activity.getColor(if (notifOk) R.color.accent_ink_soft else R.color.muted))
 
         modelBox.removeAllViews()
+        val tier = store.modelTier
+        modelBox.addView(UiKit.item(
+            activity,
+            "识别模型",
+            Segment(activity, listOf("极速", "满血"), if (tier == "fast") 0 else 1, compact = true) { idx ->
+                val next = if (idx == 0) "fast" else "full"
+                if (store.modelTier != next) {
+                    store.modelTier = next
+                    onRestartModel(false)
+                }
+            },
+        ))
+        modelBox.addView(UiKit.line(activity))
         modelBox.addView(UiKit.modelRow(activity, model, onRestartModel))
+        modelBox.addView(UiKit.line(activity))
+        lastBackendView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.ink, weight = 500)
+        renderBackend(Core.lastTiming)
+        modelBox.addView(UiKit.item(activity, "识别来源", lastBackendView!!))
         modelBox.addView(UiKit.line(activity))
         runtimeStateView = UiKit.numLabel(activity, "检测中…", UiKit.FS_META, R.color.muted, weight = 400)
         runtimeActionView = UiKit.textAction(activity, "", R.color.accent_ink_soft).apply {
@@ -410,6 +434,10 @@ class SettingsTab(
             val summary = buildString {
                 append("录音 ").append(fmtSec(t.audioMs))
                 append("\n识别 ").append(fmtSec(t.asrMs))
+                when (t.asrBackend) {
+                    "lan_pc" -> append("（电脑显卡协同）")
+                    "local_qwen3" -> append("（本机极速模型）")
+                }
                 if (t.loadMs > 0) append("（冷装载 ").append(fmtSec(t.loadMs)).append("）")
                 if (t.polishMs > 0) append("\n整理 ").append(fmtSec(t.polishMs))
                 append("\n停麦后共 ").append(fmtSec(t.commitDispatchMs))
@@ -440,6 +468,19 @@ class SettingsTab(
     private fun updateTrialHint() {
         val hint = trialHint ?: return
         hint.visibility = if (BallAlert.checkA11yState(activity) == A11yState.RUNNING) View.GONE else View.VISIBLE
+    }
+
+    private fun renderBackend(t: Core.StageTiming?) {
+        val view = lastBackendView ?: return
+        val lan = t?.asrBackend == "lan_pc"
+        view.text = when (t?.asrBackend) {
+            "lan_pc" -> "借用电脑显卡（Cohere 2.0）"
+            "local_sme2" -> "手机本地（满血 Cohere 2.0）"
+            "local_qwen3" -> "手机本地（极速 Fun-ASR Nano）"
+            else -> "尚未识别"
+        }
+        view.setTextColor(activity.getColor(if (lan) R.color.accent_ink_soft else R.color.ink))
+        view.typeface = UiKit.weight(if (lan) 600 else 500)
     }
 
     private fun fmtSec(ms: Long): String = String.format(Locale.US, "%.2fs", ms / 1000.0)
@@ -516,6 +557,7 @@ class SettingsTab(
                     }
                 }
                 if (::memStateView.isInitialized) memStateView.text = memText
+                renderBackend(Core.lastTiming)
                 if (::accelStateView.isInitialized) {
                     if (st == "loaded") {
                         accelStateView.text = accel.ifEmpty { "已装载" }
@@ -538,6 +580,7 @@ class SettingsTab(
 
     private fun renderLanStatus(pending: Long) {
         val paired = store.paired
+        lanAsrRow?.visibility = if (paired) View.VISIBLE else View.GONE
         val last = store.lanLast
         pairButton.text = if (paired) "解除配对" else "扫码配对"
         localSync.visibility = if (paired) View.VISIBLE else View.GONE

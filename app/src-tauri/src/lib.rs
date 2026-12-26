@@ -906,12 +906,19 @@ struct Controller {
     next_level: Instant,
 }
 
+/// 全进程共用同一个常驻识别队列：电脑本机听写和局域网手机协同识别都进这个已预热的队列。
+static SHARED_DECODER: std::sync::OnceLock<Decoder> = std::sync::OnceLock::new();
+
+pub(crate) fn shared_decoder() -> Decoder {
+    SHARED_DECODER.get_or_init(Decoder::start).clone()
+}
+
 fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
     Controller {
         app,
         rx,
         rec: audio::Recorder::new(),
-        decoder: Decoder::start(),
+        decoder: shared_decoder(),
         uia: win::Uia::new(),
         recording: None,
         ball: None,
@@ -2088,6 +2095,20 @@ mod pipeline_tests {
             config::init(dir.into());
         }
         dict::init();
+        // 仅回放测试可开 Top-30 词表偏置（VALLEY_GOLDEN_VOCAB=1）：只在模型支持 vocabulary 时生效，带回声护栏。
+        if std::env::var("VALLEY_GOLDEN_VOCAB").as_deref() == Ok("1") {
+            if let Some(dir) = std::env::var_os("VALLEY_GOLDEN_DICT") {
+                let path = std::path::PathBuf::from(dir).join("words.json");
+                let words = std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<valley_text::dict::WordsFile>(&s).ok())
+                    .map(|f| valley_text::vocab_bias::top_terms(&f.words, 30))
+                    .unwrap_or_default();
+                std::env::set_var("VALLEY_ASR_VOCAB", serde_json::to_string(&words).unwrap_or_default());
+            }
+        } else {
+            std::env::remove_var("VALLEY_ASR_VOCAB");
+        }
         let mut engine = engine::Engine::spawn().unwrap();
         engine.wait_ready(Duration::from_secs(120)).unwrap();
         // 仅回放测试可开双风格对照或自定义切段参数（VALLEY_GOLDEN_CUTS="12,16,20"，单位秒）。

@@ -1,0 +1,117 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index edb900f..9b96fc0 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3533,8 +3533,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+     ggml_graph_compute_thread(&threadpool->workers[0]);
+ #endif
+ 
+-    // don't leave affinity set on the main thread
+-    clear_numa_thread_affinity();
++    // don't leave affinity set on the main thread (a persistent threadpool
++    // keeps its own cpumask placement across graphs)
++    if (disposable_threadpool) {
++        clear_numa_thread_affinity();
++    }
+ 
+     enum ggml_status ret = threadpool->ec;
+ 
+diff --git a/src/transcribe-model.h b/src/transcribe-model.h
+index ce5698d..49c5281 100644
+--- a/src/transcribe-model.h
++++ b/src/transcribe-model.h
+@@ -71,6 +71,10 @@ struct transcribe_model {
+     // until a family binds it.
+     ggml_backend_t primary_backend = nullptr;
+ 
++    // Optional persistent CPU threadpool bound by the embedder (Android).
++    // Freed by valley_unbind_cpu_threadpool() or before the model is deleted.
++    struct ggml_threadpool * cpu_threadpool = nullptr;
++
+     // Public capabilities. Per-family load() fills this in directly,
+     // calling set_languages() for the languages chain. Immutable after
+     // a successful load. Zero-initialized here; the capabilities
+diff --git a/src/transcribe.cpp b/src/transcribe.cpp
+index 4056786..9ee1bb4 100644
+--- a/src/transcribe.cpp
++++ b/src/transcribe.cpp
+@@ -20,6 +20,7 @@
+ #include "arch/silero_vad/silero_vad.h"
+ #include "arch/whisper/bin_load.h"
+ #include "ggml-backend.h"
++#include "ggml-cpu.h"
+ #include "ggml.h"  // ggml_log_set: route ggml diagnostics into our sink
+ #include "transcribe-abi.h"
+ #include "transcribe-api-guard.h"
+@@ -1197,11 +1198,71 @@ static transcribe_status transcribe_model_load_file_impl(const char *
+     return st;
+ }
+ 
++// Bind a persistent CPU threadpool to the model's primary CPU backend so
++// ggml_graph_compute stops creating and destroying a disposable threadpool on
++// every graph. cpu_ids is an optional list of CPU ids for strict placement.
++extern "C" TRANSCRIBE_API int valley_bind_cpu_threadpool(
++    transcribe_model * model,
++    int                n_threads,
++    const int *        cpu_ids,
++    int                n_cpu_ids) {
++    if (model == nullptr || model->primary_backend == nullptr || n_threads <= 0) {
++        return -1;
++    }
++    if (!ggml_backend_is_cpu(model->primary_backend)) {
++        return -2;
++    }
++    if (model->cpu_threadpool != nullptr) {
++        ggml_backend_cpu_set_threadpool(model->primary_backend, nullptr);
++        ggml_threadpool_free(static_cast<ggml_threadpool *>(model->cpu_threadpool));
++        model->cpu_threadpool = nullptr;
++    }
++    ggml_threadpool_params tpp;
++    ggml_threadpool_params_init(&tpp, n_threads);
++    tpp.poll = 50;
++    int count = 0;
++    if (cpu_ids != nullptr && n_cpu_ids > 0) {
++        for (int i = 0; i < n_cpu_ids; ++i) {
++            const int c = cpu_ids[i];
++            if (c >= 0 && c < GGML_MAX_N_THREADS) {
++                tpp.cpumask[c] = true;
++                ++count;
++            }
++        }
++        if (count >= n_threads) {
++            tpp.strict_cpu = true;
++        } else if (count == 0) {
++            memset(tpp.cpumask, 0, sizeof(tpp.cpumask));
++        }
++    }
++    ggml_threadpool_t tp = ggml_threadpool_new(&tpp);
++    if (tp == nullptr) {
++        return -3;
++    }
++    ggml_backend_cpu_set_threadpool(model->primary_backend, tp);
++    model->cpu_threadpool = tp;
++    return 0;
++}
++
++extern "C" TRANSCRIBE_API void valley_unbind_cpu_threadpool(transcribe_model * model) {
++    if (model == nullptr) {
++        return;
++    }
++    if (model->primary_backend != nullptr && model->cpu_threadpool != nullptr) {
++        ggml_backend_cpu_set_threadpool(model->primary_backend, nullptr);
++    }
++    if (model->cpu_threadpool != nullptr) {
++        ggml_threadpool_free(static_cast<ggml_threadpool *>(model->cpu_threadpool));
++        model->cpu_threadpool = nullptr;
++    }
++}
++
+ static void transcribe_model_free_impl(struct transcribe_model * model) {
+     // Polymorphic delete: the base has a virtual destructor (anchored
+     // in transcribe-model.cpp), so this dispatches to the per-family
+     // subclass destructor and that destructor frees gguf_context,
+     // weights, etc. Passing NULL is a no-op per the public contract.
++    valley_unbind_cpu_threadpool(model);
+     delete model;
+ }
+ 

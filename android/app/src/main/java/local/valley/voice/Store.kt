@@ -103,6 +103,16 @@ class Store(context: Context) {
         get() = prefs.getLong("lan_last", 0L)
         set(value) = prefs.edit().putLong("lan_last", value).apply()
 
+    /** 手机本地识别档位：full 满血 Cohere 2.0（默认）/ fast 极速轻量模型。 */
+    var modelTier: String
+        get() = prefs.getString("model_tier", "full").orEmpty().ifBlank { "full" }
+        set(v) = prefs.edit().putString("model_tier", v).apply()
+
+    /** 在同一 Wi-Fi 且电脑山谷在线时借用电脑显卡识别（默认开）。 */
+    var lanAsr: Boolean
+        get() = prefs.getBoolean("lan_asr", true)
+        set(v) = prefs.edit().putBoolean("lan_asr", v).apply()
+
     /** 旧版升级后清理已停用的云同步配置与令牌，完整保留已有配对凭据与全部本地数据。 */
     fun clearLegacyCloudPrefs() {
         val keys = listOf("sync_enabled", "sync_auto", "sync_url", "sync_token")

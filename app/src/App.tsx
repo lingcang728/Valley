@@ -52,18 +52,19 @@ const PageContent = memo(function PageContent({ page, live = true }: { page: Pag
 })
 
 /**
- * 零卡顿并发切页舞台：
- * - 移除每帧全屏重绘的 filter: blur()，改用纯 GPU 合成层 opacity + translate3d；
- * - 已访问过的一级页面保持挂载（非激活时 display: none），再次切回零重渲染、零滚动丢失、零 IPC 闪烁。
+ * 顺滑切页舞台：
+ * - 已访问过的一级页面保持挂载（非激活页立刻 display: none），保留滚动位置与状态；
+ * - 不再让新旧两页半透明叠在一起互相透底（那是闪烁和重影的根因），旧页立刻收起，只给新页做一段
+ *   轻量的 GPU 合成层位移 + 柔和淡入（不碰 filter: blur / 不给整页做重排）；
+ * - 连续快切时先取消所有残留动画，再从头播放新页动画，避免多层叠加跑偏。
  */
 function PageStage({ page }: { page: Page }) {
   const [visited, setVisited] = useState<Page[]>(() => [page])
-  const [leaving, setLeaving] = useState<{ page: Page; key: number } | null>(null)
   const prevPageRef = useRef<Page>(page)
   const layerRefs = useRef<Partial<Record<Page, HTMLDivElement | null>>>({})
   const seqRef = useRef(0)
 
-  // 首次访问新页在渲染期立即纳入列表，保证同帧 useLayoutEffect 拿到真实 DOM 节点，彻底消除首次切页突现叠层。
+  // 首次访问新页在渲染期立即纳入列表，保证同帧 useLayoutEffect 拿到真实 DOM 节点。
   const effectiveVisited = visited.includes(page) ? visited : [...visited, page]
 
   const setLayerRef = useCallback((p: Page) => (el: HTMLDivElement | null) => {
@@ -78,48 +79,27 @@ function PageStage({ page }: { page: Page }) {
     prevPageRef.current = page
     const seq = ++seqRef.current
 
-    // 先清掉所有层残留的旧动画，防止连续快切时多层叠加跑偏。
+    // 清掉所有层残留的旧动画，防止连续快切时多层叠加或停在半透明中间态。
     for (const el of Object.values(layerRefs.current)) {
       if (!el) continue
       for (const a of el.getAnimations()) a.cancel()
     }
 
-    if (lessMotion()) {
-      setLeaving(null)
-      return
-    }
-
-    setLeaving({ page: prev, key: seq })
+    if (lessMotion()) return
 
     const enterEl = layerRefs.current[page]
-    if (enterEl) {
-      const dx = dir * 12
-      const enterAnim = enterEl.animate(
-        [
-          { opacity: 0, transform: `translate3d(${dx}px, 0, 0)` },
-          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-        ],
-        { duration: 170, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'both' },
-      )
-      enterAnim.onfinish = () => { enterAnim.cancel() }
-    }
-
-    const leaveEl = layerRefs.current[prev]
-    if (leaveEl) {
-      const dx = -dir * 10
-      const leaveAnim = leaveEl.animate(
-        [
-          { opacity: 1, transform: 'translate3d(0, 0, 0)' },
-          { opacity: 0, transform: `translate3d(${dx}px, 0, 0)` },
-        ],
-        { duration: 110, easing: 'cubic-bezier(0.32, 0.72, 0, 1)', fill: 'forwards' },
-      )
-      leaveAnim.onfinish = () => {
-        leaveAnim.cancel()
-        setLeaving((cur) => (cur?.key === seq ? null : cur))
-      }
-    } else {
-      setLeaving(null)
+    if (!enterEl) return
+    // 与页面内卡片入场（.stagger-in：260ms var(--ease-out)）保持同一速率与缓动，切页和内容落位是同一个节奏。
+    const dx = dir * 14
+    const enterAnim = enterEl.animate(
+      [
+        { opacity: 0, transform: `translate3d(${dx}px, 0, 0)` },
+        { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+      ],
+      { duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'both' },
+    )
+    enterAnim.onfinish = () => {
+      if (seqRef.current === seq) enterAnim.cancel()
     }
   }, [page, visited])
 
@@ -127,15 +107,13 @@ function PageStage({ page }: { page: Page }) {
     <main className="page-stage">
       {effectiveVisited.map((p) => {
         const isCurrent = p === page
-        const isLeaving = !isCurrent && leaving?.page === p
-        const hidden = !isCurrent && !isLeaving
         return (
           <div
             key={p}
             id={isCurrent ? 'main-content' : undefined}
             ref={setLayerRef(p)}
-            className={`page-layer ${isLeaving ? 'is-leaving' : isCurrent && leaving ? 'is-entering' : ''}`}
-            style={hidden ? { display: 'none' } : undefined}
+            className="page-layer"
+            style={isCurrent ? undefined : { display: 'none' }}
             aria-hidden={isCurrent ? undefined : true}
             inert={!isCurrent}
           >

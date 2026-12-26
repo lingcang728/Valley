@@ -39,6 +39,15 @@ sealed class LanOutcome {
     data class Failed(val message: String) : LanOutcome()
 }
 
+data class AsrReply(
+    val ok: Boolean,
+    val text: String = "",
+    val ms: Long = 0L,
+    val gainDb: Float = 0f,
+    val empty: Boolean = true,
+    val reason: String = "",
+)
+
 /** 配对和日常直连共用一条固定证书的 TLS 1.3 通道；先试记住的 IP，失败再走匿名局域网发现并记住新 IP。 */
 object LanClient {
     private const val MAX = 24 * 1024 * 1024
@@ -188,6 +197,127 @@ object LanClient {
                     if (hasCertificateFailure(e)) LanOutcome.PinMismatch() else LanOutcome.PcOffline
                 } catch (_: Exception) {
                     LanOutcome.PcOffline
+                }
+            }
+        }
+    }
+
+    /** 180ms 极速探活：只做 TLS 握手 + 配对凭据校验，不发任何音频。 */
+    fun probeOverSocket(
+        socketFactory: SocketFactory,
+        host: InetAddress,
+        port: Int,
+        pin: String,
+        credential: String,
+        connectTimeoutMs: Int = 180,
+        readTimeoutMs: Int = 700,
+    ): Boolean {
+        val tls = runCatching { pinnedTls(pin) }.getOrNull() ?: return false
+        val raw: Socket = socketFactory.createSocket()
+        return raw.use {
+            if (runCatching { raw.connect(InetSocketAddress(host, port), connectTimeoutMs) }.isFailure) return false
+            raw.soTimeout = readTimeoutMs
+            raw.tcpNoDelay = true
+            val ssl = try {
+                (tls.socketFactory.createSocket(raw, host.hostAddress, port, true) as SSLSocket).apply {
+                    enabledProtocols = arrayOf("TLSv1.3")
+                    startHandshake()
+                }
+            } catch (_: Exception) {
+                return false
+            }
+            ssl.use { socket ->
+                try {
+                    val input = DataInputStream(socket.inputStream.buffered())
+                    val output = DataOutputStream(socket.outputStream.buffered())
+                    val bytes = """{"peer":"$credential","op":"asr"}""".encodeToByteArray()
+                    output.writeInt(bytes.size)
+                    output.write(bytes)
+                    output.flush()
+                    val n = input.readInt()
+                    require(n in 1..65536)
+                    val rawJson = ByteArray(n).also { input.readFully(it) }.decodeToString()
+                    parseWelcome(rawJson).first
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+    }
+
+    /** 单段远程识别：Hello(op=asr) → 请求头 JSON → N*2 字节 i16 小端 PCM → 回复 JSON。 */
+    fun asrOverSocket(
+        socketFactory: SocketFactory,
+        host: InetAddress,
+        port: Int,
+        pin: String,
+        credential: String,
+        samples: ShortArray,
+        live: Boolean,
+        connectTimeoutMs: Int = 180,
+        readTimeoutMs: Int = 2500,
+    ): AsrReply {
+        val tls = runCatching { pinnedTls(pin) }.getOrElse {
+            return AsrReply(ok = false, reason = "pin")
+        }
+        val raw: Socket = socketFactory.createSocket()
+        return raw.use {
+            if (runCatching { raw.connect(InetSocketAddress(host, port), connectTimeoutMs) }.isFailure) {
+                return AsrReply(ok = false, reason = "offline")
+            }
+            raw.soTimeout = readTimeoutMs
+            raw.tcpNoDelay = true
+            val ssl = try {
+                (tls.socketFactory.createSocket(raw, host.hostAddress, port, true) as SSLSocket).apply {
+                    enabledProtocols = arrayOf("TLSv1.3")
+                    startHandshake()
+                }
+            } catch (e: Exception) {
+                return AsrReply(ok = false, reason = if (hasCertificateFailure(e)) "pin" else "offline")
+            }
+            ssl.use { socket ->
+                try {
+                    val input = DataInputStream(socket.inputStream.buffered())
+                    val output = DataOutputStream(socket.outputStream.buffered())
+                    fun sendFrame(text: String) {
+                        val bytes = text.encodeToByteArray()
+                        output.writeInt(bytes.size)
+                        output.write(bytes)
+                        output.flush()
+                    }
+                    fun readFrame(): JSONObject {
+                        val n = input.readInt()
+                        require(n in 1..1048576)
+                        val text = ByteArray(n).also { input.readFully(it) }.decodeToString()
+                        return JSONObject(text)
+                    }
+                    sendFrame("""{"peer":"$credential","op":"asr"}""")
+                    val welcome = readFrame()
+                    if (!welcome.optBoolean("ok")) {
+                        return AsrReply(ok = false, reason = welcome.optString("reason").ifEmpty { "unpaired" })
+                    }
+                    sendFrame("""{"rate":16000,"samples":${samples.size},"live":$live}""")
+                    val bytes = ByteArray(samples.size * 2)
+                    for (i in samples.indices) {
+                        val v = samples[i].toInt()
+                        bytes[i * 2] = (v and 0xFF).toByte()
+                        bytes[i * 2 + 1] = ((v shr 8) and 0xFF).toByte()
+                    }
+                    output.write(bytes)
+                    output.flush()
+                    val reply = readFrame()
+                    if (!reply.optBoolean("ok")) {
+                        return AsrReply(ok = false, reason = reply.optString("reason"))
+                    }
+                    AsrReply(
+                        ok = true,
+                        text = reply.optString("text"),
+                        ms = reply.optLong("ms"),
+                        gainDb = reply.optDouble("gain_db", 0.0).toFloat(),
+                        empty = reply.optBoolean("empty"),
+                    )
+                } catch (e: Exception) {
+                    AsrReply(ok = false, reason = if (hasCertificateFailure(e)) "pin" else "offline")
                 }
             }
         }

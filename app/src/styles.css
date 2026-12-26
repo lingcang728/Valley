@@ -430,18 +430,8 @@
     overflow-x: hidden;
     overflow-y: auto;
     padding-top: 72px;
-  }
-
-  .page-layer.is-leaving {
-    position: absolute;
-    inset: 0;
-    z-index: 1;
-    pointer-events: none;
-    overflow: hidden;
-  }
-
-  .page-layer.is-entering {
-    z-index: 2;
+    /* 预留滚动条槽位，长短页面切换时正文宽度不跳变。 */
+    scrollbar-gutter: stable;
   }
 
   .bento-stage {

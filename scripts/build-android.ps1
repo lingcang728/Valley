@@ -19,19 +19,18 @@ $names = 'ggml\src\libggml-base.so', 'ggml\src\libggml-cpu.so', 'ggml\src\libggm
 if (-not (Test-Path $src)) {
     Run git @('clone', '--depth', '1', '--branch', 'v0.6.0', 'https://github.com/handy-computer/transcribe.cpp.git', $src)
 }
-# 已有重排补丁的构建缓存也要升级。用补丁自身判断，避免复用缺少新增入口的旧 so。
-function Test-AppliedPatch([string]$file) {
-    $ErrorActionPreference = 'Continue'
-    & git -C $src apply --reverse --check --ignore-whitespace $file 2>$null
-    return $LASTEXITCODE -eq 0
-}
-$prefetch = "$root\android\patches\transcribe-prefetch.patch"
-if (-not (Test-AppliedPatch $prefetch)) {
-    $repack = "$root\android\patches\transcribe-cpu-repack.patch"
-    if (-not (Test-AppliedPatch $repack)) {
-        Run git @('-C', $src, 'apply', '--ignore-whitespace', $repack)
+# 每个补丁用源码里的特征符号判断是否已应用：补丁之间会改写相邻上下文，
+# 单独 reverse --check 不可靠，按源码事实判断才能幂等升级已有构建缓存。
+$patches = @(
+    @{ File = 'transcribe-cpu-repack.patch'; Symbol = 'allocate_repacked_weights'; Source = 'src\transcribe-load-common.cpp' },
+    @{ File = 'transcribe-prefetch.patch'; Symbol = 'valley_repacked_buffer'; Source = 'src\arch\cohere_v2\model.cpp' },
+    @{ File = 'transcribe-threadpool.patch'; Symbol = 'valley_bind_cpu_threadpool'; Source = 'src\transcribe.cpp' }
+)
+foreach ($p in $patches) {
+    $text = Get-Content -Raw "$src\$($p.Source)"
+    if ($text -notlike "*$($p.Symbol)*") {
+        Run git @('-C', $src, 'apply', '--ignore-whitespace', "$root\android\patches\$($p.File)")
     }
-    Run git @('-C', $src, 'apply', '--ignore-whitespace', $prefetch)
 }
 $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake'
 $env:PATH = "$vs\CMake\bin;$vs\Ninja;$env:PATH"

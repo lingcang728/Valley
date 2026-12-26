@@ -120,7 +120,84 @@ def cer(hyp: str, ref: str) -> float:
     return edit_distance(h, r) / len(r)
 
 
-def run_model_on_trap15(name: str, model_path: Path, rows: list[dict], language: str | None) -> dict:
+EVERYDAY = {
+    "然后", "这个", "那个", "就是", "可以", "没有", "什么", "怎么", "因为", "所以",
+    "现在", "今天", "明天", "昨天", "时候", "自己", "知道", "觉得", "一个", "一下",
+    "我们", "你们", "他们", "大家", "还是", "但是", "如果", "已经", "需要", "可能",
+}
+
+
+def load_vocab(limit: int = 30) -> list[str]:
+    """与 valley-text::vocab_bias::top_terms 相同的选取口径：Active、未删除、英文技术词优先、按 updated 降序。"""
+    candidates = [
+        Path(os.environ.get("APPDATA", "")) / "local.valley.voice" / "words.json",
+        ROOT / "eval" / "corpus" / "golden" / "dict" / "words.json",
+    ]
+    data = None
+    for p in candidates:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            break
+    if not data:
+        return []
+    words = []
+    for w in data.get("words", []):
+        if w.get("deleted") or w.get("state", "active") != "active":
+            continue
+        term = str(w.get("canonical", "")).strip()
+        if len(term) < 2 or term in EVERYDAY or term.isdigit():
+            continue
+        words.append((0 if any(c.isascii() and c.isalpha() for c in term) else 1, -int(w.get("updated", 0)), -len(term), term))
+    words.sort()
+    out, seen = [], set()
+    for *_, term in words:
+        key = term.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(term)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _norm_echo(s: str) -> str:
+    return "".join(c.lower() for c in s if c.isalnum() and c not in "嗯呃啊")
+
+
+def is_vocab_echo(text: str, vocab: list[str]) -> bool:
+    parts = [p.strip() for p in re.split(r"[。！？!?；;\n]", text) if p.strip()]
+    if not parts or not vocab:
+        return False
+    tail = _norm_echo(parts[-1])
+    if not tail:
+        return False
+    terms = [t for t in (_norm_echo(v) for v in vocab) if t]
+    if not terms:
+        return False
+    ok = [False] * (len(tail) + 1)
+    ok[0] = True
+    for i in range(len(tail)):
+        if not ok[i]:
+            continue
+        for term in terms:
+            if tail.startswith(term, i):
+                ok[i + len(term)] = True
+    return ok[-1]
+
+
+def contains_any_term(text: str, vocab: list[str]) -> bool:
+    norm = _norm_echo(text)
+    return any(t and t in norm for t in (_norm_echo(v) for v in vocab))
+
+
+def run_model_on_trap15(
+    name: str,
+    model_path: Path,
+    rows: list[dict],
+    language: str | None,
+    vocab: list[str] | None = None,
+) -> dict:
     mem0 = gpu_mem_mb()
     t_load0 = time.perf_counter()
     with transcribe_cpp.Model(str(model_path), backend="cuda") as model:
@@ -129,18 +206,32 @@ def run_model_on_trap15(name: str, model_path: Path, rows: list[dict], language:
         peak_mem = mem_loaded
         results = []
         latencies = []
+        supports_vocab = bool(vocab) and model.supports("vocabulary")
+        echoes = 0
         with model.session() as session:
             for r in rows:
                 pcm_raw = load_wav_f32(Path(r["wav"]))
                 pcm, gain_db = condition_pcm(pcm_raw, -18.0, 28.0)
                 t0 = time.perf_counter()
                 try:
-                    res = session.run(pcm, timestamps="none", language=language)
+                    if supports_vocab:
+                        res = session.run(pcm, timestamps="none", language=language, vocabulary=vocab)
+                    else:
+                        res = session.run(pcm, timestamps="none", language=language)
                 except Exception:
                     res = session.run(pcm, timestamps="none", language=None)
+                hyp = res.text.strip()
+                if supports_vocab and is_vocab_echo(hyp, vocab):
+                    echoes += 1
+                    try:
+                        clean_res = session.run(pcm, timestamps="none", language=language)
+                    except Exception:
+                        clean_res = session.run(pcm, timestamps="none", language=None)
+                    clean = clean_res.text.strip()
+                    if not contains_any_term(clean, vocab):
+                        hyp = clean
                 dt_ms = (time.perf_counter() - t0) * 1000
                 peak_mem = max(peak_mem, gpu_mem_mb())
-                hyp = res.text.strip()
                 latencies.append(dt_ms)
                 results.append({
                     "id": r["id"],
@@ -154,14 +245,15 @@ def run_model_on_trap15(name: str, model_path: Path, rows: list[dict], language:
     avg_cer = statistics.mean(x["cer"] for x in results)
     p50 = statistics.median(latencies)
     p90 = sorted(latencies)[int(len(latencies) * 0.9)]
-    print(f"\n=== {name} ({model_path.name}) ===")
+    print(f"\n=== {name} ({model_path.name}) vocab={len(vocab) if supports_vocab else 0} echoes={echoes} ===")
     print(f"load={load_ms:.0f}ms | vram_delta={mem_delta}MB (peak={peak_mem}MB) | p50={p50:.0f}ms p90={p90:.0f}ms | trap15_avg_cer={avg_cer:.2f}%")
     for idx, x in enumerate(results, 1):
         print(f"  [{idx:02d}] cer={x['cer']:5.1f}% {x['asr_ms']:5.0f}ms | HYP: {x['hyp'][:75]}")
     return {
         "name": name, "model": str(model_path), "load_ms": round(load_ms, 1),
         "vram_delta_mb": mem_delta, "peak_vram_mb": peak_mem,
-        "p50_ms": round(p50, 1), "p90_ms": round(p90, 1),
+        "p50_ms": round(p50, 1), "p90_ms": round(p90, 1), "vocab_terms": len(vocab) if supports_vocab else 0,
+        "echoes_caught": echoes,
         "trap15_avg_cer": round(avg_cer, 2), "items": results,
     }
 
@@ -200,24 +292,26 @@ def main() -> int:
     rows = [json.loads(l) for l in TRAP_MANIFEST.open(encoding="utf-8") if l.strip()]
     print(f"Loaded {len(rows)} trap15 recordings | transcribe_cpp={transcribe_cpp.__version__}")
     cohere = RUNTIME / "models" / "cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf"
-    sense = Path(r"G:\build_cache\valley-models\SenseVoiceSmall-Q8_0.gguf")
+    models_dir = Path(r"G:\build_cache\valley-models")
+    vocab = load_vocab(30)
+    print(f"Top-{len(vocab)} vocab: {vocab[:8]}{'...' if len(vocab) > 8 else ''}")
 
     report = {"models": [], "gain_ab": {}}
     candidates = [
-        ("Cohere-2.0", cohere, "zh"),
-        ("SenseVoiceSmall-Q8_0", sense, "zh"),
+        ("Cohere-2.0", cohere, "zh", None),
+        ("Qwen3-ASR-0.6B-Q6_K (no vocab)", models_dir / "Qwen3-ASR-0.6B-Q6_K.gguf", "zh", None),
+        ("Qwen3-ASR-0.6B-Q6_K (Top-30+echo guard)", models_dir / "Qwen3-ASR-0.6B-Q6_K.gguf", "zh", vocab),
+        ("Qwen3-ASR-0.6B-Q4_K_M (Top-30+echo guard)", models_dir / "Qwen3-ASR-0.6B-Q4_K_M.gguf", "zh", vocab),
+        ("Fun-ASR-Nano-2512-Q6_K", models_dir / "Fun-ASR-Nano-2512-Q6_K.gguf", "zh", vocab),
     ]
-    for name, path, lang in candidates:
+    for name, path, lang, v in candidates:
         if not path.exists():
             print(f"SKIP {name}: missing {path}")
             continue
-        report["models"].append(run_model_on_trap15(name, path, rows, lang))
-
-    print("\n=== Acoustic Gain A/B on high-gain (>=20dB) recordings (Cohere-2.0) ===")
-    report["gain_ab"] = run_gain_ab(cohere, rows)
+        report["models"].append(run_model_on_trap15(name, path, rows, lang, v))
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out_file = OUT_DIR / "asr_pk_20261221.json"
+    out_file = OUT_DIR / "mobile_pk_trap15_20261226.json"
     out_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\nSaved report to {out_file}")
     return 0

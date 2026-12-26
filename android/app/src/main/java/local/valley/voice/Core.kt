@@ -18,12 +18,14 @@ object Core {
     external fun load(model: String): String
     external fun unload()
     external fun modelRuntimeState(): String
-    external fun start()
+    external fun start(modelPath: String)
+    external fun setLanAsr(on: Boolean)
     external fun push(samples: ShortArray, n: Int)
     external fun pushScreen(title: String, before: String, after: String, visible: String, ms: Int)
     external fun probeScreen(title: String, before: String, after: String, visible: String): String
     external fun flushTail()
     external fun cancel()
+    external fun workStage(): Int
     external fun finish(how: String): String
 
     // 共享历史与洞察 JNI
@@ -93,10 +95,14 @@ object Core {
         val readbackStatus: String,
         val chars: Int,
         val segments: Int,
+        val asrBackend: String = "",
     )
 
-    fun model(context: Context): File? =
-        context.getExternalFilesDir("model")?.listFiles { f -> f.name.endsWith(".gguf") && f.canRead() }?.firstOrNull()
+    fun model(context: Context): File? {
+        val tier = Store(context).modelTier
+        val f = File(context.getExternalFilesDir("model"), ModelDownload.fileNameFor(tier))
+        return f.takeIf { it.canRead() && it.length() > 0 }
+    }
 
     fun dictDir(context: Context): File = context.getExternalFilesDir("dict")!!
 
@@ -234,6 +240,7 @@ object Core {
             .put("total_ms", out.asrWaitMs + out.polishMs)
             .put("load_ms", out.loadMs)
             .put("asr_queue_ms", out.asrQueueMs)
+            .put("asr_backend", out.asrBackend)
             .put("piece_ms", out.pieceMs)
             .put("mic_stop_ms", micStopMs)
             .put("screen_wait_ms", screenWaitMs)
@@ -314,6 +321,7 @@ class Outcome(json: String) {
     val loadMs: Long = o.optLong("load_ms")
     val asrQueueMs: Long = o.optLong("asr_queue_ms")
     val pieceMs: JSONArray = o.optJSONArray("piece_ms") ?: JSONArray()
+    val asrBackend: String = o.optString("asr_backend")
     val timing: String =
         "audio=$audioMs asr=$asrMs wait=$asrWaitMs load=$loadMs queue=$asrQueueMs polish=$polishMs segs=$segments gain=$gainDb " +
             "screen=${screenChars}c/${screenMs}ms/${screenReads}r style=$style polished=$polished"

@@ -8,5 +8,15 @@
     "sha": "9b35f7df94743346619d7af2b80ef3475e0b446ba600a197f3c3ec48564a59b3",
     "url": "https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF/resolve/6116912e38eeb11eca8382fa44f57417b4bddfa2/cohere-transcribe-2.0-Q8_0-FFN-Q4_K.gguf",
     "modelscope": null
+  },
+  "asr_fast": {
+    "name": "Fun-ASR-Nano 2512",
+    "quantizer": "handy-computer",
+    "quant": "Q6_K",
+    "dir": "transcribe.cpp/models",
+    "bytes": 690744224,
+    "sha": "bae6ca97ab9a781a68696b780ec6b2b6c5a8adba165c3e69f4599fcf4f8ea3b7",
+    "url": "https://huggingface.co/handy-computer/Fun-ASR-Nano-2512-gguf/resolve/main/Fun-ASR-Nano-2512-Q6_K.gguf",
+    "modelscope": null
   }
 }

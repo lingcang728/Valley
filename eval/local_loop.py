@@ -169,6 +169,7 @@ def cmd_asr_bench(
     model_path: Path | None = None,
     cuts: str | None = None,
     stratum: str | None = None,
+    vocab: bool = False,
 ) -> None:
     if not VALLEY_EXE.is_file():
         raise SystemExit(f"找不到 {VALLEY_EXE}（先构建，或用 VALLEY_EXE 指定）")
@@ -198,7 +199,9 @@ def cmd_asr_bench(
                VALLEY_GOLDEN_OUT=str(out), VALLEY_REPLAY_EXE=str(VALLEY_EXE))
     if cuts:
         env["VALLEY_GOLDEN_CUTS"] = cuts
-    print(f"[asr-bench] {len(manifest)} 条，模型 {model_path.name if model_path else '默认'}，切段 {cuts or '35,40,46'}，日志 {run / 'run.log'}", flush=True)
+    if vocab:
+        env["VALLEY_GOLDEN_VOCAB"] = "1"
+    print(f"[asr-bench] {len(manifest)} 条，模型 {model_path.name if model_path else '默认'}，切段 {cuts or '35,40,46'}，词表偏置 {'Top-30+回声护栏' if vocab else '关'}，日志 {run / 'run.log'}", flush=True)
     t0 = time.perf_counter()
     with (run / "run.log").open("w", encoding="utf-8") as f:
         code = subprocess.run(["cargo", "test", "--release", "--lib", "golden_replay", "--", "--ignored", "--nocapture",
@@ -290,6 +293,7 @@ def main() -> None:
     ab.add_argument("--model", type=Path, default=None, help="识别模型 gguf（默认正式版满血模型）")
     ab.add_argument("--cuts", default=None, help="切段秒数 seg,soft,hard（如 12,16,20，默认桌面 35,40,46）")
     ab.add_argument("--stratum", choices=["long", "short"], default=None, help="只跑 long 或 short 子集")
+    ab.add_argument("--vocab", action="store_true", help="开启 Top-30 词表偏置 + 回声护栏（仅对支持 vocabulary 的模型生效）")
     pb_p = sub.add_parser("polish-bench")
     pb_p.add_argument("--asr", default="asr_prod.jsonl", help="输入的 ASR 结果文件")
     pb_p.add_argument("--out", default=None, help="输出文件名（默认 polish_deep.jsonl）")
@@ -300,7 +304,7 @@ def main() -> None:
     if args.cmd == "score":
         cmd_score(LS_DIR, args.files)
     elif args.cmd == "asr-bench":
-        cmd_asr_bench(LS_DIR, args.out, args.model, args.cuts, args.stratum)
+        cmd_asr_bench(LS_DIR, args.out, args.model, args.cuts, args.stratum, args.vocab)
     elif args.cmd == "polish-bench":
         cmd_polish_bench(LS_DIR, asr_name=args.asr, out_name=args.out)
 

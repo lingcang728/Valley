@@ -655,6 +655,86 @@ struct Hello {
     ticket: String,
     #[serde(default)]
     peer: String,
+    /// "" / "sync" 走原有同步；"asr" 走单段远程语音识别（只借电脑识别，不碰本机 UI/剪贴板）。
+    #[serde(default)]
+    op: String,
+}
+
+#[derive(Deserialize)]
+struct AsrRequest {
+    #[serde(default)]
+    rate: u32,
+    samples: usize,
+    #[serde(default)]
+    live: bool,
+}
+
+#[derive(Serialize)]
+struct AsrReply {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(default)]
+    ms: u64,
+    #[serde(default)]
+    gain_db: f32,
+    #[serde(default)]
+    empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// 手机发来一段 16 kHz 音频：直接交给本机常驻 CUDA Engine 队列，返回识别原文与耗时。
+fn serve_asr<S: Read + Write>(stream: &mut S) -> Result<()> {
+    let req: AsrRequest = receive(stream, 4096)?;
+    let max_samples = 48_000usize * 90;
+    if req.samples == 0 || req.samples > max_samples || !(8000..=48000).contains(&req.rate) {
+        let _ = send(stream, &AsrReply {
+            ok: false, text: None, ms: 0, gain_db: 0.0, empty: true,
+            reason: Some("音频参数无效".into()),
+        });
+        return Ok(());
+    }
+    let mut raw = vec![0u8; req.samples * 2];
+    stream.read_exact(&mut raw).map_err(|e| e.to_string())?;
+    let mut pcm: Vec<f32> = raw
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    if req.rate != 16000 {
+        pcm = crate::audio::resample(&pcm, req.rate);
+    }
+    let t0 = Instant::now();
+    let decoder = crate::shared_decoder();
+    let pending = decoder.submit(pcm, 16000, crate::engine::Style::Clean, [0, 0], req.live);
+    let reply = match pending.rx.recv_timeout(Duration::from_millis(4500)) {
+        Ok(Ok(valley_text::speech::Decoded::Piece(piece))) => AsrReply {
+            ok: true,
+            text: Some(piece.text),
+            ms: t0.elapsed().as_millis() as u64,
+            gain_db: piece.gain_db,
+            empty: false,
+            reason: None,
+        },
+        Ok(Ok(_)) => AsrReply {
+            ok: true,
+            text: Some(String::new()),
+            ms: t0.elapsed().as_millis() as u64,
+            gain_db: 0.0,
+            empty: true,
+            reason: None,
+        },
+        Ok(Err(e)) => AsrReply {
+            ok: false, text: None, ms: t0.elapsed().as_millis() as u64, gain_db: 0.0, empty: true,
+            reason: Some(e),
+        },
+        Err(_) => AsrReply {
+            ok: false, text: None, ms: t0.elapsed().as_millis() as u64, gain_db: 0.0, empty: true,
+            reason: Some("识别超时".into()),
+        },
+    };
+    send(stream, &reply)?;
+    Ok(())
 }
 
 fn serve(app: &AppHandle, sock: TcpStream) -> Result<()> {
@@ -706,6 +786,12 @@ fn serve(app: &AppHandle, sock: TcpStream) -> Result<()> {
         &mut stream,
         &serde_json::json!({"ok":true,"peer":if pairing {peer.as_str()} else {""}}),
     )?;
+    if hello.op == "asr" {
+        if pairing {
+            return Err("配对帧不支持 asr".into());
+        }
+        return serve_asr(&mut stream);
+    }
     if pairing {
         wake_threads();
         let _ = app.emit("lan-state", lan_status()?);

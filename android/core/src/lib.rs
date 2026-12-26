@@ -8,13 +8,13 @@ pub mod store_bridge;
 #[cfg(target_os = "android")]
 mod bridge {
     use std::path::Path;
-    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use jni::objects::{JClass, JShortArray, JString};
-    use jni::sys::{jint, jlong, jstring};
-    use jni::JNIEnv;
+    use jni::objects::{GlobalRef, JClass, JObject, JShortArray, JString, JValue};
+    use jni::sys::{jboolean, jint, jlong, jstring};
+    use jni::{JNIEnv, JavaVM};
     use valley_store::words::{UndoStatus, UndoWordOp};
     use valley_text::dict::{Dict, WordState};
 
@@ -29,6 +29,88 @@ mod bridge {
     /// 0 = 未装载, 1 = 装载中, 2 = 已就绪
     static MODEL_STATE: AtomicU8 = AtomicU8::new(0);
     static LAST_LOAD_MS: AtomicU64 = AtomicU64::new(0);
+    /// 本次口述是否走局域网电脑显卡识别（由开始录音时的 180ms 探活结果设置）。
+    static LAN_ASR: AtomicBool = AtomicBool::new(false);
+    static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
+    /// 在 Java 线程的 JNI 入口里缓存的 LanAsr 全局类引用；原生线程直接 FindClass 找不到应用类。
+    static LAN_CLASS: OnceLock<GlobalRef> = OnceLock::new();
+
+    fn cache_jvm(env: &mut JNIEnv) {
+        if let Ok(vm) = env.get_java_vm() {
+            let _ = JAVA_VM.set(vm);
+        }
+        if LAN_CLASS.get().is_none() {
+            match env.find_class("local/valley/voice/LanAsr") {
+                Ok(cls) => {
+                    if let Ok(g) = env.new_global_ref(cls) {
+                        let _ = LAN_CLASS.set(g);
+                    }
+                }
+                Err(_) => {
+                    // FindClass 失败会挂起 Java 异常；这里必须清掉，绝不能让异常回传到 Java 调用方。
+                    let _ = env.exception_clear();
+                }
+            }
+        }
+    }
+    /// Top-30 词表偏置（只取 active 专名的 canonical），随词典同步刷新。
+    static VOCAB: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// 从识别线程回调 Kotlin 的 LanAsr.recognize(samples, live)，走固定证书 TLS 1.3 发一段 PCM。
+    fn lan_recognize(pcm: &[f32], live: bool) -> Result<crate::dictation::RemotePiece, String> {
+        let vm = JAVA_VM.get().ok_or_else(|| "JVM 未初始化".to_string())?;
+        let class_ref = LAN_CLASS.get().ok_or_else(|| "LanAsr 类未缓存".to_string())?;
+        let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+        let shorts: Vec<i16> = pcm.iter().map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect();
+        let arr = env.new_short_array(shorts.len() as i32).map_err(|e| e.to_string())?;
+        env.set_short_array_region(&arr, 0, &shorts).map_err(|e| e.to_string())?;
+        let obj: JObject = arr.into();
+        let class = unsafe { JClass::from_raw(class_ref.as_obj().as_raw()) };
+        let res = match env.call_static_method(
+            class,
+            "recognize",
+            "([SZ)Ljava/lang/String;",
+            &[JValue::Object(&obj), JValue::Bool(live as u8)],
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = env.exception_clear();
+                return Err(e.to_string());
+            }
+        };
+        let val = match res.l() {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = env.exception_clear();
+                return Err(e.to_string());
+            }
+        };
+        if val.is_null() {
+            return Err("电脑识别无返回".into());
+        }
+        let json: String = env
+            .get_string(&JString::from(val))
+            .map_err(|e| e.to_string())?
+            .into();
+        let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            Ok(crate::dictation::RemotePiece {
+                text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                ms: v.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
+                gain_db: v.get("gain_db").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                empty: v.get("empty").and_then(|x| x.as_bool()).unwrap_or(false),
+            })
+        } else {
+            Err(v.get("reason").and_then(|x| x.as_str()).unwrap_or("电脑识别失败").to_string())
+        }
+    }
+
+    fn refresh_vocab(words: &[valley_text::dict::WordEntry]) {
+        let next = valley_text::vocab_bias::top_terms(words, 30);
+        if let Ok(mut g) = VOCAB.lock() {
+            *g = next;
+        }
+    }
 
     fn jobs() -> Sender<Job> {
         JOBS.get_or_init(|| {
@@ -51,7 +133,23 @@ mod bridge {
                             res
                         },
                         Asr::prefetch,
-                        Asr::transcribe,
+                        |pcm: &[f32], live: bool| -> Result<Option<crate::dictation::RemotePiece>, String> {
+                            if !LAN_ASR.load(Ordering::Acquire) {
+                                return Ok(None);
+                            }
+                            match lan_recognize(pcm, live) {
+                                Ok(piece) => Ok(Some(piece)),
+                                Err(e) => {
+                                    LAN_ASR.store(false, Ordering::Release);
+                                    Err(e)
+                                }
+                            }
+                        },
+                        |asr: &Asr| asr.backend_kind(),
+                        |asr: &mut Asr, pcm: &[f32]| {
+                            let vocab = VOCAB.lock().map(|v| v.clone()).unwrap_or_default();
+                            asr.transcribe(pcm, &vocab)
+                        },
                     );
                 })
                 .expect("识别线程");
@@ -87,11 +185,21 @@ mod bridge {
     }
 
     fn sync_dict_from_store() {
-        let next = STORE
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|store| Arc::new(Dict::from_words(&store.words)));
+        let (next, vocab) = {
+            let guard = STORE.lock().unwrap();
+            match guard.as_ref() {
+                Some(store) => (
+                    Some(Arc::new(Dict::from_words(&store.words))),
+                    Some(valley_text::vocab_bias::top_terms(&store.words.words, 30)),
+                ),
+                None => (None, None),
+            }
+        };
+        if let Some(v) = vocab {
+            if let Ok(mut g) = VOCAB.lock() {
+                *g = v;
+            }
+        }
         if let Some(d) = next {
             *DICT.lock().unwrap() = Some(d);
         }
@@ -124,7 +232,9 @@ mod bridge {
             device,
         ) {
             Ok((handle, dict)) => {
+                cache_jvm(&mut env);
                 *DICT.lock().unwrap() = Some(Arc::new(dict));
+                refresh_vocab(&handle.words.words);
                 *STORE.lock().unwrap() = Some(handle);
                 String::new()
             }
@@ -170,8 +280,24 @@ mod bridge {
     }
 
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_start(_: JNIEnv, _: JClass) {
-        *CURRENT.lock().unwrap() = Some(Dictation::new(jobs()));
+    extern "system" fn Java_local_valley_voice_Core_start(mut env: JNIEnv, _: JClass, model: JString) {
+        cache_jvm(&mut env);
+        crate::dictation::set_work_stage(0);
+        LAN_ASR.store(false, Ordering::Release);
+        let path = string(&mut env, &model);
+        *CURRENT.lock().unwrap() = Some(Dictation::new_at(jobs(), path));
+    }
+
+    /// 开始录音后的 180ms 局域网探活结果：true 走电脑显卡识别，false/失败自动用本机模型。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_setLanAsr(_: JNIEnv, _: JClass, on: jboolean) {
+        LAN_ASR.store(on != 0, Ordering::Release);
+    }
+
+    /// 当前听写阶段：1 本地识别中，2 云端整理中，0 空闲。供悬浮球两段式进度轮询。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_workStage(_: JNIEnv, _: JClass) -> jint {
+        crate::dictation::work_stage() as jint
     }
 
     /// 停麦后立刻提交尾段识别，与读屏收尾并行。
@@ -245,6 +371,7 @@ mod bridge {
 
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_cancel(_: JNIEnv, _: JClass) {
+        crate::dictation::set_work_stage(0);
         CURRENT.lock().unwrap().take();
     }
 
@@ -259,6 +386,7 @@ mod bridge {
             Some(d) => d.finish(&dict, &how),
             None => Err("没有在录音".into()),
         };
+        crate::dictation::set_work_stage(0);
         reply_res(&env, out)
     }
 

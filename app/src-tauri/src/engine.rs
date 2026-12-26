@@ -104,6 +104,7 @@ struct Asr {
     run_init: unsafe extern "C" fn(*mut RunParams),
     full_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
     status_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    vocab: Vec<String>,
 }
 
 impl Asr {
@@ -155,24 +156,48 @@ impl Asr {
             return Err(format!("建立识别会话失败：{}", why(s)));
         }
 
+        // 词表偏置（评测/双档模型用）：只有模型明确支持 vocabulary 时才挂上 Top-30 专名。
+        let supports = lib
+            .get::<unsafe extern "C" fn(*const c_void, c_int) -> bool>(b"transcribe_model_supports")
+            .ok()
+            .map(|f| f(handle, 7))
+            .unwrap_or(false);
+        let vocab: Vec<String> = if supports {
+            std::env::var("VALLEY_ASR_VOCAB")
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             run: sym!(b"transcribe_run", unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const RunParams) -> c_int),
             run_init: sym!(b"transcribe_run_params_init", unsafe extern "C" fn(*mut RunParams)),
             full_text: sym!(b"transcribe_full_text", unsafe extern "C" fn(*mut c_void) -> *const c_char),
             status_string,
             session,
+            vocab,
             _lib: lib,
         })
     }
 
-    fn transcribe(&self, pcm: &[f32], style: c_int) -> Result<String, String> {
+    fn run_once(&self, pcm: &[f32], style: c_int, vocab: Option<&[String]>) -> Result<String, String> {
         static ZH: &CStr = c"zh";
+        let terms: Vec<CString> = vocab
+            .map(|v| v.iter().filter_map(|t| CString::new(t.as_str()).ok()).collect())
+            .unwrap_or_default();
+        let ptrs: Vec<*const c_char> = terms.iter().map(|t| t.as_ptr()).collect();
         unsafe {
             let mut rp: RunParams = std::mem::zeroed();
             (self.run_init)(&mut rp);
             rp.language = ZH.as_ptr();
             rp.timestamps = 0;
             rp.transcript_style = style;
+            if !ptrs.is_empty() {
+                rp.vocabulary = ptrs.as_ptr();
+                rp.n_vocabulary = ptrs.len() as i32;
+            }
             let s = (self.run)(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
             if s != 0 {
                 return Err(CStr::from_ptr((self.status_string)(s)).to_string_lossy().into_owned());
@@ -184,6 +209,22 @@ impl Asr {
                 CStr::from_ptr(t).to_string_lossy().trim().to_string()
             };
             Ok(collapse_asr_loops(&raw))
+        }
+    }
+
+    fn transcribe(&self, pcm: &[f32], style: c_int) -> Result<String, String> {
+        if self.vocab.is_empty() {
+            return self.run_once(pcm, style, None);
+        }
+        let first = self.run_once(pcm, style, Some(&self.vocab))?;
+        if !valley_text::vocab_bias::is_vocabulary_echo(&first, &self.vocab) {
+            return Ok(first);
+        }
+        let clean = self.run_once(pcm, style, None)?;
+        if !valley_text::vocab_bias::contains_any_term(&clean, &self.vocab) {
+            Ok(clean)
+        } else {
+            Ok(first)
         }
     }
 }

@@ -35,6 +35,7 @@ impl Drop for Pending {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Decoder {
     tx: mpsc::Sender<Job>,
     ready: Arc<AtomicBool>,

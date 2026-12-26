@@ -142,11 +142,11 @@ object UiKit {
     private class Prompt(val status: String, val label: String, val danger: Boolean, val action: () -> Unit)
 
     fun modelRow(context: Context, model: ModelDownload.Now, onRestart: (Boolean) -> Unit): View = when (model.state) {
-        ModelDownload.State.READY -> item(context, "Cohere Transcribe 2.0", tag(context, "已就绪 · 1.6 GB", R.color.accent_soft, R.color.accent_ink_soft))
+        ModelDownload.State.READY -> item(context, model.title.ifEmpty { "Cohere Transcribe 2.0" }, tag(context, "已就绪 · ${model.sizeLabel.ifEmpty { "1.6 GB" }}", R.color.accent_soft, R.color.accent_ink_soft))
         ModelDownload.State.RUNNING -> item(context, "正在下载识别模型", numLabel(context, "${model.percent}%", FS_BODY, R.color.muted))
         ModelDownload.State.CHECKING -> item(context, "正在核对识别模型", label(context, "快好了", FS_BODY, R.color.muted))
         ModelDownload.State.WAITING_NETWORK -> item(context, "识别模型下到 ${model.percent}%", label(context, "等网络", FS_BODY, R.color.muted))
-        ModelDownload.State.WAITING_WIFI -> item(context, "识别模型 1.6 GB，等 Wi-Fi", pill(context, "用流量下", primary = true) { onRestart(true) })
+        ModelDownload.State.WAITING_WIFI -> item(context, "识别模型 ${model.sizeLabel.ifEmpty { "1.6 GB" }}，等 Wi-Fi", pill(context, "用流量下", primary = true) { onRestart(true) })
         else -> item(context, "识别模型${model.why}", pill(context, "重新下载", primary = true) { onRestart(false) })
     }
 
