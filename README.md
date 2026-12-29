@@ -5,6 +5,7 @@
   <p>Windows 和 Android 上的语音输入。识别在本机跑，想要更通顺的文字，再交给 DeepSeek 整理。</p>
 
   [![Version](https://img.shields.io/github/v/release/lingcang728/Valley?include_prereleases&color=69b48b&label=version)](https://github.com/lingcang728/Valley/releases)
+  [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-69b48b)](LICENSE)
   [![Windows](https://img.shields.io/badge/Windows-10_/_11-0078D4?logo=windows11&logoColor=white)](#windows)
   [![Android](https://img.shields.io/badge/Android-13+-3DDC84?logo=android&logoColor=white)](#android)
 
@@ -101,3 +102,7 @@ Android 版用 `scripts/build-android.ps1` 构建，另需 JDK 21、Android SDK 
 - [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)：识别引擎
 - [Cohere Transcribe 2.0 GGUF](https://huggingface.co/devopsfortunato/cohere-transcribe-2.0-GGUF)、[Fun-ASR-Nano GGUF](https://huggingface.co/handy-computer/Fun-ASR-Nano-2512-gguf)：识别模型
 - [Alight](https://github.com/lingcang728/Alight)：界面组件
+
+## 许可证
+
+[GPL-3.0](LICENSE)。识别模型和第三方组件按各自的许可证使用。
