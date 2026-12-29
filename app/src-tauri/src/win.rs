@@ -2217,3 +2217,25 @@ mod tests {
         assert!(chord_source_consistent(talk, &inj));
     }
 }
+
+pub fn is_uipi_blocked(hwnd: isize) -> bool {
+    use windows::Win32::{Foundation::HANDLE, Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    unsafe fn elevated(process: HANDLE) -> Option<bool> {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let mut info = TOKEN_ELEVATION::default();
+        let mut size = 0;
+        let result = GetTokenInformation(token, TokenElevation, Some((&raw mut info).cast()), std::mem::size_of_val(&info) as u32, &mut size);
+        let _ = CloseHandle(token);
+        result.ok().map(|_| info.TokenIsElevated != 0)
+    }
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(HWND(hwnd as _),Some(&mut pid));
+        if pid == 0 {return false;}
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid) else {return true};
+        let target = elevated(h);
+        let _ = CloseHandle(h);
+        target != Some(false) && elevated(GetCurrentProcess()) != Some(true)
+    }
+}

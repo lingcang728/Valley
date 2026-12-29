@@ -214,7 +214,7 @@ impl Model {
         let (dir, files) = match self {
             Self::Asr => (
                 "transcribe.cpp/transcribe-native-windows-x86_64-cuda",
-                ["transcribe.dll", "ggml.dll", "ggml-cuda.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll"],
+                ["transcribe.dll", "ggml.dll", "ggml-cuda.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"],
             ),
         };
         let dir = assets.join(dir);
@@ -230,6 +230,7 @@ impl Model {
                 let job = self.slot().transfer.snapshot();
                 match self.slot().inspect(&portable, self.artifact(), force, true) {
                     Ok(weight @ (Weight::Installed | Weight::Different)) => Ok(Status {
+                        backend: crate::engine::backend(),
                         weight,
                         path: portable,
                         target: PathBuf::new(),
@@ -261,6 +262,7 @@ impl Slot {
         let path = if managed { target.clone() } else { portable };
         let weight = if managed { cached } else { self.inspect(&path, artifact, force, true)? };
         Ok(Status {
+            backend: crate::engine::backend(),
             weight,
             path,
             managed,
@@ -275,6 +277,7 @@ impl Slot {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
+    backend: String,
     weight: Weight,
     path: PathBuf,
     target: PathBuf,
@@ -349,6 +352,17 @@ pub(crate) async fn install_engine(window: tauri::WebviewWindow) -> Result<(), S
             return Err("已自定义运行库目录，请按安装说明手动放置引擎".to_owned());
         }
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let crt = temp.path().join("vc143");
+        fs::create_dir(&crt).map_err(|e| e.to_string())?;
+        macro_rules! bundle_crt {
+            ($dll:literal) => {
+                fs::write(crt.join($dll), include_bytes!(concat!("../../../scripts/vc143/", $dll)))
+                    .map_err(|e| e.to_string())?;
+            };
+        }
+        bundle_crt!("msvcp140.dll");
+        bundle_crt!("vcruntime140.dll");
+        bundle_crt!("vcruntime140_1.dll");
         let script = temp.path().join("Valley-Engines.ps1");
         fs::write(&script, include_bytes!("../../../scripts/Valley-Engines.ps1")).map_err(|e| e.to_string())?;
         let powershell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?)

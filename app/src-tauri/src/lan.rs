@@ -73,8 +73,7 @@ fn tag_hex8(tag: &[u8; 16]) -> String {
 }
 
 fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
-    use std::ptr::null;
-    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    use windows::Win32::{Foundation::{LocalFree,HLOCAL}, Security::Cryptography::*};
     let src = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         pbData: data.as_ptr().cast_mut(),
@@ -84,29 +83,29 @@ fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
         let ok = if seal {
             CryptProtectData(
                 &src,
-                null(),
-                null(),
-                null(),
-                null(),
+                None,
+                None,
+                None,
+                None,
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut dest,
             )
         } else {
             CryptUnprotectData(
                 &src,
-                std::ptr::null_mut(),
-                null(),
-                null(),
-                null(),
+                None,
+                None,
+                None,
+                None,
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut dest,
             )
         };
-        if ok == 0 {
+        if ok.is_err() {
             return Err("无法读取或保存本机配对凭据".into());
         }
         let bytes = std::slice::from_raw_parts(dest.pbData, dest.cbData as usize).to_vec();
-        LocalFree(dest.pbData.cast());
+        let _ = LocalFree(Some(HLOCAL(dest.pbData.cast())));
         Ok(bytes)
     }
 }
@@ -284,7 +283,20 @@ pub fn start(app: AppHandle) {
                     listener.as_ref().map(TcpListener::accept)
                 {
                     if local(*addr.ip()) {
-                        let _ = serve(&app, sock);
+                        use std::sync::atomic::{AtomicUsize, Ordering};
+                        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+                        struct Permit;
+                        impl Drop for Permit {
+                            fn drop(&mut self) { ACTIVE.fetch_sub(1,Ordering::Relaxed); }
+                        }
+                        if ACTIVE.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| (n<4).then_some(n+1)).is_ok() {
+                            let permit = Permit;
+                            let app = app.clone();
+                            let _ = std::thread::Builder::new().name("valley-lan-peer".into()).spawn(move || {
+                                let _permit = permit;
+                                let _ = serve(&app,sock);
+                            });
+                        }
                     }
                 } else {
                     std::thread::park_timeout(Duration::from_millis(if listener.is_some() {
@@ -786,6 +798,7 @@ fn serve(app: &AppHandle, sock: TcpStream) -> Result<()> {
         &mut stream,
         &serde_json::json!({"ok":true,"peer":if pairing {peer.as_str()} else {""}}),
     )?;
+    if hello.op == "probe" && !pairing { return Ok(()); }
     if hello.op == "asr" {
         if pairing {
             return Err("配对帧不支持 asr".into());

@@ -162,7 +162,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         if (::store.isInitialized) store.onChange(this, false)
         if (::screen.isInitialized) screen.cancel()
         if (::learner.isInitialized) learner.stop()
-        if (phase == Phase.RECORDING) {
+        dictationSeq.incrementAndGet()
+        Core.clearFailed()
+        if (phase != Phase.IDLE) {
             mic.stop()
             Core.cancel()
         }
@@ -207,6 +209,8 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        Core.clearFailed()
+        if (retryVisible) dismissMessage()
         if (phase != Phase.IDLE) return
         // UI_HIDDEN (20) 只是离开界面，不能当成 RUNNING_CRITICAL (15)。
         val critical = level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
@@ -348,6 +352,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
             }
             Phase.WORKING -> {
                 dictationSeq.incrementAndGet()
+                mic.stop()
                 screen.cancel()
                 Core.cancel()
                 close()
@@ -373,7 +378,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         recordingStartedAt = System.currentTimeMillis()
         keepScreenOn(true)
         ball?.show(BallView.State.LISTENING)
-        Core.start(modelFile.path)
+        Core.start(modelFile.path, dictationSeq.get())
         LanAsr.attach(applicationContext)
         // 180ms 极速探活：电脑在线锁定 LAN GPU 通道，不在家立刻预热本机模型；绝不卡录音。
         val probeSeq = dictationSeq.get()
@@ -393,11 +398,17 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         if (store.deep && store.readScreen && store.hasApiKey) {
             screen.start { store.apiKey.isNotBlank() }
         }
+        val token = mic.reserve()
+        micToken = token
+        main.postDelayed({
+            if (phase == Phase.RECORDING && dictationSeq.get() == probeSeq && (!mic.heard || mic.silenced))
+                say("麦克风无声音，请检查占用或静音")
+        }, 2200)
         thread(name = "valley-mic-start") {
-            val ok = mic.start()
+            val ok = mic.start(token)
             if (!ok) {
                 main.post {
-                    if (phase == Phase.RECORDING) {
+                    if (phase == Phase.RECORDING && dictationSeq.get() == probeSeq) {
                         Core.cancel()
                         close()
                         say("麦克风打不开")
@@ -414,10 +425,13 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         ball?.let { wm.updateViewLayout(it, ballAt) }
     }
 
+    private var micToken = 0L
+
     private fun done() {
         if (phase != Phase.RECORDING) return
         phase = Phase.WORKING
         val mySeq = dictationSeq.get()
+        val stopping = micToken
         val tStopTap = SystemClock.elapsedRealtime()
         val silenced = mic.silenced
         ball?.show(BallView.State.WORKING)
@@ -429,11 +443,12 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         val deepMode = store.deep
         thread(name = "valley-finish") {
             val tMic0 = SystemClock.elapsedRealtime()
-            mic.stop()
+            mic.stop(drainMs = 200, token = stopping)
             val micStopMs = SystemClock.elapsedRealtime() - tMic0
 
             // 停麦立刻提交尾段音频开始 ASR，让读屏收尾与最后一段识别完全并行，消除最多 400ms 串行等待。
-            Core.flushTail()
+            if (dictationSeq.get() != mySeq) return@thread
+            Core.flushTail(mySeq)
 
             val tScr0 = SystemClock.elapsedRealtime()
             screen.stopAndAwait(ScreenReader.STOP_WAIT_MS)
@@ -445,47 +460,62 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
                 .put("model", "deepseek-flash")
                 .put("key", if (deepMode) store.apiKey else "")
                 .put("style", styleFor(target.app))
-            val out = Outcome(Core.finish(how.toString()))
-            Core.logDebugOutcome(this@BallService, target.app, out)
+            fun process(retry: Boolean, tStopTap: Long) {
+                if (dictationSeq.get() != mySeq) return
+                val out = Outcome(if (retry) Core.retryFailed(how.toString()) else Core.finish(how.toString(), mySeq))
+                Core.logDebugOutcome(this@BallService, target.app, out)
 
-            // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞 commitText。
-            main.post {
-                // 已被长按取消：后台结果直接丢弃，绝不上屏、绝不写历史。
-                if (dictationSeq.get() != mySeq) return@post
-                close()
-                val commitDispatchMs = SystemClock.elapsedRealtime() - tStopTap
-                when {
-                    out.error.isNotEmpty() -> {
-                        recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "error")
-                        say(out.error)
-                    }
-                    out.text.isBlank() -> {
-                        recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "empty")
-                        say(if (silenced) "麦克风被别的应用占着" else "没听到说话")
-                    }
-                    else -> {
-                        deliver(out, target, tStopTap, micStopMs, screenWaitMs, commitDispatchMs)
-                        thread(name = "valley-save-history") {
-                            val tDb0 = SystemClock.elapsedRealtime()
-                            val saved = Core.saveOutcomeToHistory(
-                                this@BallService,
-                                startedAt,
-                                target.app,
-                                deepMode,
-                                out,
-                                micStopMs = micStopMs,
-                                screenWaitMs = screenWaitMs,
-                                commitDispatchMs = commitDispatchMs,
-                            )
-                            val dbSaveMs = SystemClock.elapsedRealtime() - tDb0
-                            Core.lastTiming = Core.lastTiming?.copy(dbSaveMs = dbSaveMs)
-                            if (saved) {
-                                SyncManager.triggerAfter(this@BallService, 2000L)
+                // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞 commitText。
+                main.post {
+                    // 已被长按取消：后台结果直接丢弃，绝不上屏、绝不写历史。
+                    if (dictationSeq.get() != mySeq) return@post
+                    close()
+                    val commitDispatchMs = SystemClock.elapsedRealtime() - tStopTap
+                    when {
+                        out.error.isNotEmpty() -> {
+                            recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "error")
+                            if (!out.retryable) say(out.error) else {
+                                showMessage(MessageView.retry(this@BallService, again = {
+                                    if (phase == Phase.IDLE && retryVisible && dictationSeq.get() == mySeq) {
+                                        retryVisible = false
+                                        dismissMessage()
+                                        phase = Phase.WORKING
+                                        ball?.show(BallView.State.WORKING)
+                                        thread(name = "valley-retry") { process(true, SystemClock.elapsedRealtime()) }
+                                    }
+                                }, close = ::dismissMessage), 180000)
+                                retryVisible = true
+                            }
+                        }
+                        out.text.isBlank() -> {
+                            recordTiming(out, micStopMs, screenWaitMs, commitDispatchMs, 0L, 0L, "empty")
+                            say(if (silenced) "麦克风被别的应用占着" else "没听到说话")
+                        }
+                        else -> {
+                            deliver(out, target, tStopTap, micStopMs, screenWaitMs, commitDispatchMs)
+                            thread(name = "valley-save-history") {
+                                val tDb0 = SystemClock.elapsedRealtime()
+                                val saved = Core.saveOutcomeToHistory(
+                                    this@BallService,
+                                    startedAt,
+                                    target.app,
+                                    deepMode,
+                                    out,
+                                    micStopMs = micStopMs,
+                                    screenWaitMs = screenWaitMs,
+                                    commitDispatchMs = commitDispatchMs,
+                                )
+                                val dbSaveMs = SystemClock.elapsedRealtime() - tDb0
+                                Core.lastTiming = Core.lastTiming?.copy(dbSaveMs = dbSaveMs)
+                                if (saved) {
+                                    SyncManager.triggerAfter(this@BallService, 2000L)
+                                }
                             }
                         }
                     }
                 }
             }
+            process(false, tStopTap)
         }
     }
 
@@ -622,7 +652,11 @@ class BallService : AccessibilityService(), BallView.Callbacks, SharedPreference
         if (ms > 0) main.postDelayed(hideMessage, ms)
     }
 
+    private var retryVisible = false
+
     private fun dismissMessage() {
+        if (retryVisible) Core.clearFailed()
+        retryVisible = false
         main.removeCallbacks(hideMessage)
         val v = message ?: return
         message = null

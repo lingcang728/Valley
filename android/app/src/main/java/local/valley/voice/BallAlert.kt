@@ -109,10 +109,19 @@ object BallAlert {
         val comp = ComponentName(context, BallService::class.java).flattenToString()
         val cur = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
         val parts = cur.split(':').filter { it.isNotBlank() }.toMutableList()
-        if (parts.none { it.equals(comp, ignoreCase = true) }) parts.add(comp)
-        Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, parts.joinToString(":"))
-        Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
-        true
+        val own = ComponentName(context, BallService::class.java)
+        val others = parts.filterNot { ComponentName.unflattenFromString(it) == own }
+        val key = Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        if (!BallService.running && others.size != parts.size) {
+            if (!Settings.Secure.putString(cr, key, others.joinToString(":"))) return false
+        }
+        try {
+            check(Settings.Secure.putString(cr, key, (others + comp).joinToString(":")))
+            Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+        } catch (e: Exception) {
+            Settings.Secure.putString(cr, key, cur)
+            false
+        }
     }.getOrDefault(false)
 
     /** 先尝试自动恢复无障碍；没有权限再打开系统无障碍设置页。 */
@@ -202,6 +211,7 @@ object BallAlert {
 
 /** 仅在用户曾经启用无障碍的前提下做极轻巡检，捕捉 ColorOS 后台 SIGKILL（不触发 onDestroy）导致的静默掉线。 */
 class AccessibilityWatchJob : JobService() {
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     override fun onStartJob(params: JobParameters): Boolean {
         val store = Store(this)
         if (!store.a11yEverEnabled) {
@@ -214,6 +224,19 @@ class AccessibilityWatchJob : JobService() {
                 BallAlert.clearDroppedAlert(this)
             }
             A11yState.FAULTED -> {
+                if (BallAlert.tryEnableAccessibility(this)) {
+                    handler.postDelayed({
+                        if (BallAlert.checkA11yState(this) == A11yState.RUNNING) {
+                            store.a11yDropNotified = false
+                            BallAlert.clearDroppedAlert(this)
+                        } else if (!store.a11yDropNotified) {
+                            store.a11yDropNotified = true
+                            BallAlert.notifyDropped(this, "未能恢复悬浮球，请检查无障碍设置。")
+                        }
+                        jobFinished(params, false)
+                    }, 3000)
+                    return true
+                }
                 if (!store.a11yDropNotified) {
                     store.a11yDropNotified = true
                     BallAlert.notifyDropped(
@@ -235,5 +258,8 @@ class AccessibilityWatchJob : JobService() {
         return false
     }
 
-    override fun onStopJob(params: JobParameters): Boolean = false
+    override fun onStopJob(params: JobParameters): Boolean {
+        handler.removeCallbacksAndMessages(null)
+        return false
+    }
 }

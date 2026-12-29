@@ -114,8 +114,8 @@ function Invoke-Ship {
         try { cargo test --release --lib -p valley -p valley-text -p valley-store } finally { Pop-Location }
     }
 
-    Invoke-Step "5/6 停止旧进程并构建正式版 (tauri build --no-bundle)" {
-        Stop-ValleyProcesses
+    & "$PSScriptRoot\test-android.ps1"
+    Invoke-Step "5/6 构建正式版 (tauri build --no-bundle)" {
         Push-Location $AppDir
         try { pnpm exec tauri build --no-bundle } finally { Pop-Location }
     }
@@ -127,6 +127,8 @@ function Invoke-Ship {
         if (-not (Test-Path $ReleaseDir)) {
             New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
         }
+        & $PythonExe -I (Join-Path $PSScriptRoot 'check_pe.py') $CargoExe (Join-Path $RepoRoot 'runtime/transcribe.cpp/transcribe-native-windows-x86_64-cuda')
+        if ($LASTEXITCODE) { throw 'PE import check failed' }
         Stop-ValleyProcesses
         Copy-Item -Path $CargoExe -Destination $ReleaseExe -Force
 
@@ -173,40 +175,9 @@ words_path = data_dir / "words.json"
 learned_path = data_dir / "learned.json"
 vocab_path = data_dir / "vocab.json"
 
-common_en = {
-    "about","after","again","allow","also","always","another","around","back","base","best","better",
-    "build","button","cache","call","change","chat","check","clean","clear","click","client","close",
-    "cloud","code","color","come","commit","common","config","content","continue","copy","core","could",
-    "count","create","custom","data","debug","default","delete","design","detail","different","direct",
-    "done","down","download","drive","each","early","easy","edit","empty","enough","error","even",
-    "every","example","export","fake","fast","feature","feel","filter","final","find","fine","first",
-    "folder","follow","format","forward","free","from","full","function","give","good","great","group",
-    "hard","have","head","help","here","high","history","hook","image","import","important","improve",
-    "include","index","info","input","install","instead","into","issue","just","keep","kill","kind",
-    "know","large","last","late","later","lead","learn","leave","level","light","like","limit","line",
-    "link","live","local","long","look","lose","love","main","make","manage","manual","many","match",
-    "maybe","mean","memory","merge","message","method","might","minute","mode","model","month","more",
-    "most","move","much","music","must","name","native","need","network","never","next","nice","none",
-    "normal","note","nothing","notice","number","object","offer","often","okay","only","open","option",
-    "order","other","output","over","package","page","paper","parse","part","path","people","photo",
-    "ping","place","plan","please","plus","point","possible","pretty","print","private","problem",
-    "process","progress","project","prompt","provide","public","pull","push","quality","query","question",
-    "quick","quite","range","rather","reach","read","real","really","recent","record","refresh","release",
-    "reload","remain","remember","remote","remove","report","request","reset","response","result","review",
-    "right","risk","route","rule","said","same","save","score","screen","script","search","second",
-    "section","send","serve","server","session","setting","short","should","show","side","simple",
-    "since","single","site","size","slow","small","solve","some","sorry","source","speak","specific",
-    "spend","stand","star","start","state","status","stay","step","still","stop","store","string",
-    "study","style","ultra","video","voice","watch","water","where","which","while","white","window",
-    "without","word","work","world","write","wrong","year","your","benchmark","intelligent","fid","pth","vox",
-    "linux","typescript","python","rust","docker","windows","android","whisper","zephyr","tablets"
-}
-
-common_zh = {
-    "精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的",
-    "第一", "第二", "现在", "可以", "没有", "沿着", "无视"
-}
-
+import subprocess
+raw = subprocess.check_output([sys.argv[1], "--audit-aliases"], timeout=10)
+risk = {tuple(pair) for pair in json.loads(raw)}
 issues = []
 alias_map = {}
 
@@ -220,12 +191,8 @@ def check_entry(src_name, canonical, aliases):
             issues.append(f"[{src_name}] 单字别名: {al!r} -> {canonical!r}")
         if re.fullmatch(r"[0-9.:/-]+", al):
             issues.append(f"[{src_name}] 纯数字/时间别名: {al!r} -> {canonical!r}")
-        if low in common_en:
-            issues.append(f"[{src_name}] 常见英文普通词误杀风险: {al!r} -> {canonical!r}")
-        if al in common_zh:
-            issues.append(f"[{src_name}] 常见中文合法词硬替换风险: {al!r} -> {canonical!r}")
-        if re.match(r"^第[零一二三四五六七八九十百千万两0-9]+", al):
-            issues.append(f"[{src_name}] 中文序数词硬替换风险: {al!r} -> {canonical!r}")
+        if (al,canonical) in risk:
+            issues.append(f"[{src_name}] 高风险硬替换: {al!r} -> {canonical!r}")
         if re.fullmatch(r"[\u4e00-\u9fff]+", al) and len(al) >= 5:
             issues.append(f"[{src_name}] 过长纯中文句段别名: {al!r} -> {canonical!r}")
         prev = alias_map.get(low)
@@ -281,7 +248,11 @@ for it in issues:
 '@
     $tmp = [System.IO.Path]::GetTempFileName() + ".py"
     [System.IO.File]::WriteAllText($tmp, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
-    try { & $PythonExe -I $tmp } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
+    try {
+        if (!(Test-Path $ReleaseExe)) { throw "Run ship before audit-dict" }
+        & $PythonExe -I $tmp $ReleaseExe
+        if ($LASTEXITCODE) { throw "Dictionary audit failed" }
+    } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
 }
 
 function Invoke-Brief {

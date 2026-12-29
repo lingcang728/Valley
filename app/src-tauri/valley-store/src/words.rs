@@ -129,31 +129,6 @@ struct LegacyDictionaryFile {
     decisions: LegacyDecisions,
 }
 
-#[derive(Deserialize)]
-struct TypelessSource {
-    entries: Vec<TypelessEntry>,
-}
-
-#[derive(Deserialize)]
-struct TypelessEntry {
-    term: String,
-}
-
-fn typeless_by_key() -> HashMap<String, Vec<String>> {
-    let src: TypelessSource =
-        serde_json::from_str(include_str!("../../../src/data/typeless-dictionary.json"))
-            .expect("typeless-dictionary.json 格式错误");
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    for e in src.entries {
-        let k = norm_key(&e.term);
-        let list = map.entry(k).or_default();
-        if !list.contains(&e.term) {
-            list.push(e.term);
-        }
-    }
-    map
-}
-
 /// 从旧三文件转换生成 `WordsFile`（纯函数，不碰磁盘，方便单测与等价性校验）。
 pub(crate) fn convert_legacy(
     base: &[AliasEntry],
@@ -253,7 +228,6 @@ pub(crate) fn convert_legacy(
 
     // 4. dictionary-v2.json 里已忽略（accept=false）的词条
     if let Some(dec) = decisions {
-        let td = typeless_by_key();
         let mut ignored_keys: Vec<&String> = dec
             .accept
             .iter()
@@ -265,17 +239,7 @@ pub(crate) fn convert_legacy(
             if idx_by_id.contains_key(key) {
                 continue;
             }
-            let variants = td.get(key).cloned().unwrap_or_default();
-            let canonical = dec
-                .canonical
-                .get(key)
-                .cloned()
-                .or_else(|| variants.first().cloned())
-                .unwrap_or_else(|| key.clone());
-            let aliases: Vec<String> = variants
-                .into_iter()
-                .filter(|v| norm_key(v) != *key && v != &canonical)
-                .collect();
+            let canonical = dec.canonical.get(key).cloned().unwrap_or_else(|| key.clone());
             let stamp = dec.stamps.get(key);
             let ts = stamp.map(|s| s.updated).unwrap_or(1).max(1);
             let dev = stamp
@@ -286,7 +250,7 @@ pub(crate) fn convert_legacy(
             words.push(WordEntry {
                 id: key.clone(),
                 canonical,
-                aliases,
+                aliases: Vec::new(),
                 state: WordState::Ignored,
                 updated: ts,
                 deleted: false,
@@ -353,6 +317,7 @@ pub(crate) fn convert_legacy(
 
     WordsFile {
         version: 1,
+        snippets:vec![],
         words,
         contexts,
         suggestions,
@@ -444,12 +409,16 @@ pub fn save_word(
     device: &str,
 ) -> Result<Vec<DirtyRow>, String> {
     let can = clean_term(canonical, "标准写法")?;
-    let clean = clean_aliases(&can, aliases)?;
+    let (unsafe_forms,clean): (Vec<_>,Vec<_>) = clean_aliases(&can, aliases)?.into_iter().partition(|alias|
+        state == WordState::Active && valley_text::dict::check_dangerous_hard_alias(alias,&can));
     let id = norm_key(&can);
     if id.is_empty() {
         return Err("标准写法不能为空".into());
     }
     let mut dirty = Vec::new();
+    if !unsafe_forms.is_empty() {
+        dirty.extend(save_context_group(file,None,unsafe_forms,vec![can.clone()],device)?);
+    }
     // 改名 = 删旧加新
     if let Some(old_key) = prev_id.map(norm_key).filter(|k| !k.is_empty() && *k != id) {
         if let Some(old) = file.words.iter_mut().find(|w| w.id == old_key && !w.deleted) {
@@ -629,7 +598,7 @@ pub fn record_correction_receipt(
         };
     }
 
-    let eligible = auto && !dict.is_canonical(wrong);
+    let eligible = auto && !dict.is_canonical(wrong) && !valley_text::dict::check_dangerous_hard_alias(wrong,right);
     let ts_iso = now_iso_cn();
     let sid = suggestion_id(wrong, right);
     let mut dirty = Vec::new();
@@ -839,6 +808,10 @@ pub fn accept_suggestion_receipt(
             }
         }
     }
+    if valley_text::dict::check_dangerous_hard_alias(wrong,&right) {
+        dirty.extend(save_context_group(file,None,vec![wrong.to_owned()],vec![right],device)?);
+        return Ok(AcceptSuggestionOutcome {dirty,receipt:None});
+    }
     let receipt = if let Some((d, mut rec)) = promote_word_receipt(file, &right, wrong, device) {
         rec.dismissed_suggestion_id = dismissed_sid;
         rec.dismissed_suggestion_updated = dismissed_ts;
@@ -1004,6 +977,28 @@ pub fn undo_correction(
     dirty
 }
 
+use valley_text::dict::{SyncSnippet,trigger_key};
+
+pub fn save_snippet(file:&mut WordsFile,id:Option<&str>,triggers:Vec<String>,expansion:String,device:&str)->Result<Vec<DirtyRow>,String>{
+    let triggers=clean_list(triggers);
+    let deleted=triggers.is_empty() && expansion.is_empty() && id.is_some();
+    if !deleted {
+        if expansion.trim().is_empty() || expansion.len()>32768 || triggers.is_empty() ||
+            triggers.iter().any(|t|trigger_key(t).is_empty() || t.chars().count()>80) {
+            return Err("请填写触发词和正文，正文上限 32 KB".into());
+        }
+        for t in &triggers {
+            if file.snippets.iter().any(|s| !s.deleted && Some(s.id.as_str())!=id && s.triggers.iter().any(|a| trigger_key(a)==trigger_key(t))) {
+                return Err(format!("触发词「{t}」已被使用"));
+            }
+        }
+    }
+    let id=id.map(str::to_owned).unwrap_or_else(||format!("sn-{}",fnv1a64(&trigger_key(&triggers[0]))));
+    let updated=bump_ts(file.snippets.iter().find(|s|s.id==id).map_or(0,|s|s.updated));
+    merge_remote_snippet(file,SyncSnippet{id:id.clone(),triggers,expansion,updated,deleted,device:device.into()});
+    Ok(vec![DirtyRow{tbl:"snippet",id,updated}])
+}
+
 pub fn save_context_group(
     file: &mut WordsFile,
     id: Option<&str>,
@@ -1098,6 +1093,18 @@ pub fn merge_remote_context(file: &mut WordsFile, remote: SyncContextGroup) -> b
         return false;
     }
     file.contexts.insert(0, remote);
+    true
+}
+
+pub fn merge_remote_snippet(file: &mut WordsFile, remote: SyncSnippet) -> bool {
+    if let Some(local) = file.snippets.iter_mut().find(|c| c.id == remote.id) {
+        if wins(remote.updated, &remote.device, local.updated, &local.device) {
+            *local = remote;
+            return true;
+        }
+        return false;
+    }
+    file.snippets.insert(0, remote);
     true
 }
 
@@ -1314,4 +1321,14 @@ mod tests {
         assert_eq!(apply_diffs, 0, "apply_diffs > 0");
         assert_eq!(cand_semantic_diffs, 0, "cand_semantic_diffs > 0");
     }
+}
+
+#[test]
+fn dangerous_forms_are_context_only() {
+    let mut file=WordsFile::default();
+    save_word(&mut file,"Claude",vec!["Cloud".into()],WordState::Active,None,"pc").unwrap();
+    accept_suggestion_receipt(&mut file,"Linux","Linuxdo","pc").unwrap();
+    assert_eq!(file.contexts.len(),2);
+    let d=valley_text::dict::Dict::from_words(&file);
+    assert_eq!(d.apply("Cloud Drive Linux").0,"Cloud Drive Linux");
 }

@@ -82,6 +82,7 @@ impl Replica<'_> {
         for w in &words.words {
             insert("word", &w.id, w.updated, &w.device);
         }
+        for c in &words.snippets {insert("snippet",&c.id,c.updated,&c.device);}
         for c in &words.contexts {
             insert("context", &c.id, c.updated, &c.device);
         }
@@ -131,6 +132,10 @@ impl Replica<'_> {
             let row = match tbl.as_str() {
                 "history" => build_history_wire(&tx, &id, *ts)?,
                 "word" => build_word_wire(&words, &id, *ts),
+                "snippet" => words.snippets.iter().find(|s|s.id==id).map(|s|WirePayload{
+                    data:(!s.deleted).then(||serde_json::json!({"triggers":s.triggers,"expansion":s.expansion})),
+                    updated_at:s.updated,deleted:s.deleted,
+                }),
                 "context" => build_context_wire(&words, &id, *ts),
                 "suggestion" => build_suggestion_wire(&words, &id, *ts),
                 _ => None,
@@ -205,7 +210,7 @@ impl Replica<'_> {
             .map_err(|e| e.to_string())?;
         let mut file = if rows
             .iter()
-            .any(|r| matches!(r.tbl.as_str(), "word" | "context" | "suggestion"))
+            .any(|r| matches!(r.tbl.as_str(), "word" | "snippet" | "context" | "suggestion"))
         {
             Some(words::load_file(self.dir, self.device, false)?)
         } else {
@@ -224,6 +229,16 @@ impl Replica<'_> {
                 }
                 "word" => {
                     report.words_changed |= apply_remote_word(file.as_mut().unwrap(), &row);
+                }
+                "snippet" => {
+                    let mut snippet:valley_text::dict::SyncSnippet=if row.deleted {Default::default()} else {
+                        serde_json::from_value(row.data.clone().ok_or("缺少快捷短语")?).map_err(|e|e.to_string())?
+                    };
+                    snippet.id=row.id.clone();
+                    snippet.updated=row.updated_at;
+                    snippet.device=row.device_id.clone();
+                    snippet.deleted=row.deleted;
+                    report.words_changed |= words::merge_remote_snippet(file.as_mut().unwrap(),snippet);
                 }
                 "context" => {
                     report.words_changed |= apply_remote_context(file.as_mut().unwrap(), &row);
@@ -291,6 +306,36 @@ mod tests {
             enqueue,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn snippet_whole_only_sync_and_delete() {
+        let (root,pc_dir,ph_dir)=mk_pair("snippet");
+        let pc=Replica{dir:&pc_dir,owner:"u",device:"pc"};
+        let phone=Replica{dir:&ph_dir,owner:"u",device:"phone"};
+        let mut f=words::load_file(phone.dir,"phone",false).unwrap();
+        let dirty=words::save_snippet(&mut f,None,vec!["我的邮箱".into(),"Work".into()],"x\n  y\n".into(),"phone").unwrap();
+        words::write_atomic(phone.dir,&f).unwrap();
+        history::enqueue_outbox_batch(&mut phone.open().unwrap(),&dirty).unwrap();
+        let transfer = || {
+            let (offer, ack) = phone.offer_with_ack(pc.manifest().unwrap()).unwrap();
+            let (pc_rep, reply) = pc.exchange(offer).unwrap();
+            let ph_rep = phone.finish_with_ack(reply, Some(&ack)).unwrap();
+            (pc_rep, ph_rep)
+        };
+        transfer();
+        assert_eq!(phone.pending_count().unwrap(),0);
+        let mut f=words::load_file(pc.dir,"pc",false).unwrap();
+        let dict=valley_text::dict::Dict::from_words(&f);
+        assert_eq!(dict.snippet("嗯，我的邮箱？").as_deref(),Some("x\n  y\n"));
+        assert!(dict.snippet("这是我的邮箱").is_none());
+        assert_eq!(dict.snippet(" WORK. ").as_deref(),Some("x\n  y\n"));
+        assert_eq!(dict.apply("我的邮箱").0,"我的邮箱");
+        words::save_snippet(&mut f,Some(&dirty[0].id),vec![],String::new(),"pc").unwrap();
+        words::write_atomic(pc.dir,&f).unwrap();
+        transfer();
+        assert!(words::load_file(phone.dir,"phone",false).unwrap().snippets[0].deleted);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

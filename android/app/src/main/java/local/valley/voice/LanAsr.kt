@@ -69,11 +69,15 @@ object LanAsr {
     /** 由 Rust 识别线程经 JNI 调用：同步发一段 i16 PCM 到电脑并返回 JSON 结果。 */
     @JvmStatic
     fun recognize(samples: ShortArray, live: Boolean): String {
+        val began = System.nanoTime()
         val ctx = appCtx ?: return fail("未初始化")
         val t = target(ctx) ?: return fail("未启用电脑识别")
         val (wifi, hosts) = resolve(ctx, t) ?: return fail("不在 Wi-Fi 局域网")
-        for (host in hosts) {
+        val resolved = (System.nanoTime() - began) / 1_000_000
+        for ((index, host) in hosts.distinct().withIndex()) {
             val r = LanClient.asrOverSocket(wifi.socketFactory, host, LanClient.PORT, t.pin, t.peer, samples, live)
+            android.util.Log.i("Valley", "LAN_ASR attempt=" + (index + 1) + " resolve=$resolved total=" +
+                (System.nanoTime()-began)/1_000_000 + " ok=" + r.ok)
             if (r.ok) {
                 return JSONObject()
                     .put("ok", true)

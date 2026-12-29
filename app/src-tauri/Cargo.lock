@@ -3073,7 +3073,7 @@ version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
 dependencies = [
- "ring",
+ "aws-lc-rs",
  "rustls-pki-types",
  "time",
  "yasna",
@@ -4511,7 +4511,6 @@ dependencies = [
  "getrandom 0.3.4",
  "if-addrs",
  "libloading 0.8.9",
- "pinyin",
  "png",
  "qrcode",
  "rcgen",
@@ -4533,7 +4532,6 @@ dependencies = [
  "valley-text",
  "windows 0.61.3",
  "windows-core 0.61.2",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 //! 山谷 Valley 常驻核心：
 //! - 三层零掉线全局热键（WH_KEYBOARD_LL + Raw Input 监控兜底 + RegisterHotKey 内核兜底），任意界面（含无输入框、桌面、全屏、高权限窗口）随时一按即唤。
-//! - 轻声语音 DSP 预处理（75Hz 高通 + 语音感知自适应响度归一化 + 软限幅 + 首尾静音缓冲 + 70ms 尾音保护）。
+//! - 轻声语音 DSP 预处理（75Hz 高通 + 语音感知自适应响度归一化 + 软限幅 + 首尾静音缓冲 + 200ms 尾音保护）。
 //! - 长口述按停顿切段（带 1.2 秒重叠）边录边识别；整理模式松键后整段发云端（DeepSeek）。
 //! - 零阻塞极速上屏：剪贴板粘贴后立即隐藏胶囊并后台按序列号安全还原剪贴板（交付延迟 ~18ms）。
 
@@ -40,12 +40,14 @@ use decode::{Decoder, Pending};
 use engine::Style;
 use config::{Mode, Trigger};
 use win::{Focus, Key};
-use valley_text::speech::{decode_piece, Decoded, Piece};
+#[cfg(test)]
+use valley_text::speech::decode_piece;
+use valley_text::speech::{Decoded, Piece};
 
 /// 按住模式下短于这个时长当误触，不识别。
 const MIN_HOLD: Duration = Duration::from_millis(280);
-/// 结束录音前多采 70ms 尾音，避免 WASAPI 缓冲截断最后一个字的辅音。
-const TAIL_CAPTURE_MS: u64 = 70;
+/// 结束录音前多采 200ms 尾音，避免 WASAPI 缓冲截断最后一个字的辅音。
+const TAIL_CAPTURE_MS: u64 = 200;
 
 /// 胶囊窗口显示什么。前端收到的是小写字符串（`capsule/main.tsx` 的 `CapsuleState`）。
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,6 +78,7 @@ struct Offer {
 
 enum Ev {
     Hide(u64),
+    Retry(u64),
     Learned(isize, learn::Note),
     BallStart(Instant, u64),
     BallDismiss(u64),
@@ -194,6 +197,7 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
         CapsuleState::Ball => BALL_SIZE,
         CapsuleState::Card => panel_size(false),
         CapsuleState::Toast if has_undo => ((c.text.chars().count() as f64 * 15. + 170.).clamp(320., 560.), 64.),
+        CapsuleState::Error if c.note=="retry" => CAPSULE_SIZE,
         CapsuleState::Error | CapsuleState::Toast if floating => ((c.text.chars().count() as f64 * 15. + 82.).clamp(148., 388.), 48.),
         CapsuleState::Error => (448.0, 96.0),
         CapsuleState::Toast => (432.0, 88.0),
@@ -313,13 +317,16 @@ fn copy_to_clipboard(text: &str) -> bool {
 /// 若 `restore` 为 true，后台线程 260ms 后按系统剪贴板序号校验无新复制再还原原剪贴板文字。
 fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> Result<(), &'static str> {
     let mut cb = open_clipboard_retry()?;
-    let prev = if restore { cb.get_text().ok() } else { None };
+    let prev = if restore {
+        cb.get_text().ok().map(Ok).or_else(|| cb.get_image().ok()
+            .filter(|i| i.bytes.len() <= 32*1024*1024).map(|i| Err(i)))
+    } else {None};
     set_clipboard_retry(&mut cb, text)?;
     let seq_after = win::clipboard_seq();
     drop(cb);
     std::thread::sleep(Duration::from_millis(12));
     let sent = valid() && win::clipboard_seq() == seq_after && win::send_paste();
-    if let Some(p) = prev {
+    if let Some(p) = prev.filter(|_| sent) {
         let expected = text.to_string();
         std::thread::Builder::new()
             .name("cb-restore".into())
@@ -330,7 +337,9 @@ fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> R
                 }
                 if let Ok(mut cb2) = arboard::Clipboard::new() {
                     if cb2.get_text().ok().as_deref() == Some(expected.as_str()) {
-                        let _ = cb2.set_text(p);
+                        if win::clipboard_seq() == seq_after {
+                            let _ = match p {Ok(t) => cb2.set_text(t), Err(i) => cb2.set_image(i)};
+                        }
                     }
                 }
             })
@@ -529,7 +538,7 @@ impl Recording {
                 self.last_raw = std::mem::replace(&mut piece.text, seg.raw);
                 self.add_hits(seg.hits);
                 if !seg.aliased.is_empty() {
-                    if self.cfg.keep_history { self.raw_parts.push(piece.text.clone()); }
+                    self.raw_parts.push(piece.text.clone());
                     let end_s = (self.seg_start + consumed) as f64 / self.diag_rate.max(1) as f64;
                     self.trace("segment", end_s, &piece, &seg.aliased);
                     self.committed_aliased.push(seg.aliased);
@@ -560,7 +569,7 @@ impl Recording {
         let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, overlapped));
         // 历史和诊断里的识别原文和前面各段一样记去掉重叠后的。
         piece.text = seg.raw;
-        if self.cfg.keep_history { self.raw_parts.push(piece.text.clone()); }
+        self.raw_parts.push(piece.text.clone());
         self.trace("tail", end_s, &piece, &seg.aliased);
         self.add_hits(seg.hits);
         if !seg.aliased.trim().is_empty() {
@@ -780,6 +789,11 @@ fn deliver_final(
         show_toast(app, eff_target, "密码框不自动写入", Duration::from_millis(2500));
         return ("blocked:password", focus_desc, eff_target);
     }
+    if win::is_uipi_blocked(eff_target) {
+        let tag = finish_clipboard_delivery(app,eff_target,text,copy_to_clipboard(text),
+            "管理员窗口 · 已复制 · Ctrl+V","管理员窗口 · 已复制","clipboard:uipi","card:uipi","管理员窗口 · 复制失败",false);
+        return (tag,focus_desc,eff_target);
+    }
     if focus == Focus::NotEditable || (from_ball && focus != Focus::Editable) {
         let copied = copy_to_clipboard(text);
         let tag = finish_clipboard_delivery(
@@ -854,6 +868,7 @@ fn deliver_final(
 struct Stopped {
     /// 松键那一刻锁定的目标窗口（允许录音中途切窗，但不允许松键后切窗错贴）。
     release_target: isize,
+    retry:Option<u64>,
     /// 还没识别的尾段（16 kHz）和它开头带了多少上一段的样本（原采样率）。
     tail_16k: Vec<f32>,
     tail_lead: usize,
@@ -891,7 +906,15 @@ struct Delivered {
 }
 
 /// 主控线程：录音的开始、取消、收尾，悬浮球，粘贴上一条。所有事件都从 `rx` 进来，按顺序处理。
+struct FailedTake {
+    generation:u64,
+    expires:Instant,
+    recording:Recording,
+    stopped:Stopped,
+}
+
 struct Controller {
+    failed_take:Option<FailedTake>,
     app: AppHandle,
     rx: mpsc::Receiver<Ev>,
     rec: audio::Recorder,
@@ -921,6 +944,7 @@ fn controller(app: AppHandle, rx: mpsc::Receiver<Ev>) {
         decoder: shared_decoder(),
         uia: win::Uia::new(),
         recording: None,
+        failed_take:None,
         ball: None,
         pending_orb: None,
         next_level: Instant::now(),
@@ -966,7 +990,16 @@ impl Controller {
 
     fn on_event(&mut self, ev: Ev) {
         match ev {
+            Ev::Retry(g) => {
+                if self.failed_take.as_ref().is_some_and(|f| f.generation==g && OVERLAY.generation()==g && Instant::now()<f.expires) {
+                    let mut f=self.failed_take.take().unwrap();
+                    f.recording.busy=Some(win::Busy::hold());
+                    show(&self.app,f.recording.target,Capsule { state:CapsuleState::Working,note:"识别中".into(),..Default::default()});
+                    self.complete(f.recording,f.stopped,Instant::now(),false);
+                }
+            }
             Ev::Hide(g) => {
+                if self.failed_take.as_ref().is_some_and(|f|f.generation==g) {self.failed_take=None;}
                 if g == OVERLAY.generation() { hide(&self.app); }
             }
             Ev::Learned(window, note) => {
@@ -996,6 +1029,7 @@ impl Controller {
                 }
             }
             Ev::CapsuleCancel => {
+                self.failed_take=None;
                 if self.recording.is_some() { self.cancel(true); } else { hide(&self.app); }
             }
             Ev::CapsuleDone(at) => self.finish(at, typeless::EndedBy::UiOrEsc),
@@ -1036,6 +1070,7 @@ impl Controller {
             Key::TalkAbort => {
                 if hold || self.recording.as_ref().is_some_and(|st| st.fresh) { self.cancel(false); }
             }
+            Key::Esc if self.failed_take.is_some() => {self.failed_take=None;hide(&self.app);}
             Key::Esc => self.cancel(true),
             Key::PasteLast => self.paste_last(),
         }
@@ -1075,6 +1110,7 @@ impl Controller {
     }
 
     fn start(&mut self, pressed: Instant, offer: Option<Offer>, from_ball: bool) {
+        self.failed_take=None;
         self.recording = self.open(pressed, offer, from_ball);
     }
 
@@ -1150,8 +1186,26 @@ impl Controller {
     fn finish(&mut self, released: Instant, ended_by: typeless::EndedBy) {
         let Some(mut st) = self.recording.take() else { return };
         let mut control = Finishing { events: &self.rx, esc_raw: st.cfg.esc_raw, raw: false };
-        let Some(mut stopped) = self.stop(&mut st, released, ended_by, &mut control) else { return };
-        let Some((faithful, asr_ms)) = self.transcribe_tail(&mut st, &mut stopped, &mut control) else { return };
+        let Some(stopped) = self.stop(&mut st, released, ended_by, &mut control) else { return };
+        self.complete(st,stopped,released,control.raw);
+    }
+
+    fn complete(&mut self,mut st:Recording,mut stopped:Stopped,released:Instant,raw:bool) {
+        let mut control=Finishing{events:&self.rx,esc_raw:st.cfg.esc_raw,raw};
+        stopped.retry=None;
+        let Some((faithful, asr_ms)) = self.transcribe_tail(&mut st, &mut stopped, &mut control) else {
+            if let Some(generation)=stopped.retry {
+                st.busy=None;
+                st.diag=false;
+                stopped.saved_audio=None;
+                stopped.prefix=Vec::new();
+                let ttl=Duration::from_secs(180);
+                self.failed_take=Some(FailedTake{generation,expires:Instant::now()+ttl,recording:st,stopped});
+                hide_later(&self.app,generation,ttl);
+            }
+            return
+        };
+        stopped.tail_16k=Vec::new();
         let Ok(mut polished) = self.polish(&st, &stopped, &faithful, &mut control) else { return hide(&self.app) };
         // 交付前最后看一眼：整理期间按的 Esc、取消也算。
         for event in self.rx.try_iter() {
@@ -1175,7 +1229,7 @@ impl Controller {
         self.record(st, stopped, faithful, polished, done);
     }
 
-    /// 松键以后：先切处理态，多录 70ms 尾音，关麦克风，等还在识别的那一段，切出尾段。
+    /// 松键以后：先切处理态，多录 200ms 尾音，关麦克风，等还在识别的那一段，切出尾段。
     fn stop(&self, st: &mut Recording, released: Instant, ended_by: typeless::EndedBy, control: &mut Finishing) -> Option<Stopped> {
         let app = &self.app;
         if !typeless::shared() || st.from_ball {
@@ -1206,7 +1260,7 @@ impl Controller {
             return None;
         }
 
-        // 先切处理态给用户即时反馈，同时多留 70ms 尾音防止最后一个字被截断。
+        // 先切处理态给用户即时反馈，同时多留 200ms 尾音防止最后一个字被截断。
         let note = if self.decoder.ready() { "" } else { "识别模型装载中" };
         show(app, st.target, Capsule { state: CapsuleState::Working, note: note.into(), ..Default::default() });
         if control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
@@ -1240,6 +1294,7 @@ impl Controller {
             return None;
         }
         Some(Stopped {
+            retry:None,
             release_target, tail_16k, tail_lead, rate, total_audio_s, saved_audio, prefix,
             capture_ms, segment_wait_ms, stop_ms: released.elapsed().as_millis(),
         })
@@ -1251,7 +1306,7 @@ impl Controller {
         let tail = if stopped.tail_16k.is_empty() {
             Ok(Decoded::Empty)
         } else {
-            let samples = std::mem::take(&mut stopped.tail_16k);
+            let samples = if stopped.tail_16k.len() <= 120*16000 {stopped.tail_16k.clone()} else {std::mem::take(&mut stopped.tail_16k)};
             let pending = self.decoder.submit(samples, 16000, ASR_STYLE, [st.id, st.seg_start as u64], false);
             match control.decode(&pending) {
                 Ok(result) => result,
@@ -1270,6 +1325,11 @@ impl Controller {
             }
             Ok(Decoded::Empty) | Ok(Decoded::Deferred) => {}
             Err(error) => {
+                if !stopped.tail_16k.is_empty() {
+                    typeless::allow_paste_for(st.id);
+                    stopped.retry=Some(show(app,st.target,Capsule{state:CapsuleState::Error,text:"识别失败".into(),note:"retry".into(),..Default::default()}));
+                    return None;
+                }
                 let message = tail_failure_message(&error, text::join_parts(&st.committed_aliased), copy_to_clipboard);
                 let is_error = message.state == CapsuleState::Error;
                 if is_error {
@@ -1339,6 +1399,10 @@ impl Controller {
             style,
             ms: 0,
         };
+        if let Some(expansion) = dict::with(|d| d.snippet(&st.raw_parts.join(""))) {
+            out.text=expansion;
+            return Ok(out);
+        }
         if !control.raw && st.cfg.mode == Mode::Deep && style != polish::PolishStyle::Faithful {
             show(&self.app, st.target, Capsule { state: CapsuleState::Working, note: "整理中".into(), ..Default::default() });
             let (ptx, prx) = mpsc::bounded(1);
@@ -1384,7 +1448,7 @@ impl Controller {
         let cfg = &st.cfg;
         let audio_s = (stopped.total_audio_s * 100.0).round() / 100.0;
         let gain_db = (st.max_gain_db * 10.0).round() / 10.0;
-        let no_screen_terms: [String; 0] = [];
+
 
         // 诊断原音的重采样和写盘放到后台，历史记录先出现（最长 180 秒的音频要几十到上百毫秒）。
         let diag_job = (st.diag && config::get().keep_history).then(|| diag_dir(app)).flatten().map(|dir| {
@@ -1402,7 +1466,6 @@ impl Controller {
                 "joined_aliased": faithful,
                 "terms_hit": st.committed_hits,
                 "terms_candidates": p.candidates,
-                "screen_terms": no_screen_terms,
                 "polish_chunks": p.chunks,
                 "final_text": p.text,
                 "guard": p.guard_reasons,
@@ -1438,7 +1501,6 @@ impl Controller {
                 "segments": st.diag_segs,
                 "terms_hit": st.committed_hits,
                 "terms_candidates": p.candidates,
-                "screen_terms": no_screen_terms,
                 "screen_chars": st.screen.get().map(|s| s.chars),
                 "screen_ms": st.screen.get().map(|s| s.ms),
                 "screen_reads": st.screen.get().map(|s| s.reads),
@@ -1477,7 +1539,6 @@ impl Controller {
             serde_json::json!({
                 "session": st.id,
                 "segments": st.committed_aliased.len(),
-                "screen_terms": st.screen.get().map(|s| s.terms.len()),
                 "recovered_tail": st.defer_tail,
                 "audio_s": audio_s,
                 "mic_open_ms": st.mic_open_ms,
@@ -1657,6 +1718,18 @@ fn dismiss_suggestion(app: AppHandle, wrong: String, right: String) -> Result<di
 }
 
 #[tauri::command]
+fn save_snippet(
+    app: AppHandle,
+    id: Option<String>,
+    triggers: Vec<String>,
+    expansion: String,
+) -> Result<dict::WordsFile, String> {
+    let words = dict::save_snippet(id.as_deref(), triggers, expansion)?;
+    let _ = app.emit("words-updated", words.clone());
+    Ok(words)
+}
+
+#[tauri::command]
 fn save_context_group(
     app: AppHandle,
     id: Option<String>,
@@ -1685,6 +1758,9 @@ fn capsule_copy(app: AppHandle, id: u64, text: String) -> bool {
     if copied { send_ev(&app, Ev::Hide(id)); }
     copied
 }
+
+#[tauri::command]
+fn capsule_retry(app:AppHandle,id:u64) {send_ev(&app,Ev::Retry(id));}
 
 #[tauri::command]
 fn capsule_close(app: AppHandle, id: u64) {
@@ -1796,9 +1872,11 @@ pub fn run() {
             accept_suggestion,
             dismiss_suggestion,
             undo_learned,
+            save_snippet,
             save_context_group,
             delete_context_group,
             capsule_copy,
+            capsule_retry,
             capsule_close,
             capsule_cancel,
             capsule_done,

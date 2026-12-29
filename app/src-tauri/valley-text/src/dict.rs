@@ -122,7 +122,19 @@ pub struct SyncSuggestion {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
+pub struct SyncSnippet {
+    pub id:String,
+    pub triggers:Vec<String>,
+    pub expansion:String,
+    pub updated:i64,
+    pub deleted:bool,
+    pub device:String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct WordsFile {
+    pub snippets:Vec<SyncSnippet>,
     pub version: u32,
     pub words: Vec<WordEntry>,
     pub contexts: Vec<SyncContextGroup>,
@@ -363,6 +375,15 @@ pub fn is_common_english_word(word: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     COMMON_EN_WORDS.binary_search(&lower.as_str()).is_ok()
+}
+
+pub fn check_dangerous_hard_alias(alias:&str, canonical:&str) -> bool {
+    let a=alias.trim();
+    if a.eq_ignore_ascii_case(canonical.trim()) {return false}
+    is_common_english_word(a) || ["精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的",
+    "第一", "第二", "现在", "可以", "没有", "沿着", "无视"
+].contains(&a)
+        || a.strip_prefix('第').and_then(|s|s.chars().next()).is_some_and(|c|c.is_ascii_digit() || "零一二三四五六七八九十百千万两".contains(c))
 }
 
 fn extract_latin_probes(text: &str) -> Vec<(String, bool)> {
@@ -675,12 +696,25 @@ fn mistake_hints_for(text: &str, suggestions: &[Suggestion], max_hints: usize) -
 /// 一份可直接用的词典：分拣后的词条、学到的词和内置别名合在一起，外加学词待确认建议（给 `<terms>`）。
 #[derive(Default)]
 pub struct Dict {
+    snippets:Vec<SyncSnippet>,
     matcher: Matcher,
     suggestions: Vec<Suggestion>,
     context: Vec<ContextGroup>,
 }
 
+pub fn trigger_key(s:&str)->String {
+    crate::text::drop_fillers(s.trim()).trim_matches(|c:char| c.is_whitespace() || "。？.?".contains(c)).to_lowercase()
+}
+
 impl Dict {
+    pub fn snippet(&self,whole:&str)->Option<String> {
+        let key=trigger_key(whole);
+        if key.is_empty() {return None}
+        self.snippets.iter().filter(|s| !s.deleted && !s.expansion.trim().is_empty()
+            && s.triggers.iter().any(|t| trigger_key(t)==key))
+            .max_by_key(|s|(s.updated,&s.device,&s.id)).map(|s|s.expansion.clone())
+    }
+
     /// 合并顺序：学到的词 → 分拣后的词条 → 内置别名（只补还没有的写法，保留学词和用户指定写法的优先级）。
     pub fn build(base: &[AliasEntry], learned: &LearnedStore, vocab: &Vocab) -> Self {
         let mut all = learned.learned.iter().filter(|l| !l.deleted).map(|l| AliasEntry {
@@ -693,7 +727,7 @@ impl Dict {
                 all.push(entry);
             }
         }
-        Self { matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
+        Self { snippets:vec![], matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
     }
 
     /// 从统一词典 `WordsFile`（`words.json`）构建匹配器与召回索引。
@@ -704,7 +738,7 @@ impl Dict {
             .filter(|w| !w.deleted && w.state == WordState::Active)
             .map(|w| AliasEntry {
                 canonical: w.canonical.clone(),
-                aliases: w.aliases.clone(),
+                aliases: w.aliases.iter().filter(|a|!check_dangerous_hard_alias(a,&w.canonical)).cloned().collect(),
             })
             .collect();
         let suggestions: Vec<Suggestion> = file
@@ -730,6 +764,7 @@ impl Dict {
             .collect();
         Self {
             matcher: Matcher::build(&active),
+            snippets:file.snippets.clone(),
             suggestions,
             context,
         }

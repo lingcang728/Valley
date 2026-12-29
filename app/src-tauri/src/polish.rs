@@ -49,7 +49,9 @@ pub fn pipeline_stdin(dir: std::path::PathBuf) {
             "faithful": f.text, "hits": f.hits, "terms": terms,
             "prompt_ver": if deep { DEEP_PROMPT_VER } else { "faithful-v1" },
         });
-        if deep && !f.text.trim().is_empty() {
+        if let Some(expansion) = dict.snippet(&segments.iter().map(|s|s.0.as_str()).collect::<String>()) {
+            r["snippet"]=json!(expansion);
+        } else if deep && !f.text.trim().is_empty() {
             let candidates = if api.ready() { terms.clone() } else { Vec::new() };
             let (o, usage) = pipeline::deep(&api, &f.text, &f.hits, &candidates, v["screen"].as_str().unwrap_or(""));
             r["deep"] = json!(o.text);

@@ -157,7 +157,8 @@ fn model_presence_does_not_imply_runtime_is_present() {
     let dir = tempfile::tempdir().unwrap();
     for id in [Model::Asr] {
         let missing = id.missing_engine(dir.path());
-        assert_eq!(missing.len(), 9);
+        assert_eq!(missing.len(), 12);
+        for name in ["msvcp140.dll","vcruntime140.dll","vcruntime140_1.dll"] {assert!(missing.contains(&name));}
         assert!(missing.contains(&"cublas64_12.dll"));
     }
     let base = dir.path().join("transcribe.cpp/transcribe-native-windows-x86_64-cuda");

@@ -38,6 +38,9 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
 
     enum class State { IDLE, LISTENING, WORKING, POLISHING }
 
+    private val State.busy: Boolean
+        get() = this == State.WORKING || this == State.POLISHING
+
     var right = true
         set(v) {
             field = v
@@ -59,7 +62,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
     /** 录音中/识别整理中长按 0.45 秒触发震动并取消本次口述；外观仍是同一个圆球。 */
     private var longPressTriggered = false
     private val longPressRunnable = Runnable {
-        if (!dragging && (state == State.LISTENING || state == State.WORKING || state == State.POLISHING)) {
+        if (!dragging && (state == State.LISTENING || state.busy)) {
             longPressTriggered = true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             on.cancel()
@@ -115,6 +118,10 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
             strokeWidth = 2f * d
         }
 
+        init {
+            visibility = INVISIBLE
+        }
+
         override fun onDraw(c: Canvas) {
             val r = (BALL_R - 1.6f) * d
             val x = width / 2f
@@ -126,19 +133,24 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
     init {
         setWillNotDraw(false)
         addView(spinner, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        show(State.IDLE)
+        applyState(State.IDLE)
     }
 
     fun show(s: State) {
-        if (state == s) {
-            if (s == State.WORKING || s == State.POLISHING) wake()
-            return
-        }
+        if (state == s) return
+        applyState(s)
+    }
+
+    private fun applyState(s: State) {
+        val wasBusy = state.busy
         state = s
-        spinner.animate().cancel()
-        val busy = s == State.WORKING || s == State.POLISHING
-        spinner.visibility = if (busy) VISIBLE else INVISIBLE
-        if (busy) {
+        val busy = s.busy
+        if (!busy) {
+            spinner.animate().cancel()
+            spinner.visibility = INVISIBLE
+        } else if (!wasBusy || spinner.visibility != VISIBLE) {
+            spinner.animate().cancel()
+            spinner.visibility = VISIBLE
             spinner.rotation = 0f
             spinner.animate().rotationBy(360f * 300).setDuration(360_000L)
                 .setInterpolator(LinearInterpolator()).start()
@@ -233,6 +245,16 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         }
     }
 
+    override fun onDetachedFromWindow() {
+        hidePending = false
+        removeCallbacks(goRest)
+        removeCallbacks(longPressRunnable)
+        restAnim?.cancel()
+        appearAnim?.cancel()
+        spinner.animate().cancel()
+        super.onDetachedFromWindow()
+    }
+
     // 贴边的地方也是系统“侧滑返回”的地盘，不声明的话拖动会被系统抢走。
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
@@ -252,7 +274,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
                 dragging = false
                 longPressTriggered = false
                 removeCallbacks(longPressRunnable)
-                if (state == State.LISTENING || state == State.WORKING) {
+                if (state == State.LISTENING || state.busy) {
                     postDelayed(longPressRunnable, 450L)
                 }
             }
@@ -331,7 +353,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
     /** 往目标走一步，返回还要不要继续画。歇着的时候一帧都不画。 */
     private fun step(dt: Float, t: Double): Boolean {
         val listenTo = if (state == State.LISTENING) 1f else 0f
-        val workTo = if (state == State.WORKING || state == State.POLISHING) 1f else 0f
+        val workTo = if (state.busy) 1f else 0f
         listen = toward(listen, listenTo, dt / 160f)
         work = toward(work, workTo, dt / 160f)
         if (listen > 0f) {

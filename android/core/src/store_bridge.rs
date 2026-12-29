@@ -237,6 +237,17 @@ impl StoreHandle {
         Ok((out.changed, out.learned_word, out.receipt, queued))
     }
 
+    pub fn save_snippet(
+        &mut self,
+        id: Option<&str>,
+        triggers: Vec<String>,
+        expansion: String,
+    ) -> Result<WordsFile, String> {
+        let mut next = self.words.clone();
+        let dirty = words::save_snippet(&mut next, id, triggers, expansion, &self.device)?;
+        self.commit_words(next, &dirty)
+    }
+
     pub fn save_context_group(
         &mut self,
         id: Option<&str>,

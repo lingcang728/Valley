@@ -51,7 +51,7 @@ impl Decoder {
             .spawn(move || {
                 let mut engine = Engine::spawn()
                     .and_then(|mut eng| {
-                        eng.wait_ready(Duration::from_secs(60))?;
+                        eng.wait_ready(Duration::from_secs(90))?;
                         Ok(eng)
                     })
                     .map_err(|e| eprintln!("识别预热失败：{e}"))

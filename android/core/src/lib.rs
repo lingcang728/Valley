@@ -24,6 +24,19 @@ mod bridge {
 
     static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
     static DICT: Mutex<Option<Arc<Dict>>> = Mutex::new(None);
+    static LAST_FAILED:Mutex<Option<(std::time::Instant,Dictation)>>=Mutex::new(None);
+    static EPOCH:AtomicU64=AtomicU64::new(0);
+    static SESSION:AtomicU64=AtomicU64::new(0);
+
+    fn clear_failed(){
+        let mut slot=LAST_FAILED.lock().unwrap();
+        EPOCH.fetch_add(1,Ordering::SeqCst);
+        *slot=None;
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_clearFailed(_:JNIEnv,_:JClass){clear_failed()}
+
     static CURRENT: Mutex<Option<Dictation>> = Mutex::new(None);
     static STORE: Mutex<Option<StoreHandle>> = Mutex::new(None);
     /// 0 = 未装载, 1 = 装载中, 2 = 已就绪
@@ -280,12 +293,15 @@ mod bridge {
     }
 
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_start(mut env: JNIEnv, _: JClass, model: JString) {
+    extern "system" fn Java_local_valley_voice_Core_start(mut env: JNIEnv, _: JClass, model: JString, seq:jlong) {
+        clear_failed();
         cache_jvm(&mut env);
         crate::dictation::set_work_stage(0);
         LAN_ASR.store(false, Ordering::Release);
         let path = string(&mut env, &model);
-        *CURRENT.lock().unwrap() = Some(Dictation::new_at(jobs(), path));
+        let mut current=CURRENT.lock().unwrap();
+        SESSION.store(seq as u64,Ordering::Release);
+        *current = Some(Dictation::new_at(jobs(), path));
     }
 
     /// 开始录音后的 180ms 局域网探活结果：true 走电脑显卡识别，false/失败自动用本机模型。
@@ -302,8 +318,10 @@ mod bridge {
 
     /// 停麦后立刻提交尾段识别，与读屏收尾并行。
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_flushTail(_: JNIEnv, _: JClass) {
-        if let Some(d) = CURRENT.lock().unwrap().as_mut() {
+    extern "system" fn Java_local_valley_voice_Core_flushTail(_: JNIEnv, _: JClass,seq:jlong) {
+        let mut current=CURRENT.lock().unwrap();
+        if SESSION.load(Ordering::Acquire)!=seq as u64 {return}
+        if let Some(d) = current.as_mut() {
             d.flush_tail();
         }
     }
@@ -372,22 +390,49 @@ mod bridge {
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_cancel(_: JNIEnv, _: JClass) {
         crate::dictation::set_work_stage(0);
+        clear_failed();
         CURRENT.lock().unwrap().take();
     }
 
     /// 阻塞到出结果。`how` 见 [`Finish`]，返回 [`crate::dictation::Outcome`] 或 `{"error":…}`。
     /// 先克隆 `Arc<Dict>` 立刻释放 `DICT` 锁，防止等识别/DeepSeek 联网期间卡住词典编辑和云同步。
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_finish(mut env: JNIEnv, _: JClass, how: JString) -> jstring {
-        let how: Finish = serde_json::from_str(&string(&mut env, &how)).unwrap_or_default();
-        let current = CURRENT.lock().unwrap().take();
-        let dict = current_dict();
-        let out = match current {
-            Some(d) => d.finish(&dict, &how),
-            None => Err("没有在录音".into()),
+    extern "system" fn Java_local_valley_voice_Core_finish(mut env: JNIEnv, _: JClass, how: JString,seq:jlong) -> jstring {
+        let epoch=EPOCH.load(Ordering::SeqCst);
+        let current={
+            let mut current=CURRENT.lock().unwrap();
+            if SESSION.load(Ordering::Acquire)==seq as u64 {current.take()} else {None}
         };
-        crate::dictation::set_work_stage(0);
-        reply_res(&env, out)
+        finish_take(&mut env,&how,current,epoch)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_retryFailed(mut env:JNIEnv,_:JClass,how:JString)->jstring {
+        let epoch=EPOCH.load(Ordering::SeqCst);
+        let take=LAST_FAILED.lock().unwrap().take().filter(|(at,_)|at.elapsed().as_secs()<180).map(|(_,d)|d);
+        finish_take(&mut env,&how,take,epoch)
+    }
+
+    fn finish_take(env:&mut JNIEnv,how:&JString,current:Option<Dictation>,epoch:u64)->jstring {
+        let how: Finish = serde_json::from_str(&string(env,how)).unwrap_or_default();
+        let Some(d)=current else {return reply_res(env,Err::<(),String>("录音已失效".into()))};
+        let backup=d.retry_copy();
+        let out=d.finish(&current_dict(),&how);
+        if EPOCH.load(Ordering::SeqCst)==epoch {crate::dictation::set_work_stage(0);}
+        if let (Err(error),Some(backup))=(&out,backup) {
+            let mut slot=LAST_FAILED.lock().unwrap();
+            if EPOCH.load(Ordering::SeqCst)==epoch {
+                let now=std::time::Instant::now();
+                *slot=Some((now,backup));
+                std::thread::spawn(move||{
+                    std::thread::sleep(std::time::Duration::from_secs(180));
+                    let mut slot=LAST_FAILED.lock().unwrap();
+                    if slot.as_ref().is_some_and(|(at,_)| *at==now){*slot=None;}
+                });
+                return reply_res(env,Ok(serde_json::json!({"error":error,"retryable":true})))
+            }
+        }
+        reply_res(env,out)
     }
 
     // ------------------------------------------------------------------ 历史库 JNI
@@ -595,6 +640,25 @@ mod bridge {
             })
         });
         reply_res(&env, val)
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_saveSnippet(
+        mut env: JNIEnv,
+        _: JClass,
+        id: JString,
+        triggers_json: JString,
+        expansion_json: JString,
+    ) -> jstring {
+        let id = string(&mut env, &id);
+        let id_opt = (!id.trim().is_empty()).then_some(id.as_str());
+        let triggers: Vec<String> = serde_json::from_str(&string(&mut env, &triggers_json)).unwrap_or_default();
+        let expansion = string(&mut env, &expansion_json);
+        let res = with_store(|s| s.save_snippet(id_opt, triggers, expansion));
+        if res.is_ok() {
+            sync_dict_from_store();
+        }
+        reply_res(&env, res)
     }
 
     #[no_mangle]

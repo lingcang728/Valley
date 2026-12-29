@@ -18,15 +18,17 @@ object Core {
     external fun load(model: String): String
     external fun unload()
     external fun modelRuntimeState(): String
-    external fun start(modelPath: String)
+    external fun start(modelPath: String, seq: Long)
     external fun setLanAsr(on: Boolean)
     external fun push(samples: ShortArray, n: Int)
     external fun pushScreen(title: String, before: String, after: String, visible: String, ms: Int)
     external fun probeScreen(title: String, before: String, after: String, visible: String): String
-    external fun flushTail()
+    external fun flushTail(seq: Long)
     external fun cancel()
     external fun workStage(): Int
-    external fun finish(how: String): String
+    external fun finish(how: String, seq: Long): String
+    external fun clearFailed()
+    external fun retryFailed(how: String): String
 
     // 共享历史与洞察 JNI
     external fun migrateNotes(notesJson: String): String
@@ -45,6 +47,7 @@ object Core {
     external fun dismissSuggestion(wrong: String, right: String): String
     external fun undoCorrection(wrong: String, right: String): String
     external fun undoReceipts(receiptsJson: String): String
+    external fun saveSnippet(id: String, triggersJson: String, expansion: String): String
     external fun saveContextGroup(id: String, triggersJson: String, termsJson: String): String
     external fun deleteContextGroup(id: String): String
 
@@ -227,6 +230,7 @@ object Core {
         ensureStoreSync(context)
         val meta = JSONObject()
             .put("focus_app", app.orEmpty())
+            .put("polish_chunks", out.polishChunks)
             .put("polish_style", out.style)
             .put("pieces", out.pieces)
             .put("segments_count", out.segments)
@@ -317,6 +321,8 @@ class Outcome(json: String) {
     val audioMs: Long = o.optLong("audio_ms")
     val asrMs: Long = o.optLong("asr_ms")
     val asrWaitMs: Long = o.optLong("asr_wait_ms")
+    val retryable = o.optBoolean("retryable")
+    val polishChunks: JSONArray = o.optJSONArray("polish_chunks") ?: JSONArray()
     val polishMs: Long = o.optLong("polish_ms")
     val loadMs: Long = o.optLong("load_ms")
     val asrQueueMs: Long = o.optLong("asr_queue_ms")

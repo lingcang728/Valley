@@ -31,6 +31,7 @@ export interface CapsuleViewProps {
   note?: string
   onCancel?: () => void
   onDone?: () => void
+  onRetry?: () => void
   onCopy?: () => Promise<boolean>
   onClose?: () => void
   generation?: number
@@ -64,6 +65,7 @@ export function CapsuleView({
   note = '',
   onCancel,
   onDone,
+  onRetry,
   onCopy,
   onClose,
   generation = 0,
@@ -187,7 +189,9 @@ export function CapsuleView({
           </span>
         </span>
 
-        {showCopy ? (
+        {note === 'retry' ? (
+          <button type="button" className="capsule-btn-light text-meta" onClick={onRetry}>重试</button>
+        ) : showCopy ? (
           <button type="button" aria-label="复制" className="capsule-btn-light" onClick={onCopy}>
             <HugeiconsIcon icon={Copy01Icon} size={14} />
           </button>

@@ -436,7 +436,7 @@ class SettingsTab(
                 append("\n识别 ").append(fmtSec(t.asrMs))
                 when (t.asrBackend) {
                     "lan_pc" -> append("（电脑显卡协同）")
-                    "local_qwen3" -> append("（本机极速模型）")
+                    "local_fast", "local_qwen3" -> append("（本机极速模型）")
                 }
                 if (t.loadMs > 0) append("（冷装载 ").append(fmtSec(t.loadMs)).append("）")
                 if (t.polishMs > 0) append("\n整理 ").append(fmtSec(t.polishMs))
@@ -476,7 +476,7 @@ class SettingsTab(
         view.text = when (t?.asrBackend) {
             "lan_pc" -> "借用电脑显卡（Cohere 2.0）"
             "local_sme2" -> "手机本地（满血 Cohere 2.0）"
-            "local_qwen3" -> "手机本地（极速 Fun-ASR Nano）"
+            "local_fast", "local_qwen3" -> "手机本地（极速 Fun-ASR Nano）"
             else -> "尚未识别"
         }
         view.setTextColor(activity.getColor(if (lan) R.color.accent_ink_soft else R.color.ink))

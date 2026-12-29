@@ -11,7 +11,7 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
 
 /// 清理明确无信息量的口语垫词（如句首「嗯，…」「呃，…」、句末「，嗯。」、句中卡壳「嗯/呃」），
 /// 同时保护孤立应答（「嗯？」「嗯。」）和实义/引用语境（「一个嗯字」「嗯了一声」「“嗯”」「打呃」「呃逆」）。
-fn drop_fillers(s: &str) -> String {
+pub(crate) fn drop_fillers(s: &str) -> String {
     static LEAD: OnceLock<Regex> = OnceLock::new();
     static TRAIL: OnceLock<Regex> = OnceLock::new();
     static DANGLE: OnceLock<Regex> = OnceLock::new();
@@ -118,6 +118,54 @@ fn drop_stutter(s: &str) -> String {
     out
 }
 
+fn spoken_alnum_codes(s:&str) -> String {
+    static CODE: OnceLock<Regex> = OnceLock::new();
+    let rx = re(&CODE,r"[A-Za-z]+(?: *[零〇一二三四五六七八九]+(?:点[零〇一二三四五六七八九]+)?(?: *[A-Z]+)?)+");
+    rx.replace_all(s,|cap:&regex::Captures| {
+        let m=cap.get(0).unwrap();
+        let raw=m.as_str();
+        let prefix=raw.split(|c:char| !c.is_ascii_alphabetic()).next().unwrap();
+        let rest=s[m.end()..].trim_start();
+        let version=prefix=="Python" && raw.contains('点');
+        if (!version && prefix!="v" && !prefix.bytes().all(|b|b.is_ascii_uppercase()))
+            || matches!(prefix,"IF"|"AND"|"OR"|"THE"|"IN"|"TO")
+            || s[..m.start()].ends_with(|c:char|c.is_ascii_alphanumeric())
+            || rest.starts_with(|c:char|"下个次遍条块点样边会十百千万年月日天时分秒种台份张只位本件步行".contains(c)) {
+            return raw.to_owned()
+        }
+        let mut out=prefix.to_owned();
+        if version {out.push(' ');}
+        for c in raw[prefix.len()..].chars().filter(|c| *c!=' ') {
+            out.push(match c {
+                '点'=>'.','〇'=>'0',
+                _=>"零一二三四五六七八九".chars().position(|x| x==c).map_or(c,|n|(b'0'+n as u8) as char),
+            });
+        }
+        out
+    }).into_owned()
+}
+
+#[test]
+#[ignore = "requires 200 private local dictations supplied via VALLEY_ITN_CASES"]
+fn spoken_codes_local_history() {
+    let path=std::env::var("VALLEY_ITN_CASES").unwrap();
+    let rows:Vec<String>=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(rows.len(),200);
+    for (idx,row) in rows.iter().enumerate(){
+        let input=spoken_dots(&drop_stutter(&drop_fillers(row)));
+        let expected=input.replace("GPS五八点九二","GPS58.92").replace("M六","M6").replace("OPS四点六","OPS4.6");
+        assert!(spoken_alnum_codes(&input)==expected,"review local history case {idx}");
+    }
+}
+
+#[test]
+fn spoken_codes() {
+    for (s,want) in [("T 九 S 三","T9S3"),("GPS 五八","GPS58"),("GPS五八点九二公里","GPS58.92 公里"),("M六的Mac","M6 的 Mac"),("OPS四点六了吧","OPS4.6 了吧"),("OPS 四","OPS4"),("Q 四 K","Q4K"),("v 二点一","v2.1"),("Python 三点一二","Python 3.12")] {
+        assert_eq!(normalize(s),want);
+    }
+    for s in ["If 十五","review 一下","iPad 一个","GPS 一次","GPS 三点钟"] {assert_eq!(normalize(s),s);}
+}
+
 /// 口述的文件名和网址：「plan点md」「agents 点 md」「github点com」→ plan.md、agents.md、github.com。
 /// 只认前面紧挨着英文或数字、后面是常见扩展名的「点」，「一点五」「三点开会」不会碰到。
 fn spoken_dots(s: &str) -> String {
@@ -217,7 +265,7 @@ pub fn normalize_spacing(s: &str) -> String {
 
 /// 识别原文的确定性规范化：口头语 → 口吃式重复 → 口述文件名 → 中文旁半角标点转全角 → 中英/数字补空格。
 pub fn normalize(s: &str) -> String {
-    let s = spoken_dots(&drop_stutter(&drop_fillers(s)));
+    let s = spoken_alnum_codes(&spoken_dots(&drop_stutter(&drop_fillers(s))));
     normalize_punct(&s)
 }
 

@@ -26,6 +26,8 @@ pub enum Style {
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct Reply {
     #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
     pub request: [u64; 2],
     #[serde(default)]
     pub ready: bool,
@@ -91,13 +93,16 @@ struct RunParams {
     transcript_style: c_int,
 }
 
-const BACKEND_CUDA: c_int = 5;
+static BACKEND: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn backend() -> String { BACKEND.lock().unwrap().clone() }
+
 
 type LogFn = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
 
 unsafe extern "C" fn quiet_log(_level: c_int, _text: *const c_char, _user: *mut c_void) {}
 
 struct Asr {
+    backend: String,
     _lib: libloading::Library,
     session: *mut c_void,
     run: unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const RunParams) -> c_int,
@@ -139,7 +144,10 @@ impl Asr {
 
         let mut lp: ModelLoadParams = std::mem::zeroed();
         load_init(&mut lp);
-        lp.backend = BACKEND_CUDA;
+        lp.backend = match std::env::var("VALLEY_ASR_BACKEND").as_deref() {
+            Err(_) | Ok("cuda") => 5, Ok("vulkan") => 3, Ok("cpu") => 1,
+            _ => return Err("未知识别后端".into()),
+        };
         let path = CString::new(model.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let mut handle = std::ptr::null_mut();
         let s = load_file(path.as_ptr(), &lp, &mut handle);
@@ -149,7 +157,14 @@ impl Asr {
 
         let mut sp: SessionParams = std::mem::zeroed();
         session_init_params(&mut sp);
-        sp.n_threads = 2;
+        let query = sym!(b"transcribe_model_backend", unsafe extern "C" fn(*const c_void) -> *const c_char);
+        let name = query(handle);
+        if name.is_null() { return Err("无法确认识别后端".into()); }
+        let backend = CStr::from_ptr(name).to_string_lossy().to_lowercase();
+        if backend.starts_with("cpu") {
+            sp.n_threads = (std::thread::available_parallelism().map_or(8, usize::from) / 2).clamp(4,8) as c_int;
+            sp.kv_type = 2;
+        } else { sp.n_threads = 2; }
         let mut session = std::ptr::null_mut();
         let s = session_init(handle, &sp, &mut session);
         if s != 0 || session.is_null() {
@@ -172,6 +187,7 @@ impl Asr {
         };
 
         Ok(Self {
+            backend,
             run: sym!(b"transcribe_run", unsafe extern "C" fn(*mut c_void, *const f32, c_int, *const RunParams) -> c_int),
             run_init: sym!(b"transcribe_run_params_init", unsafe extern "C" fn(*mut RunParams)),
             full_text: sym!(b"transcribe_full_text", unsafe extern "C" fn(*mut c_void) -> *const c_char),
@@ -247,8 +263,11 @@ pub fn serve(runtime: &Path, model: &Path) {
     };
     // 预热：第一次推理要建 CUDA 图和缓存，放在就绪之前做掉。
     let warm: Vec<f32> = (0..16000).map(|i| ((i as f32) * 0.07).sin() * 0.001).collect();
-    let _ = asr.transcribe(&warm, Style::Clean as c_int);
-    say(&Reply { ready: true, ok: true, ms: t0.elapsed().as_millis() as u64, ..Default::default() });
+    if let Err(error) = asr.transcribe(&warm, Style::Clean as c_int) {
+        say(&Reply {error,..Default::default()});
+        return;
+    }
+    say(&Reply { backend: asr.backend.clone(), ready: true, ok: true, ms: t0.elapsed().as_millis() as u64, ..Default::default() });
 
     let mut input = std::io::stdin().lock();
     let mut pcm: Vec<f32> = Vec::new();
@@ -286,6 +305,7 @@ pub fn serve(runtime: &Path, model: &Path) {
             Ok(text) => Reply { ok: true, text, ms: t.elapsed().as_millis() as u64, ..Default::default() },
             Err(e) => Reply { error: e, ms: t.elapsed().as_millis() as u64, ..Default::default() },
         };
+        pcm.fill(0.0);
         reply.request = request;
         say(&reply);
     }
@@ -297,11 +317,22 @@ pub struct Engine {
     child: Child,
     stdin: ChildStdin,
     replies: Receiver<Reply>,
+    next: Option<&'static str>,
+    errors: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>> ,
+    failure: Option<String>,
     pub ready: bool,
 }
 
 impl Engine {
     pub fn spawn() -> Result<Self, String> {
+        match std::env::var("VALLEY_ASR_BACKEND") {
+            Ok(name) => Self::launch(&name,None),
+            Err(_) => Self::launch("cuda",Some("vulkan")),
+        }
+    }
+
+    fn launch(name:&str, next:Option<&'static str>) -> Result<Self,String> {
+        BACKEND.lock().unwrap().clear();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         #[cfg(test)]
         let exe = std::env::var_os("VALLEY_REPLAY_EXE").map(PathBuf::from).unwrap_or(exe);
@@ -312,7 +343,9 @@ impl Engine {
             .arg(&model)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .env("VALLEY_ASR_BACKEND",name)
+            .env("VK_LOADER_LAYERS_DISABLE","~implicit~")
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -322,6 +355,16 @@ impl Engine {
         let mut child = cmd.spawn().map_err(|e| format!("启动推理进程失败：{e}"))?;
         #[cfg(windows)]
         crate::win::kill_with_us(&child);
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let log = errors.clone();
+        let stderr = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let mut lines = log.lock().unwrap();
+                if lines.len()==32 {lines.pop_front();}
+                lines.push_back(String::from_utf8_lossy(&line).chars().take(1024).collect());
+            }
+        });
         let stdin = child.stdin.take().ok_or("推理进程没有 stdin")?;
         let stdout = child.stdout.take().ok_or("推理进程没有 stdout")?;
         let (tx, rx) = mpsc::channel();
@@ -340,44 +383,50 @@ impl Engine {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { child, stdin, replies: rx, ready: false })
+        Ok(Self { next,errors,failure:None,child, stdin, replies: rx, ready: false })
     }
 
     /// 非阻塞检查推理进程是否已发出就绪信号（避免录音期间一直以为模型没就绪而跳过分段）。
     pub fn poll_ready(&mut self) -> bool {
-        if self.ready {
-            return true;
-        }
-        while let Ok(r) = self.replies.try_recv() {
-            if r.ready {
-                self.ready = true;
-                return true;
-            }
-        }
-        false
+        self.wait_ready(Duration::ZERO).is_ok()
     }
 
-    /// 等推理进程装好模型。返回装载耗时。
     pub fn wait_ready(&mut self, timeout: Duration) -> Result<u64, String> {
-        if self.ready {
-            return Ok(0);
-        }
-        match self.replies.recv_timeout(timeout) {
-            Ok(r) if r.ready => {
-                self.ready = true;
-                Ok(r.ms)
+        let start = Instant::now();
+        while !self.ready {
+            if let Some(e) = &self.failure { return Err(e.clone()); }
+            let budget = match self.next {
+                Some("vulkan") => Duration::from_secs(20),
+                Some("cpu") => Duration::from_secs(50),
+                _ => timeout,
+            };
+            let error = match self.replies.recv_timeout(timeout.saturating_sub(start.elapsed()).min(budget)) {
+                Ok(r) if r.ready => {
+                    *BACKEND.lock().unwrap() = r.backend;
+                    self.ready = true;
+                    return Ok(r.ms)
+                }
+                Ok(r) => r.error,
+                Err(RecvTimeoutError::Timeout) if timeout.is_zero() => return Err("识别模型还在装载".into()),
+                Err(RecvTimeoutError::Timeout) => "识别模型加载超时".into(),
+                Err(_) => "推理进程退出了".into(),
+            };
+            if let Some(next) = self.next {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                *self = Self::launch(next,(next=="vulkan").then_some("cpu"))?;
+            } else {
+                self.failure = Some(format!("{} {}",error,self.errors.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")));
             }
-            Ok(r) => Err(if r.error.is_empty() { "推理进程没有就绪".into() } else { r.error }),
-            Err(RecvTimeoutError::Timeout) => Err("识别模型还在装载".into()),
-            Err(RecvTimeoutError::Disconnected) => Err("推理进程退出了".into()),
         }
+        Ok(0)
     }
 
     pub fn transcribe(&mut self, pcm: &[f32], style: Style, request: [u64; 2]) -> Result<(String, u64), String> {
-        if !self.alive() {
+        if self.failure.is_some() || (self.ready && !self.alive()) {
             *self = Self::spawn()?;
         }
-        self.wait_ready(Duration::from_secs(60))?;
+        self.wait_ready(Duration::from_secs(90))?;
         let mut head = [0u8; 21];
         head[0] = style as u8;
         head[1..5].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
@@ -403,7 +452,8 @@ impl Engine {
                 .and_then(|_| self.stdin.flush())
                 .map_err(|e| format!("推理进程写入失败：{e}"))?;
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let seconds = if backend().starts_with("cuda") {30} else {30 + (pcm.len() as u64 / 16000) * 3};
+        let deadline = Instant::now() + Duration::from_secs(seconds);
         loop {
             match self.replies.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(r) if r.request != request => continue,
@@ -414,6 +464,7 @@ impl Engine {
                     let _ = self.child.kill();
                     let _ = self.child.wait();
                     self.ready = false;
+                    self.failure=Some("识别进程已退出".into());
                     return Err(match err {
                         RecvTimeoutError::Timeout => "识别超时",
                         RecvTimeoutError::Disconnected => "识别进程已退出",

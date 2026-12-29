@@ -28,8 +28,8 @@ pub fn merge(old: &mut ScreenText, new: ScreenText) {
     *old = ScreenText { visible, ..new };
 }
 
-/// 深度润色带的屏幕字数上限。2026-12-15 A/B：带约 4800 字纠错明显变好（Tablet Studio 屏幕→Typeless 的屏幕读取、
-/// decision点mdcloud.exe→decisions.md、claude.exe），每次多约 2,100 token；1 万字要 4,400 token，钱翻倍。
+/// 深度润色带的屏幕字数上限。2026-12-15 A/B：带约 4800 字纠错明显变好（例如 decision点mdcloud.exe→
+/// decisions.md、claude.exe），每次多约 2,100 token；1 万字要 4,400 token，钱翻倍。
 pub const DEEP_SCREEN_MAX: usize = 6000;
 
 /// 拼给深度润色的屏幕文字：窗口标题、光标前后（最贴近这次口述）、窗口里看得见的字。

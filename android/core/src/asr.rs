@@ -298,7 +298,7 @@ impl Asr {
 
     /// 本地识别后端标识（写进历史 meta_json 的 asr_backend）。
     pub fn backend_kind(&self) -> &'static str {
-        if self.supports_vocabulary { "local_qwen3" } else { "local_sme2" }
+        if self.supports_vocabulary { "local_fast" } else { "local_sme2" }
     }
 
     /// 手机待机后模型对象还在，权重却可能已被换出。只在录音时预读，不锁页、不保活。

@@ -220,14 +220,14 @@ impl StageTimeouts {
         }
     }
 
-    fn retry(global: Duration) -> Self {
+    fn retry(global: Duration, chars: usize) -> Self {
         Self {
             resolve: Duration::from_millis(3000).min(global),
             connect: Duration::from_millis(4000).min(global),
             send: Duration::from_millis(3000).min(global),
-            recv_response: Duration::from_millis(8000).min(global),
+            recv_response: Duration::from_millis(if chars < 48 {3500} else {8000}).min(global),
             per_read: Duration::from_millis(6000).min(global),
-            first_content: Duration::from_millis(10_000).min(global),
+            first_content: Duration::from_millis(if chars < 48 {4500} else {10_000}).min(global),
             global,
         }
     }
@@ -527,6 +527,7 @@ fn warm_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::Agent::config_builder()
+            .max_idle_age(Duration::from_secs(25))
             .max_idle_connections(4)
             .max_idle_connections_per_host(2)
             .build()
@@ -686,8 +687,8 @@ fn send_with_retry_stages(
     }
 }
 
-fn send_with_retry(url: &str, key: &str, body: &serde_json::Value, timeout: Duration) -> Result<(serde_json::Value, SendMeta), (String, SendMeta)> {
-    send_with_retry_stages(url, key, body, StageTimeouts::first(timeout), StageTimeouts::retry(timeout))
+fn send_with_retry(chars: usize, url: &str, key: &str, body: &serde_json::Value, timeout: Duration) -> Result<(serde_json::Value, SendMeta), (String, SendMeta)> {
+    send_with_retry_stages(url, key, body, StageTimeouts::first(timeout), StageTimeouts::retry(timeout, chars))
 }
 
 fn fallback_text_with_punct(src: &str, polished: &str) -> String {
@@ -785,7 +786,7 @@ fn run_deep_inner(
         }],
     };
 
-    let (v, send_meta) = match send_with_retry(&url, &api.key, &body, timeout) {
+    let (v, send_meta) = match send_with_retry(chars, &url, &api.key, &body, timeout) {
         Ok(ok) => ok,
         Err((e, meta)) => return fail(format!("深度润色请求失败，已用原文：{e}"), meta),
     };
@@ -1317,7 +1318,7 @@ mod tests {
             first_content: Duration::from_millis(300),
             global: Duration::from_secs(12),
         };
-        let (got, meta) = super::send_with_retry_stages(&url, "", &body, first, super::StageTimeouts::retry(Duration::from_secs(12))).unwrap();
+        let (got, meta) = super::send_with_retry_stages(&url, "", &body, first, super::StageTimeouts::retry(Duration::from_secs(12), 50)).unwrap();
         assert_eq!(got["ok"], true);
         assert_eq!(meta.attempts, 2);
         assert!(!meta.first_err.is_empty());
@@ -1347,7 +1348,7 @@ mod tests {
             );
             let _ = sock.write_all(sse.as_bytes());
         });
-        let (got, meta) = super::send_with_retry(&url, "", &serde_json::json!({}), Duration::from_secs(5)).unwrap();
+        let (got, meta) = super::send_with_retry(50, &url, "", &serde_json::json!({}), Duration::from_secs(5)).unwrap();
         assert_eq!(meta.attempts, 1);
         assert_eq!(got["model"], "deepseek-flash");
         assert_eq!(got["choices"][0]["finish_reason"], "stop");
@@ -1382,7 +1383,7 @@ mod tests {
                 "data: [DONE]\n\n",
             ).as_bytes());
         });
-        let (got, meta) = super::send_with_retry(&url, "", &serde_json::json!({}), Duration::from_secs(5)).unwrap();
+        let (got, meta) = super::send_with_retry(50, &url, "", &serde_json::json!({}), Duration::from_secs(5)).unwrap();
         assert_eq!(meta.attempts, 2);
         assert!(meta.first_err.contains("end of file"), "first_err={}", meta.first_err);
         assert_eq!(got["choices"][0]["message"]["content"], "<output>完整句子。</output>");
@@ -1422,7 +1423,7 @@ mod tests {
             first_content: Duration::from_millis(200),
             global: Duration::from_secs(5),
         };
-        let (got2, meta2) = super::send_with_retry_stages(&url2, "", &serde_json::json!({}), tight, super::StageTimeouts::retry(Duration::from_secs(5))).unwrap();
+        let (got2, meta2) = super::send_with_retry_stages(&url2, "", &serde_json::json!({}), tight, super::StageTimeouts::retry(Duration::from_secs(5), 50)).unwrap();
         assert_eq!(meta2.attempts, 2);
         assert!(meta2.first_err.contains("first content timeout"), "first_err={}", meta2.first_err);
         assert_eq!(got2["choices"][0]["message"]["content"], "<output>重试成功。</output>");

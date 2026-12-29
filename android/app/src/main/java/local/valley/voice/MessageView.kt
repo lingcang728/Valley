@@ -15,6 +15,16 @@ object MessageView {
     private const val INK = 0xFFE8EDEC.toInt()
     private const val MUTED = 0xFF9FABB0.toInt()
 
+    fun retry(context: Context, again: () -> Unit, close: () -> Unit): View = padded(context,
+        LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            background = ground(context, 22f)
+            setPadding(context.px(16), context.px(6), context.px(8), context.px(6))
+            addView(text(context, "识别失败", 15f, INK))
+            addView(button(context, "重试", INK) { again() })
+            addView(button(context, "关闭", MUTED) { close() })
+        })
+
     fun line(context: Context, text: String): View = padded(
         context,
         text(context, text, 15f, INK).apply {

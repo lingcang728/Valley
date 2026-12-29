@@ -126,11 +126,20 @@ Assert-PlainPath $exe
 if (![IO.File]::Exists($exe)) { throw "Install Valley first or set -InstallDir. Missing $exe" }
 if ($ArchiveDir) { $ArchiveDir = Get-LocalFolder $ArchiveDir }
 if ($env:VALLEY_ASSETS) { Write-Warning 'VALLEY_ASSETS overrides the installed runtime. Check this setting before opening Valley.' }
+$crt = @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')
 $root = Join-Path $InstallDir 'runtime'
 foreach ($group in ($packages | Group-Object -Property { $_.Engine })) {
     $dest = Join-Path $root $group.Name
     Assert-PlainPath $dest
     if ($Check -or [IO.Directory]::Exists($dest)) {
+        foreach ($dll in $crt) {
+            $file = Join-Path $dest $dll
+            Assert-PlainPath $file
+            if (![IO.File]::Exists($file)) {
+                if ($Check) { throw "Missing $dll" }
+                [IO.File]::Copy((Join-Path $PSScriptRoot "vc143/$dll"), $file, $false)
+            }
+        }
         foreach ($p in $group.Group) {
             foreach ($name in $p.Required) {
                 $file = Join-Path $dest $name
@@ -148,6 +157,9 @@ foreach ($group in ($packages | Group-Object -Property { $_.Engine })) {
     [void](New-Item -ItemType Directory -Path $temp -ErrorAction Stop)
     try {
         [void][IO.Directory]::CreateDirectory($stage)
+        foreach ($dll in $crt) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot "vc143/$dll") -Destination $stage
+        }
         $i = 0
         foreach ($p in $group.Group) {
             $i++

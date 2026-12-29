@@ -29,13 +29,24 @@ function CapsuleApp() {
   const levelRef = useRef({ value: 0, at: -Infinity })
 
   useEffect(() => {
+    let since = 0
+    let heard = false
     const unlistenCapsule = listen<CapsulePayload>('capsule', ({ payload: next }) => {
+      since = performance.now()
+      heard = false
       if (next.state === 'listening') levelRef.current = { value: 0, at: -Infinity }
       if (next.typeless !== undefined) setTypeless(next.typeless)
       setPayload(next)
     })
     const unlistenTypeless = listen<boolean>('typeless', ({ payload: on }) => setTypeless(on))
     const unlistenLevel = listen<number>('level', ({ payload: v }) => {
+      if (!heard && v > 0) {
+        heard = true
+        setPayload(p => p.note === '检查麦克风静音' ? {...p, note: ''} : p)
+      } else if (!heard && performance.now() - since >= 2200) {
+        since = Infinity
+        setPayload(p => p.state === 'listening' && !p.note ? {...p, note: '检查麦克风静音'} : p)
+      }
       levelRef.current = { value: v, at: performance.now() }
       window.dispatchEvent(new Event('valley-level'))
     })
@@ -55,7 +66,7 @@ function CapsuleApp() {
     return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} level={levelRef} />
   }
   if (payload.state === 'ball') return null
-  if (payload.floating && (payload.state === 'error' || (payload.state === 'toast' && !payload.note.startsWith('undo\x1f')))) {
+  if (payload.note !== 'retry' && payload.floating && (payload.state === 'error' || (payload.state === 'toast' && !payload.note.startsWith('undo\x1f')))) {
     return (
       <div className="floating-note">
         <button
@@ -78,6 +89,7 @@ function CapsuleApp() {
       levelRef={levelRef}
       text={payload.text}
       note={payload.note}
+      onRetry={() => void invoke('capsule_retry',{id:payload.generation})}
       onCancel={() => void invoke('capsule_cancel')}
       onDone={() => void invoke('capsule_done')}
       onCopy={() => invoke<boolean>('capsule_copy', { id: payload.generation, text: payload.text }).catch(() => false)}

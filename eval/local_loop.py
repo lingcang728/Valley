@@ -73,7 +73,9 @@ def dictionary_terms() -> list[str]:
     global _TERM_CACHE
     if _TERM_CACHE is None:
         data = ROOT / "app" / "src" / "data"
-        terms = {e["term"] for e in json.loads((data / "typeless-dictionary.json").read_text(encoding="utf-8"))["entries"]}
+        # 个人词典原件只留在本机 eval/corpus/，不进 git；没有时只用内置别名。
+        personal = ROOT / "eval" / "corpus" / "typeless-dictionary.json"
+        terms = {e["term"] for e in json.loads(personal.read_text(encoding="utf-8"))["entries"]} if personal.exists() else set()
         terms |= {e["canonical"] for e in json.loads((data / "seed-aliases.json").read_text(encoding="utf-8"))["entries"]}
         _TERM_CACHE = sorted({t for t in terms if len(t.strip()) >= 2}, key=len, reverse=True)
     return _TERM_CACHE

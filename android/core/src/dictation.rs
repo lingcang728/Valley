@@ -182,6 +182,7 @@ pub struct Outcome {
     pub audio_ms: u64,
     pub asr_ms: u64,
     pub asr_wait_ms: u64,
+    pub polish_chunks: Vec<valley_text::polish::ChunkTrace>,
     pub polish_ms: u64,
     /// 若识别触发了冷装载，记录本次等待装载的毫秒数。
     pub load_ms: u64,
@@ -189,7 +190,7 @@ pub struct Outcome {
     pub asr_queue_ms: u64,
     /// 每一段推理耗时（毫秒）。
     pub piece_ms: Vec<u64>,
-    /// 识别后端：lan_pc / local_sme2 / local_qwen3。
+    /// 识别后端：lan_pc / local_sme2 / local_fast。
     pub asr_backend: String,
 }
 
@@ -271,6 +272,16 @@ impl Dictation {
     }
 
     /// 停麦后立刻提交尾段识别，让后台读屏收尾与最后一段识别并行，消除串行等待。
+    pub fn retry_copy(&self)->Option<Self>{
+        if self.pcm.is_empty() || self.pcm.len()>120*RATE as usize {return None}
+        Some(Self{
+            jobs:self.jobs.clone(),model_path:self.model_path.clone(),pcm:self.pcm.clone(),
+            screen:self.screen.clone(),screen_reads:self.screen_reads,screen_ms:self.screen_ms,
+            from:0,checked:0,parts:vec![],cancelled:Arc::default(),
+            released_at:None,stop_prefetch:Arc::default(),
+        })
+    }
+
     pub fn flush_tail(&mut self) {
         self.stop_prefetch.store(true, Ordering::Release);
         if self.released_at.is_none() {
@@ -370,7 +381,9 @@ impl Dictation {
             asr_backend,
             ..Default::default()
         };
-        if how.deep {
+        if let Some(expansion)=dict.snippet(&out.raw) {
+            out.text=expansion;
+        } else if how.deep {
             let api = DeepApi { base: how.base.clone(), key: how.key.clone(), model: how.model.clone() };
             if api.ready() {
                 let t = Instant::now();
@@ -383,6 +396,7 @@ impl Dictation {
                 set_work_stage(2);
                 let (polished, usage) = pipeline::deep_styled(&api, &faithful.text, &faithful.hits, &terms, &screen_text, how.style);
                 out.polish_ms = t.elapsed().as_millis() as u64;
+                out.polish_chunks = polished.chunks;
                 out.polished = !polished.used_fallback;
                 out.text = polished.text;
                 out.guard_reasons = polished.guard_reasons;
@@ -456,6 +470,28 @@ mod tests {
         d.push(&voice(2));
         let out = d.finish(&Dict::default(), &Finish { deep: true, ..Default::default() }).unwrap();
         assert!(out.text.contains("明天下午开会") && out.note.contains("Key"), "{out:?}");
+    }
+
+    #[test]
+    fn failed_audio_replays_and_expands_without_polish() {
+        let fail=Arc::new(AtomicBool::new(true));
+        let offline=fail.clone();
+        let mut d=Dictation::new(start(move |_,_| if offline.load(Ordering::SeqCst) {
+            Err("模拟失败".into())
+        } else {Ok("我的邮箱。".into())}));
+        d.push(&voice(2));
+        let mut retry=d.retry_copy().unwrap();
+        assert!(d.finish(&Dict::default(),&Finish::default()).is_err());
+        fail.store(false,Ordering::SeqCst);
+        let mut file=valley_text::dict::WordsFile::default();
+        valley_store::words::save_snippet(&mut file,None,vec!["我的邮箱".into()],"x\n  y".into(),"phone").unwrap();
+        retry.flush_tail();
+        let out=retry.finish(&Dict::from_words(&file),&Finish{deep:true,..Default::default()}).unwrap();
+        assert_eq!(out.text,"x\n  y");
+        assert!(out.note.is_empty() && out.polish_chunks.is_empty());
+        let mut long=Dictation::new(start(|_,_|Ok(String::new())));
+        long.pcm.resize(120*16000+1,0.0);
+        assert!(long.retry_copy().is_none());
     }
 
     #[test]

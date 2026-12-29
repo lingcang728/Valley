@@ -259,6 +259,19 @@ pub fn undo_correction(wrong: &str, right: &str) -> Result<WordsFile, String> {
     Ok(st.file.clone())
 }
 
+pub fn save_snippet(
+    id: Option<&str>,
+    triggers: Vec<String>,
+    expansion: String,
+) -> Result<WordsFile, String> {
+    let mut st = cell().write().unwrap();
+    st.ensure_loaded()?;
+    let mut next = st.file.clone();
+    let dirty = valley_store::words::save_snippet(&mut next, id, triggers, expansion, &device_id())?;
+    st.commit(next, &dirty)?;
+    Ok(st.file.clone())
+}
+
 pub fn save_context_group(
     id: Option<&str>,
     triggers: Vec<String>,
@@ -289,6 +302,7 @@ mod tests {
     fn seed_updates_reach_unified_words_dictionary() {
         let mut file = WordsFile {
             version: 1,
+            snippets:vec![],
             words: Vocab::builtin()
                 .entries
                 .into_iter()

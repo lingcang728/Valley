@@ -4,9 +4,14 @@ param([ValidateSet('release', 'debug')][string]$Config = 'release', [switch]$Ins
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $cache = 'G:\build_cache'
+if (!(Get-Command cmake -ErrorAction SilentlyContinue)) {
+    $vsCmake = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake"
+    $env:PATH = "$vsCmake\CMake\bin;$vsCmake\Ninja;$env:PATH"
+}
 $src = "$cache\transcribe.cpp-0.6.0"
 $out = "$cache\transcribe-android-sme2"
 $ndk = $env:ANDROID_NDK_HOME
+if (!$ndk) { $ndk = "$cache\android-sdk\ndk\28.2.13676358" }
 $llvm = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
 $libs = "$root\android\app\src\main\jniLibs\arm64-v8a"
 
@@ -15,6 +20,7 @@ function Run([string]$exe, [string[]]$argv) {
     if ($LASTEXITCODE -ne 0) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
+& "$PSScriptRoot\test-android.ps1"
 $names = 'ggml\src\libggml-base.so', 'ggml\src\libggml-cpu.so', 'ggml\src\libggml.so', 'src\libtranscribe.so'
 if (-not (Test-Path $src)) {
     Run git @('clone', '--depth', '1', '--branch', 'v0.6.0', 'https://github.com/handy-computer/transcribe.cpp.git', $src)

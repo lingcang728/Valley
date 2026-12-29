@@ -10,6 +10,7 @@ type Id = keyof typeof catalog
 type Source = 'huggingface' | 'modelscope'
 
 interface Status {
+  backend?: string
   weight: 'missing' | 'invalid' | 'different' | 'installed'
   path: string
   target: string
@@ -50,8 +51,8 @@ async function readStatus(force: boolean) {
     const next = await invoke<Status>('model_status', { id: 'asr' satisfies Id, force })
     if (my !== seq) return
     emit({ status: next, error: '', busy: false })
-    if (next.job.active) {
-      pollTimer = setTimeout(() => { void readStatus(false) }, 400)
+    if (next.job.active || (!next.backend && (next.weight === 'installed' || next.weight === 'different') && seq < 90)) {
+      pollTimer = setTimeout(() => { void readStatus(false) }, next.job.active ? 400 : 1100)
     }
   } catch (e) {
     if (my === seq) emit({ error: String(e), busy: false })
@@ -135,7 +136,7 @@ export function ModelRow({ label, help }: { label: string; help?: string }) {
           </>
         ) : installed ? (
           <>
-            <span className="text-body text-ink-2">{catalog.asr.name}</span>
+            <span className="text-body text-ink-2">{catalog.asr.name}{status?.backend?.startsWith('vulkan') ? ' · Vulkan 加速' : status?.backend?.startsWith('cpu') ? ' · CPU 模式' : ''}</span>
             <span className="inline-flex items-center text-brand-strong" title="已下载" aria-label="已下载">
               <HugeiconsIcon icon={CheckmarkCircle02Icon} size={18} />
             </span>

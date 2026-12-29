@@ -17,7 +17,8 @@ import { toast } from '@/components/Toast'
 import { isTauri } from '@/lib/config'
 import { ActionButton, Empty, Help, Tag, TextInput } from './ui'
 
-type DictTab = 'mine' | 'context' | 'ignored'
+interface Snippet {id: string; triggers: string[]; expansion: string; deleted: boolean}
+type DictTab = 'snippet' | 'mine' | 'context' | 'ignored'
 type WordState = 'active' | 'review' | 'ignored'
 
 interface WordEntry {
@@ -54,6 +55,7 @@ interface SyncSuggestion {
 interface WordsFile {
   version: number
   words: WordEntry[]
+  snippets?: Snippet[]
   contexts: SyncContextGroup[]
   suggestions: SyncSuggestion[]
 }
@@ -91,6 +93,7 @@ export function DictionaryPage() {
   const [pendingOpen, setPendingOpen] = useState(true)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [snippet, editSnippet] = useState<{item: Partial<Snippet>; origin: HTMLElement; triggerText: string} | null>(null)
   const [ctxEdit, setCtxEdit] = useState<{ group: SyncContextGroup | null; origin: HTMLElement | null } | null>(null)
   const addBtnRef = useRef<HTMLButtonElement | null>(null)
   const ctxBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -144,6 +147,7 @@ export function DictionaryPage() {
     () => [
       { value: 'mine', label: `我的词库 ${mineRows.length}`, short: `词库 ${mineRows.length}` },
       { value: 'context', label: `语境提示组 ${liveContexts.length}`, short: `语境 ${liveContexts.length}` },
+      { value: 'snippet', label: '快捷短语', short: '短语' },
       { value: 'ignored', label: `已忽略 ${ignoredRows.length}`, short: `忽略 ${ignoredRows.length}` },
     ],
     [mineRows.length, liveContexts.length, ignoredRows.length],
@@ -246,7 +250,9 @@ export function DictionaryPage() {
             value={query}
             onValueChange={setQuery}
           />
-          {tab === 'context' ? (
+          {tab === 'snippet' ? (
+            <ActionButton tone="primary" onClick={e=>editSnippet({item:{},origin:e.currentTarget,triggerText:''})}>新增短语</ActionButton>
+          ) : tab === 'context' ? (
             <ActionButton
               ref={ctxBtnRef}
               tone="primary"
@@ -411,6 +417,29 @@ export function DictionaryPage() {
         )
       )}
 
+      {tab === 'snippet' && <div className="space-y-3">
+        {(file.snippets ?? []).filter(s=>!s.deleted && [...s.triggers,s.expansion].some(v=>v.toLowerCase().includes(needle))).map(s=>
+          <div key={s.id} className="card flex items-center gap-3 p-4">
+            <div className="min-w-0 flex-1"><strong>{s.triggers.join('、')}</strong><p className="truncate">{s.expansion}</p></div>
+            <ActionButton onClick={e=>editSnippet({item:s,origin:e.currentTarget,triggerText:s.triggers.join('、')})}>编辑</ActionButton>
+            <ActionButton onClick={()=>void callWords('save_snippet',{id:s.id,triggers:[],expansion:''},'已删除快捷短语')}>删除</ActionButton>
+          </div>)}
+        {!file.snippets?.some(s=>!s.deleted) && <Empty>点「新增短语」设置整句口令</Empty>}
+      </div>}
+      {snippet && <ModalDialog labelledby="snippet-title" origin={snippet.origin} maxWidth={520} onClose={()=>editSnippet(null)}>
+        <form className="space-y-4 p-2" onSubmit={async e=>{
+          e.preventDefault()
+          const fields=new FormData(e.currentTarget)
+          const triggers=splitList(snippet.triggerText)
+          const expansion=String(fields.get('expansion'))
+          if (triggers.length && expansion.trim() && await callWords('save_snippet',{id:snippet.item.id??null,triggers,expansion},'快捷短语已生效')) editSnippet(null)
+        }}>
+          <h3 id="snippet-title" className="text-section font-semibold">快捷短语</h3>
+          <TextInput name="triggers" aria-label="整句口令" placeholder="整句口令，用顿号分隔" value={snippet.triggerText} onValueChange={triggerText=>editSnippet({...snippet,triggerText})} required />
+          <textarea className="well w-full resize-y p-3 text-body" required rows={6} name="expansion" placeholder="展开正文" defaultValue={snippet.item.expansion}/>
+          <div className="flex justify-end gap-2"><ActionButton type="button" onClick={()=>editSnippet(null)}>取消</ActionButton><ActionButton type="submit" tone="primary">保存</ActionButton></div>
+        </form>
+      </ModalDialog>}
       {/* 视角 2：语境提示组 */}
       {tab === 'context' && (
         <div className="space-y-2.5">

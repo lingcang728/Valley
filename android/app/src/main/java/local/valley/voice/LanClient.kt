@@ -230,7 +230,7 @@ object LanClient {
                 try {
                     val input = DataInputStream(socket.inputStream.buffered())
                     val output = DataOutputStream(socket.outputStream.buffered())
-                    val bytes = """{"peer":"$credential","op":"asr"}""".encodeToByteArray()
+                    val bytes = """{"peer":"$credential","op":"probe"}""".encodeToByteArray()
                     output.writeInt(bytes.size)
                     output.write(bytes)
                     output.flush()
@@ -257,6 +257,8 @@ object LanClient {
         connectTimeoutMs: Int = 180,
         readTimeoutMs: Int = 2500,
     ): AsrReply {
+        val started = System.nanoTime()
+        fun elapsed() = (System.nanoTime() - started) / 1_000_000
         val tls = runCatching { pinnedTls(pin) }.getOrElse {
             return AsrReply(ok = false, reason = "pin")
         }
@@ -265,16 +267,21 @@ object LanClient {
             if (runCatching { raw.connect(InetSocketAddress(host, port), connectTimeoutMs) }.isFailure) {
                 return AsrReply(ok = false, reason = "offline")
             }
-            raw.soTimeout = readTimeoutMs
+            val connected = elapsed()
+            // 握手和认证不等待模型推理。只有送完音频后才启用完整识别超时。
+            val helloTimeout = minOf(readTimeoutMs, 700)
+            raw.soTimeout = helloTimeout
             raw.tcpNoDelay = true
             val ssl = try {
                 (tls.socketFactory.createSocket(raw, host.hostAddress, port, true) as SSLSocket).apply {
                     enabledProtocols = arrayOf("TLSv1.3")
+                    soTimeout = helloTimeout
                     startHandshake()
                 }
             } catch (e: Exception) {
                 return AsrReply(ok = false, reason = if (hasCertificateFailure(e)) "pin" else "offline")
             }
+            val handshake = elapsed()
             ssl.use { socket ->
                 try {
                     val input = DataInputStream(socket.inputStream.buffered())
@@ -293,6 +300,7 @@ object LanClient {
                     }
                     sendFrame("""{"peer":"$credential","op":"asr"}""")
                     val welcome = readFrame()
+                    val accepted = elapsed()
                     if (!welcome.optBoolean("ok")) {
                         return AsrReply(ok = false, reason = welcome.optString("reason").ifEmpty { "unpaired" })
                     }
@@ -305,7 +313,12 @@ object LanClient {
                     }
                     output.write(bytes)
                     output.flush()
+                    val sent = elapsed()
+                    socket.soTimeout = readTimeoutMs
                     val reply = readFrame()
+                    android.util.Log.i("Valley", "LAN_ASR connect=$connected tls=" + (handshake-connected) +
+                        " hello=" + (accepted-handshake) + " upload=" + (sent-accepted) +
+                        " response=" + (elapsed()-sent) + " server=" + reply.optLong("ms"))
                     if (!reply.optBoolean("ok")) {
                         return AsrReply(ok = false, reason = reply.optString("reason"))
                     }

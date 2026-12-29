@@ -43,9 +43,8 @@
 | `AGENTS.md` | 本文 | 用户同意后改 |
 | `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例）；`src-tauri/valley-store/` 是跨端共享数据层（`history.sqlite3`、统计查询、`words.json` 与局域网直连同步，不依赖 Tauri / Windows / 全局单例） | 正常开发 |
 | `android/` | 安卓端原生 View 应用与 Rust JNI 核心（`android/core/`），复用 `valley-text` 与 `valley-store`，本地跑 Cohere Transcribe 2.0 | 正常开发 |
-| `sync/` | 原 Cloudflare Worker + D1 云同步后端（`valley.lingcang.page`），2026-12-25 起客户端已改纯局域网直连并停用云同步 | 暂留不动，待直连稳定后决定 |
 | `app/src/components/` | `AlightIcons.tsx`（Alight 图标桥）与 `Toast.tsx`（轻量通知）；原 `liquid-glass/` 已于 2026-12-23 删除改用 `@alightjs/core` + `@alightjs/react` | 正常开发 |
-| `app/src/data/typeless-dictionary.json` | 旧词典原件 | 不改；生效词典在数据目录的 `words.json`（`%APPDATA%\local.valley.voice\`，改后免重启热生效）；同目录的 `seed-aliases.json` 只是新装时的默认值 |
+| `app/src/data/seed-aliases.json` | 新装时的默认别名和语境词组 | 生效词典在数据目录的 `words.json`（`%APPDATA%\local.valley.voice\`，改后免重启热生效）。仓库公开，个人词典原件、听写历史和使用统计只放本机 `eval/corpus/`，不进 git |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
 | `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/corpus/` 是本人语料和 bench_ls200（2026-12-15 从 `G:\ValleyCorpus` 搬来，不进 git），`eval/results/` 是结果 | 脚本可改，数据不删 |
 | `icons/` | 品牌图标 PNG（深色、浅色、多尺寸）。程序实际用的在 `app/public/` 和 `app/src-tauri/icons/` | 换图标时三处一起换 |

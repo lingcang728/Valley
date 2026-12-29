@@ -58,10 +58,12 @@ class DictionaryTab(
     private data class WordPage(
         val words: List<WordItem>,
         val contexts: List<ContextItem>,
+        val snippets: List<ContextItem>,
         val suggestions: List<SuggestionItem>,
     )
 
     private var allWords: List<WordItem> = emptyList()
+    private var snippets: List<ContextItem> = emptyList()
     private var allContexts: List<ContextItem> = emptyList()
     private var allSuggestions: List<SuggestionItem> = emptyList()
     private var filteredWords: List<WordItem> = emptyList()
@@ -71,7 +73,7 @@ class DictionaryTab(
     private lateinit var statusBanner: TextView
     private lateinit var pendingBox: LinearLayout
     private lateinit var addWordBtn: TextView
-    private val sectionTabViews = ArrayList<TextView>()
+    private lateinit var sections: Segment
     private lateinit var emptyLabel: TextView
     private lateinit var recycler: RecyclerView
     private val adapter = DictAdapter()
@@ -118,7 +120,7 @@ class DictionaryTab(
             addView(UiKit.pageTitle(activity, "词典"))
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             addWordBtn = UiKit.pill(activity, "添加", primary = true) {
-                if (sectionIdx == 1) openContextEditor(null) else openWordEditor(null)
+                if (sectionIdx == 3) openSnippet(null) else if (sectionIdx == 1) openContextEditor(null) else openWordEditor(null)
             }.apply {
                 val icon = activity.getDrawable(R.drawable.ic_plus)!!.mutate().apply {
                     setBounds(0, 0, activity.px(16), activity.px(16))
@@ -138,26 +140,12 @@ class DictionaryTab(
         }
         topBar.addView(searchBar.view, UiKit.wide(activity, top = 8))
 
-        val sectionRow = UiKit.row(activity).apply { setPadding(0, activity.px(8), 0, 0) }
-        repeat(3) { idx ->
-            val tab = UiKit.label(activity, "", UiKit.FS_META, R.color.muted, bold = true).apply {
-                gravity = Gravity.CENTER
-                minHeight = activity.px(32)
-                includeFontPadding = false
-                maxLines = 1
-                setPadding(activity.px(4), 0, activity.px(4), 0)
-                UiKit.pressFeedback(this)
-                setOnClickListener {
-                    sectionIdx = idx
-                    applyFilter()
-                }
-            }
-            sectionTabViews.add(tab)
-            sectionRow.addView(tab, LinearLayout.LayoutParams(0, activity.px(32), 1f).apply {
-                if (idx > 0) marginStart = activity.px(6)
-            })
+        sections = Segment(activity, listOf("词库", "场景提示", "已忽略", "快捷短语"), sectionIdx, compact = true) { idx ->
+            sectionIdx = idx
+            applyFilter()
         }
-        topBar.addView(sectionRow)
+        topBar.addView(sections, UiKit.wide(activity).apply { topMargin = activity.px(8) })
+
 
         statusBanner = UiKit.label(activity, "", UiKit.FS_META, R.color.danger).apply {
             setPadding(activity.px(4), activity.px(6), activity.px(4), 0)
@@ -208,6 +196,7 @@ class DictionaryTab(
                 statusBanner.visibility = View.GONE
                 allWords = data.words
                 allContexts = data.contexts
+                snippets = data.snippets
                 allSuggestions = data.suggestions
                 renderPending()
                 applyFilter()
@@ -266,7 +255,14 @@ class DictionaryTab(
                 ),
             )
         }
-        return WordPage(words, contexts, suggestions)
+        val items = obj.optJSONArray("snippets") ?: JSONArray()
+        val snippets = (0 until items.length()).mapNotNull { i ->
+            val item = items.getJSONObject(i)
+            if (item.optBoolean("deleted")) return@mapNotNull null
+            val tr = item.getJSONArray("triggers")
+            ContextItem(item.getString("id"), List(tr.length()) { tr.getString(it) }, listOf(item.getString("expansion")))
+        }
+        return WordPage(words, contexts, snippets, suggestions)
     }
 
     private fun renderPending() {
@@ -350,18 +346,20 @@ class DictionaryTab(
         filteredWords = sourceWords.filter { w ->
             q.isEmpty() || w.canonical.lowercase().contains(q) || w.aliases.any { it.lowercase().contains(q) }
         }
-        filteredContexts = allContexts.filter { c ->
+        filteredContexts = (if (sectionIdx == 3) snippets else allContexts).filter { c ->
             q.isEmpty() || c.triggers.any { it.lowercase().contains(q) } || c.terms.any { it.lowercase().contains(q) }
         }
-        val visibleCount = if (sectionIdx == 1) filteredContexts.size else filteredWords.size
+        val visibleCount = if (sectionIdx == 1 || sectionIdx == 3) filteredContexts.size else filteredWords.size
         val hasPending = sectionIdx == 0 && pendingBox.visibility == View.VISIBLE
         searchBar.input.hint = when (sectionIdx) {
+            3 -> "搜索快捷短语"
             1 -> "搜索场景或参考词"
             2 -> "搜索已忽略词条"
             else -> "搜索词条或易错写法"
         }
         emptyLabel.text = when {
             q.isNotEmpty() -> "没有匹配的内容"
+            sectionIdx == 3 -> "还没有快捷短语，点右上角添加"
             sectionIdx == 1 -> "还没有场景提示组，点右上角添加"
             sectionIdx == 2 -> "没有已忽略的词条"
             else -> "还没有常用词，点右上角添加"
@@ -374,24 +372,8 @@ class DictionaryTab(
     }
 
     private fun updateSectionTabs() {
-        val labels = listOf(
-            "我的词库 ${allWords.count { it.state == "active" }}",
-            "场景提示 ${allContexts.size}",
-            "已忽略 ${allWords.count { it.state == "ignored" }}",
-        )
-        sectionTabViews.forEachIndexed { idx, tab ->
-            val on = idx == sectionIdx
-            tab.text = labels[idx]
-            tab.setTextColor(activity.getColor(if (on) R.color.ink else R.color.muted))
-            tab.typeface = UiKit.weight(if (on) 600 else 500)
-            tab.background = UiKit.ripple(
-                activity,
-                if (on && AlightGlass.isDark(activity)) R.color.accent_soft else if (on) R.color.thumb else null,
-                radiusDp = AlightGlass.PILL_RADIUS_DP,
-                stroke = on,
-            )
-        }
-        addWordBtn.text = if (sectionIdx == 1) "添加场景" else "添加词条"
+        if (sections.selectedIndex() != sectionIdx) sections.setSelectedIndex(sectionIdx, true)
+        addWordBtn.text = if (sectionIdx == 3) "添加短语" else if (sectionIdx == 1) "添加场景" else "添加词条"
         addWordBtn.visibility = if (sectionIdx == 2) View.GONE else View.VISIBLE
     }
     private fun mutate(op: () -> String, onDone: (error: String) -> Unit) {
@@ -599,6 +581,32 @@ class DictionaryTab(
         }.show()
     }
 
+    private fun openSnippet(existing: ContextItem?) {
+        BottomSheet(activity, "快捷短语") { sheet, body ->
+            val editor = Editor(sheet, body)
+            val triggers = Tokens(body, "整句口令", "例如 我的邮箱", existing?.triggers.orEmpty()) { editor.error() }
+            val original = existing?.terms?.firstOrNull().orEmpty()
+            val text = UiKit.editorInput(activity, "展开正文", original).apply {
+                setSingleLine(false)
+                minLines = 4
+                gravity = Gravity.TOP
+            }
+            body.addView(text, UiKit.wide(activity))
+            editor.save.setOnClickListener {
+                val tr = triggers.result()
+                val value = text.text.toString()
+                if (tr.isEmpty() || value.isBlank()) editor.error("请填写整句口令和正文")
+                else editor.submit { Core.saveSnippet(existing?.id.orEmpty(), JSONArray(tr).toString(), value) }
+            }
+            editor.finish(
+                focus = if (existing == null) triggers.input else null,
+                dirty = { triggers.result() != existing?.triggers.orEmpty() || text.text.toString() != original },
+                deleteMessage = existing?.let { "将从所有设备删除这条快捷短语。" },
+                delete = existing?.let { { Core.saveSnippet(it.id, "[]", "") } },
+            )
+        }.show()
+    }
+
     private fun openContextEditor(existing: ContextItem?) {
         BottomSheet(activity, if (existing == null) "添加场景" else "编辑场景") { sheet, body ->
             val editor = Editor(sheet, body)
@@ -648,13 +656,13 @@ class DictionaryTab(
 
     private inner class DictAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         private fun pendingOffset(): Int = if (sectionIdx == 0 && pendingBox.visibility == View.VISIBLE) 1 else 0
-        private fun contentCount(): Int = if (sectionIdx == 1) filteredContexts.size else filteredWords.size
+        private fun contentCount(): Int = if (sectionIdx == 1 || sectionIdx == 3) filteredContexts.size else filteredWords.size
 
         override fun getItemCount(): Int = pendingOffset() + contentCount()
 
         override fun getItemViewType(position: Int): Int = when {
             pendingOffset() == 1 && position == 0 -> 0
-            sectionIdx == 1 -> 2
+            sectionIdx == 1 || sectionIdx == 3 -> 2
             else -> 1
         }
 
@@ -707,9 +715,9 @@ class DictionaryTab(
                 is PendingVH -> Unit
                 is ContextVH -> {
                     val context = filteredContexts[position - pendingOffset()]
-                    vh.title.text = "提到：${context.triggers.joinToString("、")}"
-                    vh.terms.text = "参考：${context.terms.joinToString("、")}"
-                    vh.itemView.setOnClickListener { openContextEditor(context) }
+                    vh.title.text = if (sectionIdx == 3) context.triggers.joinToString("、") else "提到：${context.triggers.joinToString("、")}"
+                    vh.terms.text = if (sectionIdx == 3) context.terms.firstOrNull() else "参考：${context.terms.joinToString("、")}"
+                    vh.itemView.setOnClickListener { if (sectionIdx == 3) openSnippet(context) else openContextEditor(context) }
                 }
                 is WordVH -> {
                     val w = filteredWords[position - pendingOffset()]

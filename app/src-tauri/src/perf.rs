@@ -68,13 +68,13 @@ fn hot_paths() {
         }
     }
     let source: serde_json::Value =
-        serde_json::from_str(include_str!("../../src/data/typeless-dictionary.json")).unwrap();
+        serde_json::from_str(include_str!("../../src/data/seed-aliases.json")).unwrap();
     let entries: Vec<_> = source["entries"]
         .as_array()
         .unwrap()
         .iter()
         .map(|e| dict::AliasEntry {
-            canonical: e["term"].as_str().unwrap().to_string(),
+            canonical: e["canonical"].as_str().unwrap().to_string(),
             aliases: Vec::new(),
         })
         .collect();

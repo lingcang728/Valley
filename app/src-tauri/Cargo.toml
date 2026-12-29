@@ -27,7 +27,6 @@ ureq = { version = "3", features = ["json"] }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 unicode-normalization = "0.1"
-pinyin = "0.10"
 valley-text = { path = "valley-text" }
 valley-store = { path = "valley-store" }
 getrandom = "0.3"
@@ -37,17 +36,16 @@ socket2 = "0.6"
 qrcode = { version = "0.14", default-features = false }
 png = "0.18"
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
-rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 subtle = "2.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography"] }
 windows-core = "0.61"
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
-    "Win32_Security",
+    "Win32_Security", "Win32_Security_Cryptography",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
