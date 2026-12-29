@@ -4502,7 +4502,7 @@ dependencies = [
 
 [[package]]
 name = "valley"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",

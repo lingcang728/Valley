@@ -224,10 +224,21 @@ fn cell() -> &'static RwLock<Config> {
     CURRENT.get_or_init(|| RwLock::new(Config::default()))
 }
 
+/// 全新安装（没有 config.json）默认不和 Typeless 协同；已有设置沿用原来的默认值。
+fn load(dir: &std::path::Path) -> Config {
+    match std::fs::read(dir.join("config.json")) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Config { typeless_mode: Some(TypelessMode::Off), ..Config::default() }
+        }
+        Err(_) => Config::default(),
+    }
+}
+
 /// 程序启动时调用一次：记住数据目录，读出已有设置。
 pub fn init(dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
-    let mut c = std::fs::read(dir.join("config.json")).ok().and_then(|b| serde_json::from_slice::<Config>(&b).ok()).unwrap_or_default();
+    let mut c = load(&dir);
     c.normalize();
     let _ = DIR.set(dir);
     *cell().write().unwrap() = c;
@@ -307,7 +318,8 @@ pub fn identity() -> (String, String) {
 }
 
 /// 山谷要用的外部文件（识别运行库和模型）所在的 runtime 目录。
-/// 顺序：环境变量 VALLEY_ASSETS → 程序旁边的 runtime（正式版 app/release/runtime 是指向项目 runtime 的链接）→ 编译时的项目目录。
+/// 顺序：环境变量 VALLEY_ASSETS → 程序旁边的 runtime（正式版 app/release/runtime 是指向项目 runtime 的链接）→ 编译时的项目目录（只在那里真有引擎时用）。
+/// 别人电脑上没有编译时的目录，这时返回程序旁边的 runtime，点「下载」就把引擎装到那里。
 /// 这样项目文件夹改名或移动后，正式版照样找得到模型。
 pub fn assets_root() -> PathBuf {
     if let Some(p) = std::env::var_os("VALLEY_ASSETS") {
@@ -315,12 +327,16 @@ pub fn assets_root() -> PathBuf {
         let p = PathBuf::from(p);
         return if p.ends_with("transcribe.cpp") { p.parent().map(PathBuf::from).unwrap_or(p) } else { p };
     }
-    if let Some(beside) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("runtime"))) {
-        if beside.join("transcribe.cpp").is_dir() {
-            return beside;
-        }
+    let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("runtime");
+    match std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("runtime"))) {
+        Some(beside) => pick_runtime(beside, project),
+        None => project,
     }
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("runtime")
+}
+
+fn pick_runtime(beside: PathBuf, project: PathBuf) -> PathBuf {
+    let has_engine = |p: &PathBuf| p.join("transcribe.cpp").is_dir();
+    if !has_engine(&beside) && has_engine(&project) { project } else { beside }
 }
 
 #[cfg(test)]
@@ -357,6 +373,29 @@ mod tests {
         c.normalize();
         assert!(c.typeless && c.sync_typeless);
         assert_eq!(c.typeless_mode(), TypelessMode::Both);
+    }
+
+    #[test]
+    fn installed_copy_never_falls_back_to_a_missing_build_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (beside, project) = (dir.path().join("app/runtime"), dir.path().join("src/runtime"));
+        assert_eq!(super::pick_runtime(beside.clone(), project.clone()), beside);
+        std::fs::create_dir_all(project.join("transcribe.cpp")).unwrap();
+        assert_eq!(super::pick_runtime(beside.clone(), project.clone()), project);
+        std::fs::create_dir_all(beside.join("transcribe.cpp")).unwrap();
+        assert_eq!(super::pick_runtime(beside.clone(), project), beside);
+    }
+
+    #[test]
+    fn fresh_install_leaves_typeless_alone_but_old_config_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = super::load(dir.path());
+        c.normalize();
+        assert!(!c.typeless && !c.sync_typeless);
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        let mut c = super::load(dir.path());
+        c.normalize();
+        assert!(c.typeless);
     }
 
     #[test]

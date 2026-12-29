@@ -368,7 +368,7 @@ pub(crate) async fn install_engine(window: tauri::WebviewWindow) -> Result<(), S
         let powershell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("无法定位 Windows")?)
             .join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let status = std::process::Command::new(powershell)
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"])
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(script).arg("-Download").arg("-InstallDir").arg(dir)
             .creation_flags(0x08000000)
             .status().map_err(|_| "无法启动 Windows PowerShell")?;

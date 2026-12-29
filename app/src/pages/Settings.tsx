@@ -374,7 +374,7 @@ function CoverSummary({
       </div>
       <div className="h-px bg-line" />
       <div className="flex items-center justify-between text-meta text-muted">
-        <span>版本 <strong className="font-medium text-ink tabular-nums">{info ? info.version : '0.1.0-preview.2'}</strong></span>
+        <span>版本 <strong className="font-medium text-ink tabular-nums">{info ? info.version : '0.1.0-preview.3'}</strong></span>
         <span>本机 · 仅整理联网</span>
       </div>
     </div>
@@ -1280,7 +1280,7 @@ function SystemBody({
     <div>
       <Row label="版本">
         <span className="text-body text-ink-2 tabular-nums">
-          {info ? info.version : '0.1.0-preview.2'}
+          {info ? info.version : '0.1.0-preview.3'}
         </span>
       </Row>
       <Row label="开机自启动" help="登录 Windows 后山谷自动在托盘里启动，不弹窗口。">

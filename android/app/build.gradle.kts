@@ -11,8 +11,8 @@ android {
         // 往别的应用里写字用的 AccessibilityService.InputMethod 从 Android 13 才有。
         minSdk = 33
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.4.6"
+        versionCode = 11
+        versionName = "0.4.7"
         ndk { abiFilters += "arm64-v8a" }
     }
 
