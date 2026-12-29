@@ -19,7 +19,7 @@
 </div>
 
 > [!NOTE]
-> 山谷还在预览阶段，暂时没有安装包，需要从源码构建。它是个人独立项目，与 Cohere、DeepSeek 均无隶属关系。
+> 山谷还在预览阶段。Windows 可以下载 [12 月 19 日的预览安装包](https://github.com/lingcang728/Valley/releases/tag/v0.1.0-preview.2)，它比当前源码旧；想用最新功能或 Android 版，需要从源码构建。它是个人独立项目，与 Cohere、DeepSeek 均无隶属关系。
 
 <p align="center">
   <img src="docs/assets/readme/capsule.png" width="100%" alt="胶囊预览：录音、整理和结果提示的六种状态"><br>
@@ -63,7 +63,9 @@
 
 ### Windows
 
-需要 64 位 Windows、[Rust](https://rustup.rs/)、Node.js 22.6 以上、[pnpm](https://pnpm.io/) 和 Visual Studio C++ 生成工具。有 NVIDIA 显卡时识别最快，默认模型约占 1.7 GB 显存。
+预览安装包支持 64 位 Windows 10 / 11，需要支持 CUDA 12 的 NVIDIA 显卡。安装包没有签名，Windows 可能会弹出提醒。
+
+从源码构建需要 64 位 Windows、[Rust](https://rustup.rs/)、Node.js 22.6 以上、[pnpm](https://pnpm.io/) 和 Visual Studio C++ 生成工具。有 NVIDIA 显卡时识别最快，默认模型约占 1.7 GB 显存。
 
 ```powershell
 git clone https://github.com/lingcang728/Valley.git
