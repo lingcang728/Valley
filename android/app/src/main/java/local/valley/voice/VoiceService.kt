@@ -1,5 +1,6 @@
 package local.valley.voice
 
+import android.app.KeyguardManager
 import android.app.Service
 import android.content.Intent
 import android.os.Bundle
@@ -8,6 +9,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.PowerManager
 import android.os.SystemClock
 import org.json.JSONObject
 import kotlin.concurrent.thread
@@ -70,11 +72,13 @@ class VoiceService : Service() {
             main.removeCallbacks(level)
             if (phase == Dictation.Phase.RECORDING) main.post(level)
             BallService.current?.settleSoon()
+            if (phase == Dictation.Phase.RECORDING) heardAt = SystemClock.elapsedRealtime()
         }
 
         override fun deliver(out: Outcome, at: Dictation.Stamp) {
             Dictation.timing(out, at, "keyboard")
             if (job != TYPE) return follow(out.text)
+            if (!keyboardShown) BallService.current?.say("写好了，回到输入框就能插入")
             send(TEXT) { putString("text", out.text) }
             if (out.note.isNotEmpty()) say(out.note)
         }
@@ -139,12 +143,41 @@ class VoiceService : Service() {
         override fun run() {
             if (dictation.phase != Dictation.Phase.RECORDING) return
             send(LEVEL, (dictation.meter * 1000).toInt())
+            if (!keyboardShown && forgotten()) return dictation.finish(null)
             main.postDelayed(this, 33)
         }
     }
 
+    /** 键盘不在屏幕上时最近一次听到说话。 */
+    private var heardAt = 0L
+    private var checked = 0L
+
+    /** 键盘收起后录音不停，但不能一直忘在那里：锁屏、熄屏，或者一分钟没人说话，就当说完了。 */
+    private fun forgotten(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (dictation.level > 0.3f) heardAt = now
+        if (now - heardAt > 60_000) return true
+        if (now - checked < 500) return false
+        checked = now
+        return !getSystemService(PowerManager::class.java).isInteractive || getSystemService(KeyguardManager::class.java).isKeyguardLocked
+    }
+
+    /** 键盘收起时录音的样子和按钮都交给悬浮球。 */
+    fun tapped() {
+        if (dictation.phase != Dictation.Phase.RECORDING) return
+        job = TYPE
+        dictation.finish(null)
+    }
+
+    fun dropped(): Boolean {
+        turn++
+        job = TYPE
+        return dictation.cancel().also { release() }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        current = this
         store = Store(this)
         dictation = Dictation(this, store, ui)
         learner = LearnWatcher(this, store, 5 * 60_000L, { seen }) { text, back ->
@@ -168,6 +201,7 @@ class VoiceService : Service() {
     }
 
     override fun onDestroy() {
+        if (current === this) current = null
         main.removeCallbacksAndMessages(null)
         learner.stop()
         shown(false)
@@ -195,6 +229,9 @@ class VoiceService : Service() {
                 shown(false)
                 main.removeCallbacks(preload)
                 dictation.unprime()
+                heardAt = SystemClock.elapsedRealtime()
+                // 悬浮球没开就没有地方能看到、能结束，只好就此说完。
+                if (dictation.phase == Dictation.Phase.RECORDING && BallService.current == null) tapped()
                 if (Dictation.active == null) Core.ensureRest(this)
             }
             START -> {
@@ -274,6 +311,10 @@ class VoiceService : Service() {
     }
 
     companion object {
+        /** 悬浮球和它在同一个进程，键盘不在时从这里接手。 */
+        @Volatile var current: VoiceService? = null
+            private set
+
         /** 山谷键盘正显示在屏幕上：它自己有语音键，悬浮球让开。 */
         @Volatile var keyboardShown = false
             private set

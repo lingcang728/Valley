@@ -23,18 +23,6 @@ object Parts {
     fun ground(context: Context, radiusDp: Int, tone: Key.Tone = Key.Tone.FUNCTION) =
         LayerDrawable(arrayOf(Glass(context).plate(radiusDp, tone), UiKit.ripple(context, radiusDp = radiusDp)))
 
-    /** 工具栏上不常点的图标：小一号，不垫玻璃。 */
-    fun small(context: Context, res: Int, desc: String, click: (View) -> Unit): View = UiKit.vectorIcon(context, res, 19, R.color.muted, desc).apply {
-        val p = context.px(9)
-        setPadding(p, p, p, p)
-        background = UiKit.ripple(context, radiusDp = 20)
-        UiKit.pressFeedback(this)
-        setOnClickListener {
-            Feel.function(it)
-            click(it)
-        }
-    }
-
     /** 垫着玻璃的小圆钮。 */
     fun round(context: Context, res: Int, desc: String, click: (View) -> Unit): View = UiKit.vectorIcon(context, res, 21, R.color.ink, desc).apply {
         val p = context.px(9)
@@ -88,6 +76,7 @@ object Parts {
     fun repeating(v: View, run: () -> Unit): View {
         val again = object : Runnable {
             override fun run() {
+                Feel.step(v)
                 run()
                 v.postDelayed(this, 70)
             }

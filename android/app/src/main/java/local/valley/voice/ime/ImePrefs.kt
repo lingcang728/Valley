@@ -2,6 +2,7 @@ package local.valley.voice.ime
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlin.math.pow
 
 /** 键盘自己的设置和记忆，只在 `:ime` 进程读写。 */
 class ImePrefs(context: Context) {
@@ -47,14 +48,47 @@ class ImePrefs(context: Context) {
         get() = p.getBoolean("particles", true)
         set(v) = edit { putBoolean("particles", v) }
 
+    /** 说话时跟着声音震。 */
+    var pulse: Boolean
+        get() = p.getBoolean("pulse", true)
+        set(v) = edit { putBoolean("pulse", v) }
+
+    /** 中文和英文、数字之间自动留空格。 */
+    var spacing: Boolean
+        get() = p.getBoolean("spacing", true)
+        set(v) = edit { putBoolean("spacing", v) }
+
     /** 工具栏上的工具，按摆放顺序。 */
     var tools: List<Tool>
         get() = p.getString("tools", null)?.split(',')?.mapNotNull { id -> Tool.entries.find { it.name == id } } ?: Tool.DEFAULT
         set(v) = edit { putString("tools", v.joinToString(",") { it.name }) }
 
-    fun recent(kind: String): List<String> = p.getString("recent_$kind", null)?.split(' ')?.filter { it.isNotEmpty() }.orEmpty()
+    private val scores = HashMap<String, LinkedHashMap<String, Float>>()
 
-    fun used(kind: String, s: String) = edit { putString("recent_$kind", (listOf(s) + (recent(kind) - s)).take(32).joinToString(" ")) }
+    /** 用一次加一分，同时大家都打点折：常用的排前面，好久不用的自己慢慢退下去。 */
+    private fun scores(kind: String) = scores.getOrPut(kind) {
+        val saved = p.getString("often_$kind", null)
+        val out = LinkedHashMap<String, Float>()
+        // 旧版只记了先后，按先后折成分数接着用。
+        if (saved == null) p.getString("recent_$kind", null)?.split(' ')?.filter { it.isNotEmpty() }?.forEachIndexed { i, s -> out[s] = 0.97f.pow(i) }
+        else saved.split(' ').forEach { e -> e.substringBeforeLast('\t', "").takeIf { it.isNotEmpty() }?.let { out[it] = e.substringAfterLast('\t').toFloatOrNull() ?: 0f } }
+        out
+    }
+
+    /** 常用的排前面；[least] 是至少几分才算。 */
+    fun often(kind: String, least: Float = 0f): List<String> = scores(kind).entries.filter { it.value >= least }.sortedByDescending { it.value }.map { it.key }
+
+    fun score(kind: String, s: String) = scores(kind)[s] ?: 0f
+
+    /** 密码框、无痕输入里用过的不记。 */
+    fun used(kind: String, s: String) {
+        if (!Pinyin.learning) return
+        val all = scores(kind)
+        for (e in all.entries) e.setValue(e.value * 0.97f)
+        all[s] = (all[s] ?: 0f) + 1
+        while (all.size > 40) all.remove(all.entries.filter { it.key != s }.minBy { it.value }.key)
+        edit { putString("often_$kind", all.entries.joinToString(" ") { "${it.key}\t${it.value}" }) }
+    }
 
     companion object {
         val HEIGHTS = 75..135

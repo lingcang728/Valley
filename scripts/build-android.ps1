@@ -80,4 +80,6 @@ if ($Install) {
     # 无线调试下 adb install 边传边装容易断，先传完再装。
     Run adb ($target + @('push', $apk, '/data/local/tmp/valley.apk'))
     Run adb ($target + @('shell', 'pm install -r /data/local/tmp/valley.apk && rm /data/local/tmp/valley.apk'))
+    # 重装会丢掉预编译的代码，键盘要边解释边跑，刚装完那阵会偶尔掉帧。
+    Run adb ($target + @('shell', 'pm compile -m speed -f local.valley.voice'))
 }

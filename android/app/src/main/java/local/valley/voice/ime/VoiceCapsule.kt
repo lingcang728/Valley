@@ -6,6 +6,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -21,7 +22,7 @@ import kotlin.math.pow
 
 /**
  * 说话时盖在整块键盘上的一层：粒子排成波形跟着声音起伏，底部一片极光跟着声音涨落。
- * 按着说：往左滑整面漫成蓝色就是翻译，往右滑漫成琥珀色就是问一问，上滑变红是撤回，松手生效，不放按钮；点一下开始的那种左上角有「取消」。起落快慢和电脑上那颗胶囊一样（`app/src/capsule/wave.ts`）。
+ * 按着说：往左滑整面漫成蓝色就是翻译，往右滑漫成琥珀色就是问一问，上滑变红是撤回，松手生效。能去的地方都是玻璃按钮；点一下开始的那种中间有「点一下说完」，左上角有「取消」。起落快慢和电脑上那颗胶囊一样（`app/src/capsule/wave.ts`）。
  */
 @SuppressLint("ViewConstructor")
 class VoiceCapsule(context: Context, private val on: Host) : View(context) {
@@ -60,7 +61,6 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
         textSize = context.resources.displayMetrics.density * 16
     }
     private val hint = context.getColor(R.color.ink)
-    private val quiet = context.getColor(R.color.muted)
     private val sparkA = context.getColor(R.color.accent_ink_soft)
     private val sparkB = context.getColor(R.color.spark)
 
@@ -166,11 +166,7 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
             text.alpha = (255 * show).toInt()
             c.drawText(busyLabel(), width / 2f, cy + tall + context.px(BELOW), text)
         }
-        if (!holding) {
-            text.color = quiet
-            text.alpha = (255 * show).toInt()
-            c.drawText("取消", context.px(38).toFloat(), context.px(32).toFloat(), text)
-        }
+        if (!holding) button(c, Spot.CANCEL, "取消", show)
         if (visibility == VISIBLE) postInvalidateOnAnimation()
     }
 
@@ -216,10 +212,10 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
             text.alpha = (255 * alpha * show).toInt().coerceIn(0, 255)
             c.drawText(s, x, y - (text.ascent() + text.descent()) / 2, text)
         }
-        // 没选边时两侧各一个淡淡的去处；选了边，中间的大字随颜色一起浮出来。
-        say("‹ 翻译", context.px(52).toFloat(), 16f, hint, 0.8f * (1 - flood))
-        say("问一问 ›", width - context.px(58).toFloat(), 16f, hint, 0.8f * (1 - flood))
-        if (!holding) say("点一下说完", width / 2f, 16f, hint, 1 - flood)
+        // 没选边时两侧各一个去处；选了边，按钮退掉，中间的大字随颜色一起浮出来。
+        button(c, Spot.TRANSLATE, "‹ 翻译", show * (1 - flood))
+        button(c, Spot.ASK, "问一问 ›", show * (1 - flood))
+        if (!holding) button(c, Spot.END, "点一下说完", show * (1 - flood))
         val name = when (side) {
             Zone.TRANSLATE -> "翻译"
             Zone.ASK -> "问一问"
@@ -227,6 +223,53 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
         }
         say(name, width / 2f, 22f + 6 * flood, hint, flood)
         text.textSize = density * 16
+    }
+
+    /** 说话时屏幕上的几颗按钮。 */
+    private enum class Spot { TRANSLATE, END, ASK, CANCEL }
+
+    private val glass = Glass(context)
+    private val go = context.getColor(R.color.primary_ink)
+    private val pill = RectF()
+    private var pressed: Spot? = null
+    private var pressX = 0f
+    private var pressY = 0f
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) = glass.reset()
+
+    private fun place(s: Spot): RectF {
+        val edge = context.px(12).toFloat()
+        if (s == Spot.CANCEL) return pill.apply { set(edge, edge, edge + context.px(72), edge + context.px(40)) }
+        val y = height * 0.84f
+        val half = context.px(24)
+        val side = minOf(context.px(96).toFloat(), width * 0.27f)
+        when (s) {
+            Spot.TRANSLATE -> pill.set(edge, y - half, edge + side, y + half)
+            Spot.ASK -> pill.set(width - edge - side, y - half, width - edge, y + half)
+            else -> pill.set(edge + side + context.px(10), y - half, width - edge - side - context.px(10), y + half)
+        }
+        return pill
+    }
+
+    private fun button(c: Canvas, s: Spot, name: String, alpha: Float) {
+        if (alpha <= 0.01f) return
+        val r = place(s)
+        // 和字一起从下面升上来。
+        if (s != Spot.CANCEL) r.offset(0f, (1 - open.coerceIn(0f, 1f)) * context.px(40))
+        val m = context.px(8)
+        val layer = if (alpha < 0.99f) c.saveLayerAlpha(r.left - m, r.top - m, r.right + m, r.bottom + m, (255 * alpha).toInt()) else c.save()
+        glass.draw(c, r, r.height() / 2, if (s == Spot.END) Key.Tone.PRIMARY else Key.Tone.FUNCTION, if (pressed == s) 1f else 0f, pressX, pressY)
+        text.color = if (s == Spot.END) go else hint
+        text.textSize = resources.displayMetrics.density * 16
+        c.drawText(name, r.centerX(), r.centerY() - (text.ascent() + text.descent()) / 2, text)
+        c.restoreToCount(layer)
+    }
+
+    /** 点按模式没有滑动：点在哪颗按钮上就去哪，别处都算说完。上下左右多让一点，不用点得很准。 */
+    private fun spot(x: Float, y: Float): Spot? {
+        val m = context.px(8).toFloat()
+        val all = if (recording) listOf(Spot.CANCEL, Spot.TRANSLATE, Spot.ASK) else listOf(Spot.CANCEL)
+        return all.find { place(it).apply { inset(-m, -m) }.contains(x, y) } ?: Spot.END.takeIf { recording }
     }
 
     /** 按着空格的手指挪到了这里（本视图坐标）。 */
@@ -269,14 +312,26 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked != MotionEvent.ACTION_UP || phase == Dictation.Phase.IDLE.ordinal) return true
-        if (e.y < context.px(60) && e.x < context.px(90)) {
-            Feel.function(this)
-            on.cancel()
-        } else if (recording) {
-            Feel.mark(this)
-            // 点按模式没有滑动：左下翻译、右下问一问，别处都算说完。
-            act(if (e.y < height * 0.62f) Zone.END else if (e.x < width * 0.3f) Zone.TRANSLATE else if (e.x > width * 0.7f) Zone.ASK else Zone.END)
+        if (phase == Dictation.Phase.IDLE.ordinal) return true
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pressed = spot(e.x, e.y)
+                pressX = e.x
+                pressY = e.y
+            }
+            MotionEvent.ACTION_CANCEL -> pressed = null
+            MotionEvent.ACTION_UP -> {
+                val s = pressed
+                pressed = null
+                if (s == null || s != spot(e.x, e.y)) return true
+                if (s == Spot.CANCEL) Feel.function(this) else Feel.mark(this)
+                when (s) {
+                    Spot.CANCEL -> on.cancel()
+                    Spot.TRANSLATE -> act(Zone.TRANSLATE)
+                    Spot.ASK -> act(Zone.ASK)
+                    Spot.END -> act(Zone.END)
+                }
+            }
         }
         return true
     }

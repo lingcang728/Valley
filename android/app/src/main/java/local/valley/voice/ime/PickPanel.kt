@@ -68,13 +68,13 @@ class PickPanel(
         prefs.used(kind, s)
     }
 
-    /** 打开时停在「最近」；最近用的还凑不满一行就停在第一类，免得一片空。 */
+    /** 打开时停在「常用」；常用的还凑不满一行就停在第一类，免得一片空。 */
     fun open() {
         if (tabs.childCount == 0) {
-            (listOf("最近") + groups.map { it.name }).forEachIndexed { i, name -> tab(name) { show(i) } }
+            (listOf("常用") + groups.map { it.name }).forEachIndexed { i, name -> tab(name) { show(i) } }
             more?.let { tab(it.first, it.second) }
         }
-        show(if (prefs.recent(kind).size < columns) 1 else 0)
+        show(if (prefs.often(kind).size < columns) 1 else 0)
     }
 
     private fun tab(name: String, run: () -> Unit) = tabs.addView(UiKit.label(context, name, 16f, R.color.ink).apply {
@@ -86,7 +86,7 @@ class PickPanel(
     }, LayoutParams(MATCH_PARENT, context.px(47)))
 
     private fun show(i: Int) {
-        cells.set(if (i == 0) prefs.recent(kind) else groups[i - 1].items)
+        cells.set(if (i == 0) prefs.often(kind) else groups[i - 1].items)
         grid.scrollToPosition(0)
         for (n in 0 until tabs.childCount) (tabs.getChildAt(n) as TextView).apply {
             setTextColor(context.getColor(if (n == i) R.color.primary_ink else R.color.ink))

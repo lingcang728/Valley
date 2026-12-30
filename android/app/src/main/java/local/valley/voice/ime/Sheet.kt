@@ -72,7 +72,10 @@ class Sheet(context: Context, title: String, back: () -> Unit) : LinearLayout(co
             setPadding(context.px(16), context.px(6), context.px(16), context.px(10))
             for ((title, names, state) in rows) {
                 addView(UiKit.label(context, title, UiKit.FS_BODY, R.color.muted).apply { setPadding(context.px(4), context.px(8), 0, context.px(8)) })
-                addView(Segment(context, names, state.first) { state.second(it) }, LayoutParams(MATCH_PARENT, context.px(44)))
+                addView(Segment(context, names, state.first) {
+                    state.second(it)
+                    Feel.function(this)
+                }, LayoutParams(MATCH_PARENT, context.px(44)))
             }
         })
     }

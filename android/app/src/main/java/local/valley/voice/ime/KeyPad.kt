@@ -20,6 +20,7 @@ import local.valley.voice.R
 import local.valley.voice.UiKit
 import local.valley.voice.px
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * 一个键，位置用「列、行」为单位。[long] 是长按打出的字。
@@ -55,8 +56,11 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         /** 空格按了一小会儿，多半是要说话，先把麦打开；[on] 为假是没说成。 */
         fun prime(on: Boolean)
 
-        /** 在删除键上往上划是全删，往下划（[back]）是把刚删的放回来。 */
-        fun wipe(back: Boolean)
+        /** 按着的手指被系统收走了，不是用户松的手。 */
+        fun lost(k: Key)
+
+        /** 在删除键上往上划是全删，往下划（[back]）是把刚删的放回来。返回有没有真动到字。 */
+        fun wipe(back: Boolean): Boolean
 
         /** 从删除键往左滑：选中光标前 [count] 个字，返回真正选中几个，-1 表示现在不能选。 */
         fun pick(count: Int): Int
@@ -70,8 +74,8 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         /** 按下时已经打出去的那一下收回来：手指是要滑，不是要打字。 */
         fun retract(k: Key)
 
-        /** 在字母键上左右滑：[steps] 是离起点几格，0 是刚开始。返回 false 表示现在不能滑。 */
-        fun slide(steps: Int): Boolean
+        /** 在字母键上左右滑：[steps] 是离起点几格，0 是刚开始。返回真正到了第几格（到头就停），空是现在不能滑。 */
+        fun slide(steps: Int): Int?
         fun slid()
 
         /** 按住这个键能展开哪些；空的就是不能展开。 */
@@ -86,11 +90,11 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             // 拼写状态一变键面就换，这时手指可能正按着下一个键，按键编号接着算，别把它丢了。
             touches.entries.removeAll { t -> v.find { it.id == t.value.key.id }?.also { t.value.key = it } == null }
             fan?.let { f -> if (v.none { it.id == f.key.id }) fan = null }
+            stale = true
             invalidate()
         }
     private val touches = HashMap<Int, Touch>()
 
-    /** 刚松开的键什么时候松的，亮光一闪就收。 */
     /** 刚松开的键和松开的时刻。 */
     private val fading = HashMap<String, Pair<Touch, Long>>()
 
@@ -98,6 +102,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
     var lit: String = ""
         set(v) {
             field = v
+            stale = true
             invalidate()
         }
 
@@ -156,6 +161,10 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
     private var fan: Fan? = null
     val touched get() = touches.isNotEmpty() || fan != null
     private val under = RenderNode("letters")
+
+    /** 没按下时的整片键面，存成一张贴图。按键时只在上面补一团光，不用把每个键的影子重算一遍。 */
+    private val still = RenderNode("still").apply { setUseCompositingLayer(true, null) }
+    private var stale = true
     private val over = RenderNode("fan")
 
     private class Touch(var key: Key, val x: Float, val y: Float) {
@@ -163,12 +172,21 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         var held = false
         var slid = 0
         var sliding = false
+
+        /** 上次滑到的位置、时刻，和按速度折算后走了几格。 */
+        var lastX = x
+        var lastAt = 0L
+        var gone = 0f
+
+        /** 紧跟着上一下打的：正打得快，手指带出来的一点滑动不算数。 */
+        var hasty = false
         var picking = false
         var primed = false
         var fresh = false
         var fan: Fan? = null
     }
 
+    private var pressedAt = 0L
     private val timer = Handler(Looper.getMainLooper())
 
     init {
@@ -181,6 +199,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
         glass.reset()
         boxes = keys.map { box(it) }
+        stale = true
     }
 
     override fun onDetachedFromWindow() {
@@ -190,7 +209,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
 
     fun releaseAll() {
         timer.removeCallbacksAndMessages(null)
-        touches.values.forEach { if (it.sliding && it.key.id != DELETE) on.slid() else if (it.held) on.drop(it.key) else if (it.picking) on.picked(false) else calm(it) }
+        touches.values.forEach { if (it.sliding && it.key.id != DELETE) on.slid() else if (it.held) on.lost(it.key) else if (it.picking) on.picked(false) else calm(it) }
         touches.clear()
         fan = null
         invalidate()
@@ -206,31 +225,47 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             if (f.closeAt != 0L || shown < 1f) moving = true
         }
         val veiled = f != null && c.isHardwareAccelerated
-        fun one(c: Canvas, i: Int) {
-            val k = keys[i]
-            val b = boxes[i]
-            val held = touches.values.firstOrNull { it.key === k }
-            val down = when {
-                lit == k.id || held != null -> 1f
-                else -> fading[k.id]?.let { (_, at) ->
-                    val t = (now - at) / FADE_MS
-                    if (t >= 1f) {
-                        fading.remove(k.id)
-                        0f
-                    } else {
-                        moving = true
-                        1 - t
-                    }
-                } ?: 0f
-            }
-            // 光从手指落的地方亮起来，看得出按在了哪边。
-            val at = held ?: fading[k.id]?.first
-            glass.draw(c, b, radius, k.tone, down, at?.x ?: b.centerX(), at?.y ?: b.centerY())
-            face(c, k, b)
+        if (c.isHardwareAccelerated && (stale || !still.hasDisplayList())) {
+            // 影子会画到键盘外面一点，四周多留一圈。
+            val m = context.px(8)
+            still.setPosition(-m, -m, width + m, height + m)
+            val n = still.beginRecording()
+            n.translate(m.toFloat(), m.toFloat())
+            for (i in keys.indices) one(n, i, 0f, null)
+            still.endRecording()
+            stale = false
         }
-        if (!veiled) for (i in keys.indices) one(c, i)
+        fun letters(c: Canvas) {
+            val quick = c.isHardwareAccelerated
+            if (quick) c.drawRenderNode(still)
+            for (i in keys.indices) {
+                val k = keys[i]
+                val held = touches.values.firstOrNull { it.key === k }
+                val down = when {
+                    lit == k.id || held != null -> 1f
+                    else -> fading[k.id]?.let { (_, at) ->
+                        val t = (now - at) / FADE_MS
+                        if (t >= 1f) {
+                            fading.remove(k.id)
+                            0f
+                        } else {
+                            moving = true
+                            1 - t
+                        }
+                    } ?: 0f
+                }
+                // 光从手指落的地方亮起来，看得出按在了哪边。
+                val at = held ?: fading[k.id]?.first
+                if (!quick) one(c, i, down, at) else if (down > 0f) {
+                    val b = boxes[i]
+                    glass.shine(c, b, radius, k.tone, down, at?.x ?: b.centerX(), at?.y ?: b.centerY())
+                    face(c, k, b)
+                }
+            }
+        }
+        if (!veiled) letters(c)
         if (veiled) {
-            layer(c, under, shown, 1 - shown) { n -> for (i in keys.indices) one(n, i) }
+            layer(c, under, shown, 1 - shown, ::letters)
             layer(c, over, 1 - shown, shown) { n ->
                 f!!.items.forEachIndexed { i, s ->
                     val b = f.slot(context, width, height, i)
@@ -244,6 +279,13 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             if (t.key.tone == Key.Tone.LETTER && t.key.label.length == 1) boxes.getOrNull(keys.indexOf(t.key))?.let { bubble(c, t.key, it) }
         }
         if (moving) postInvalidateOnAnimation()
+    }
+
+    private fun one(c: Canvas, i: Int, down: Float, at: Touch?) {
+        val k = keys[i]
+        val b = boxes[i]
+        glass.draw(c, b, radius, k.tone, down, at?.x ?: b.centerX(), at?.y ?: b.centerY())
+        face(c, k, b)
     }
 
     private fun face(c: Canvas, k: Key, b: RectF) {
@@ -359,7 +401,9 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
     private fun settle(f: Fan) {
         val s = f.items.getOrNull(f.pick)
         close(f)
-        if (s != null) on.fanned(f.key, s)
+        if (s == null) return
+        Feel.function(this)
+        on.fanned(f.key, s)
     }
 
     /** 贴着屏幕边的按下，系统会先扣住看是不是侧滑返回，边上那列键就慢半拍、按住也没反应。字母区不参与侧滑返回。 */
@@ -399,7 +443,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
                 hit(e.getX(i), e.getY(i))?.let { press(e.getPointerId(i), Touch(it, e.getX(i), e.getY(i))) }
             }
             MotionEvent.ACTION_MOVE -> for (p in 0 until e.pointerCount) {
-                touches[e.getPointerId(p)]?.let { move(it, e.getX(p), e.getY(p)) }
+                touches[e.getPointerId(p)]?.let { move(it, e.getX(p), e.getY(p), e.eventTime) }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 touches.remove(e.getPointerId(i))?.let {
@@ -421,7 +465,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         return true
     }
 
-    private fun move(t: Touch, x: Float, y: Float) {
+    private fun move(t: Touch, x: Float, y: Float, now: Long) {
         if (t.held) return on.drag(t.key, x, y)
         val dx = x - t.x
         val dy = y - t.y
@@ -437,12 +481,14 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             if (t.sliding || abs(dy) < context.px(28) || abs(dy) < abs(dx) * 1.3f) return
             t.sliding = true
             timer.removeCallbacksAndMessages(null)
-            Feel.mark(this)
-            on.wipe(dy > 0)
+            val back = dy > 0
+            // 没字可删、没字可放时只轻轻一下，和真做了事分得开。
+            if (!on.wipe(back)) Feel.step(this) else if (back) Feel.restore(this) else Feel.wipe(this)
             return
         }
+        val ease = if (t.hasty) 1.25f else 1f
         // 往上一划打出角上的数字或符号，不用等长按。
-        if (t.key.long.isNotEmpty() && (!t.done || t.key.instant) && -dy > context.px(30) && -dy > abs(dx) * 1.5f) {
+        if (t.key.long.isNotEmpty() && (!t.done || t.key.instant) && -dy > context.px(30) * ease && -dy > abs(dx) * 1.5f) {
             timer.removeCallbacksAndMessages(null)
             if (on.long(t.key)) {
                 t.done = true
@@ -455,7 +501,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         val along = abs(dx) > abs(dy) * 1.4f
         if (!t.sliding) {
             // 不等长按，往展开的方向一划就出来：字母键往上，标点往下，表情往左。
-            val far = context.px(24)
+            val far = context.px(24) * ease
             val open = when {
                 t.key.id == Layouts.SEP -> !along && dy > far
                 t.key.tone == Key.Tone.FUNCTION -> !t.done && maxOf(abs(dx), abs(dy)) > far
@@ -463,34 +509,51 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             }
             if (open && open(t)) return aim(t.fan!!, x, y, dx, dy)
             if (t.key.tone != Key.Tone.LETTER) return
+            // 手指已经在往旁边走，就是要滑，不是按住不动：别让长按抢走慢慢起步的滑动。
+            if (along && t.fresh && t.key.id != SPACE && abs(dx) > context.px(9)) timer.removeCallbacksAndMessages(null)
             // 起步要滑过半个多键：太灵敏的话，快打时手一歪光标就跑了。
-            if (!along || abs(dx) < context.px(FAR) || !t.fresh || !on.slide(0)) return
+            if (!along || abs(dx) < context.px(FAR) * ease || !t.fresh || on.slide(0) == null) return
             timer.removeCallbacksAndMessages(null)
             if (t.key.instant) on.retract(t.key)
             t.sliding = true
             t.done = true
+            t.lastX = x
+            t.lastAt = now
             Feel.mark(this)
+            // 起步这一段已经走了一个多字的路，马上动一格，不让手指再等。
+            t.slid = on.slide(if (dx < 0) -1 else 1) ?: 0
+            t.gone = t.slid.toFloat()
             return
         }
-        // 前几格一格一个字，滑远了越走越快，一口气能到句首。
-        val far = maxOf(0f, abs(dx) - context.px(FAR)) / context.px(10)
-        val fast = maxOf(0f, far - 8)
-        val at = (far + fast * fast / 6).toInt() * if (dx < 0) -1 else 1
-        if (at != t.slid && on.slide(at)) Feel.step(this)
-        t.slid = at
+        // 慢慢滑一格一个字；手快才走得远，最多三倍。过了大半格就动，来回之间留半格余地，停住时不会来回跳。
+        val d = (x - t.lastX) / resources.displayMetrics.density
+        val speed = abs(d) / maxOf(1L, now - t.lastAt)
+        t.lastX = x
+        t.lastAt = now
+        t.gone += d / CELL * (1 + 2 * ((speed - SLOW) / (SWIFT - SLOW)).coerceIn(0f, 1f))
+        if (abs(t.gone - t.slid) < 0.75f) return
+        val to = t.gone.roundToInt()
+        val got = on.slide(to) ?: return
+        if (got != t.slid) Feel.step(this)
+        // 到头了就从这里重新算，往回一滑马上有反应。
+        if (got != to) t.gone = got.toFloat()
+        t.slid = got
     }
 
     /** 选几个字只看手指现在在哪，滑回来就退回去。前十个字一格一个，再往左越滑越快，长句也够得着。 */
     private fun pick(t: Touch, dx: Float) {
-        val far = maxOf(0f, (-dx - context.px(START)) / context.px(11))
+        val far = maxOf(0f, (-dx - context.px(START)) / context.px(13))
         val fast = maxOf(0f, far - 10)
-        val got = on.pick((far + fast * fast / 5).toInt())
+        val got = on.pick((far + fast * fast / 8).toInt())
         if (got >= 0 && got != t.slid) Feel.step(this)
         t.slid = got
     }
 
     private fun press(id: Int, t: Touch) {
         val k = t.key
+        val now = SystemClock.uptimeMillis()
+        t.hasty = now - pressedAt < 260
+        pressedAt = now
         if (k.tone == Key.Tone.LETTER) Feel.letter(this) else Feel.function(this)
         touches[id] = t
         // 下一个键按下，上一个的光立刻灭：打得再快，亮着的也只有手指下面这个。
@@ -504,6 +567,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             var n = 0
             timer.postDelayed(object : Runnable {
                 override fun run() {
+                    Feel.step(this@KeyPad)
                     on.tap(k)
                     timer.postDelayed(this, if (n++ < 12) 70 else 35)
                 }
@@ -550,6 +614,11 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         const val RADIUS = 13
         private const val START = 18
         private const val FAR = 26
+
+        /** 滑光标：多少 dp 一个字，和慢、快两档的速度（dp/毫秒）。 */
+        private const val CELL = 16f
+        private const val SLOW = 0.35f
+        private const val SWIFT = 1.6f
         private const val OPEN_MS = 190f
         private const val CLOSE_MS = 170f
         private val WAVE = intArrayOf(5, 11, 20, 14, 8, 12, 5)

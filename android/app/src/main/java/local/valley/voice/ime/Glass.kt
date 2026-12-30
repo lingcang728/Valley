@@ -55,10 +55,45 @@ class Glass(private val context: Context) {
 
     /** [down] 是按下的程度，0 到 1；光以 [x]、[y] 为中心散开。 */
     fun draw(c: Canvas, r: RectF, radius: Float, tone: Key.Tone, down: Float, x: Float = r.centerX(), y: Float = r.centerY()) {
+        val d = drop(r, radius, tone)
+        val save = c.save()
+        c.translate(r.left, r.top)
+        // 影子只落在外面：玻璃是透的，压在里面会发脏。
+        val out = c.save()
+        c.clipOutPath(d.shape)
+        c.translate(0f, line * 1.5f)
+        c.drawPath(d.shape, shade)
+        c.restoreToCount(out)
+        fill.shader = d.body
+        c.drawPath(d.shape, fill)
+        if (down > 0f) light(c, d, down, x - r.left, y - r.top)
+        rim.shader = d.shine
+        c.drawPath(d.edge, rim)
+        c.restoreToCount(save)
+    }
+
+    /** 只补按下的那团光，盖在已经画好的水珠上。 */
+    fun shine(c: Canvas, r: RectF, radius: Float, tone: Key.Tone, down: Float, x: Float, y: Float) {
+        val save = c.save()
+        c.translate(r.left, r.top)
+        light(c, drop(r, radius, tone), down, x - r.left, y - r.top)
+        c.restoreToCount(save)
+    }
+
+    private fun light(c: Canvas, d: Drop, down: Float, x: Float, y: Float) {
+        at.setScale(line * 62, line * 62)
+        at.postTranslate(x, y)
+        spot.setLocalMatrix(at)
+        glow.shader = spot
+        glow.alpha = (255 * down).toInt()
+        c.drawPath(d.shape, glow)
+    }
+
+    private fun drop(r: RectF, radius: Float, tone: Key.Tone): Drop {
         val w = r.width()
         val h = r.height()
         val id = (w.toLong() shl 32) or (h.toLong() shl 8) or tone.ordinal.toLong()
-        val d = drops.getOrPut(id) {
+        return drops.getOrPut(id) {
             val (top, bottom) = ends(tone)
             val i = rim.strokeWidth / 2
             Drop(
@@ -70,27 +105,6 @@ class Glass(private val context: Context) {
                 LinearGradient(0f, 0f, w * 0.12f, minOf(h * 0.42f, radius * 1.7f), rimTop, 0, Shader.TileMode.CLAMP),
             )
         }
-        val save = c.save()
-        c.translate(r.left, r.top)
-        // 影子只落在外面：玻璃是透的，压在里面会发脏。
-        val out = c.save()
-        c.clipOutPath(d.shape)
-        c.translate(0f, line * 1.5f)
-        c.drawPath(d.shape, shade)
-        c.restoreToCount(out)
-        fill.shader = d.body
-        c.drawPath(d.shape, fill)
-        if (down > 0f) {
-            at.setScale(line * 62, line * 62)
-            at.postTranslate(x - r.left, y - r.top)
-            spot.setLocalMatrix(at)
-            glow.shader = spot
-            glow.alpha = (255 * down).toInt()
-            c.drawPath(d.shape, glow)
-        }
-        rim.shader = d.shine
-        c.drawPath(d.edge, rim)
-        c.restoreToCount(save)
     }
 
     /** 换大小以后旧的渐变就不对了。 */

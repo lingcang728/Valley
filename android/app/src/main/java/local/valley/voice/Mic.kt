@@ -115,13 +115,41 @@ class Mic(private val context: Context) {
         } ?: Core.push(buf, n)
         var sum = 0.0
         for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
-        val db = 20 * log10(sqrt(sum / n) / 32768 + 1e-6)
-        if (db >= -64) heard = true
-        level = ((db + 58) / 40).coerceIn(0.0, 1.0).toFloat()
+        val full = 20 * log10(sqrt(sum / n) / 32768 + 1e-6)
+        if (full >= -64) heard = true
+        level = ((full + 58) / 40).coerceIn(0.0, 1.0).toFloat()
+        // 说话时手机跟着震（见 ime/Feel.kt 的 pulse），麦克风听得到那个 173 赫兹的嗡声；画波形的音量先滤掉低频，免得自己把自己带起来。
+        var clean = 0.0
+        for (i in 0 until n) clean += hum.next(buf[i].toDouble()).let { it * it }
+        val db = 20 * log10(sqrt(clean / n) / 32768 + 1e-6)
         // 各人嗓门、手机离嘴远近差很多，按这一刻的底噪和最近的最大声来定满格，小声说话也看得出起伏。
         quiet = if (db < quiet) db else minOf(quiet + 0.12, -48.0)
         loudest = maxOf(db, loudest - 0.04, quiet + 26)
         meter = ((db - quiet - 5) / (loudest - quiet - 5)).coerceIn(0.0, 1.0).pow(1.5).toFloat()
+    }
+
+    private val hum = HighPass()
+
+    /** 500 赫兹以下每倍频程衰减 24 分贝：两级二阶巴特沃斯。 */
+    private class HighPass {
+        private val w = 2 * Math.PI * 500 / RATE
+        private val alpha = kotlin.math.sin(w) / 1.4142
+        private val cos = kotlin.math.cos(w)
+        private val b0 = (1 + cos) / 2 / (1 + alpha)
+        private val a1 = -2 * cos / (1 + alpha)
+        private val a2 = (1 - alpha) / (1 + alpha)
+        private val s = DoubleArray(8)
+
+        fun next(v: Double): Double = pass(pass(v, 0), 4)
+
+        private fun pass(v: Double, k: Int): Double {
+            val out = b0 * (v - 2 * s[k] + s[k + 1]) - a1 * s[k + 2] - a2 * s[k + 3]
+            s[k + 1] = s[k]
+            s[k] = v
+            s[k + 3] = s[k + 2]
+            s[k + 2] = out
+            return out
+        }
     }
 
     /** 调试包专用：把应用私有目录里的 mic.wav（用 run-as 放进去）按真实速度当麦克风放一遍。 */

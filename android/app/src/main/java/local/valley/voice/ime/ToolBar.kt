@@ -11,7 +11,7 @@ import android.widget.Space
 import local.valley.voice.R
 import local.valley.voice.px
 
-/** 顶上的工具栏：一头是键盘设置，另一头是自己挑的工具和收起。图标都小而淡，只有天天点的粘贴垫一块玻璃。 */
+/** 顶上的工具栏：一头是键盘设置，另一头是自己挑的工具和收起。每个都是一颗玻璃圆钮。 */
 @SuppressLint("ViewConstructor")
 class ToolBar(context: Context, private val prefs: ImePrefs, private val on: Host) : LinearLayout(context) {
     interface Host {
@@ -29,6 +29,10 @@ class ToolBar(context: Context, private val prefs: ImePrefs, private val on: Hos
     var voiceX = 0f
         private set
 
+    /** 中间空着的那段，撤回键摆在这里。 */
+    lateinit var gap: Space
+        private set
+
     init {
         gravity = Gravity.CENTER_VERTICAL
         rebuild()
@@ -36,10 +40,10 @@ class ToolBar(context: Context, private val prefs: ImePrefs, private val on: Hos
 
     fun rebuild() {
         removeAllViews()
-        val box = Parts.small(context, R.drawable.ic_settings, "键盘设置") { on.box(it) }
-        val rest = prefs.tools.map { t -> if (t == Tool.VOICE) mic() else if (t == Tool.PASTE) Parts.round(context, t.icon, t.title) { on.tool(t, it) } else Parts.small(context, t.icon, t.title) { on.tool(t, it) } } +
-            Parts.small(context, R.drawable.ic_chevron_down, "收起键盘") { on.fold() }
-        val gap = Space(context)
+        val box = Parts.round(context, R.drawable.ic_settings, "键盘设置") { on.box(it) }
+        val rest = prefs.tools.map { t -> if (t == Tool.VOICE) mic() else Parts.round(context, t.icon, t.title) { on.tool(t, it) } } +
+            Parts.round(context, R.drawable.ic_chevron_down, "收起键盘") { on.fold() }
+        val gap = Space(context).also { gap = it }
         // 靠左时整排镜像，收起始终在最外侧。
         val all = if (prefs.toolsRight) listOf(box, gap) + rest else rest.reversed() + listOf(gap, box)
         for (v in all) addView(v, if (v === gap) LayoutParams(0, 1, 1f) else LayoutParams(context.px(SIZE), context.px(SIZE)).apply { setMargins(context.px(4), 0, context.px(4), 0) })
@@ -52,7 +56,7 @@ class ToolBar(context: Context, private val prefs: ImePrefs, private val on: Hos
 
     /** 点一下开始、再点结束；按住超过 0.4 秒就当按住说话，和按住空格同一套手势。 */
     @SuppressLint("ClickableViewAccessibility")
-    private fun mic(): View = Parts.small(context, R.drawable.ic_mic, "说话") { on.speak(false) }.apply {
+    private fun mic(): View = Parts.round(context, R.drawable.ic_mic, "说话") { on.speak(false) }.apply {
         tag = Tool.VOICE
         var at = 0L
         setOnTouchListener { v, e ->

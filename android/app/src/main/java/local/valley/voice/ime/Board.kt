@@ -37,7 +37,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         fun delete()
 
         /** 全部删掉；[back] 是把刚删的放回来。 */
-        fun wipe(back: Boolean)
+        fun wipe(back: Boolean): Boolean
         fun pick(count: Int): Int
         fun picked(cut: Boolean)
         fun enter()
@@ -47,8 +47,8 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         fun primeVoice(on: Boolean)
         fun finishVoice(job: Int)
         fun cancelVoice()
-        /** 光标挪到离起点 [steps] 个字的地方，0 是起点。 */
-        fun moveCursor(steps: Int): Boolean
+        /** 光标挪到离起点 [steps] 个字的地方，0 是起点。返回真正到了第几个，空是挪不了。 */
+        fun moveCursor(steps: Int): Int?
         fun cursorDone()
         fun paste()
         fun hide()
@@ -175,6 +175,53 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     }
     private val hideNotice = Runnable { hideNotice() }
 
+    /** 刚删完的「撤回」，和往左选字时的「松手删几个字」：一颗小按钮，摆在工具栏中间空着的地方，别的图标不动。 */
+    private val chip = UiKit.numLabel(context, "", 15f, R.color.ink).apply {
+        gravity = Gravity.CENTER
+        isSingleLine = true
+        setPadding(context.px(15), 0, context.px(15), 0)
+        background = Parts.ground(context, 20)
+        visibility = GONE
+    }
+    private val hideChip = Runnable { hideChip() }
+
+    fun chip(text: String, run: (() -> Unit)? = null) {
+        removeCallbacks(hideChip)
+        hideNotice()
+        val fresh = chip.visibility != VISIBLE
+        chip.text = text
+        chip.isClickable = run != null
+        chip.setOnClickListener(if (run == null) null else OnClickListener {
+            Feel.function(it)
+            hideChip()
+            run()
+        })
+        chip.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.makeMeasureSpec(context.px(38), MeasureSpec.EXACTLY))
+        // 空的地方放得下就待在那儿；工具摆得多、放不下，就让工具先淡掉。
+        val gap = tools.gap
+        val fits = chip.measuredWidth <= gap.width
+        tools.animate().alpha(if (fits) 1f else 0f).setDuration(120).start()
+        chip.translationX = (if (fits) (gap.left + gap.right - tools.width) / 2f else 0f)
+        chip.animate().cancel()
+        if (fresh) {
+            chip.visibility = VISIBLE
+            chip.alpha = 0f
+            chip.scaleX = 0.8f
+            chip.scaleY = 0.8f
+        }
+        chip.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).setInterpolator(Parts.SPRING).withEndAction(null).start()
+        if (run != null) postDelayed(hideChip, 4000)
+    }
+
+    fun hideChip() {
+        removeCallbacks(hideChip)
+        if (chip.visibility != VISIBLE) return
+        chip.isClickable = false
+        tools.animate().alpha(1f).setDuration(160).start()
+        chip.animate().cancel()
+        chip.animate().alpha(0f).scaleX(0.85f).scaleY(0.85f).setDuration(130).setInterpolator(Parts.LEAVE).withEndAction { chip.visibility = GONE }.start()
+    }
+
     // ------------------------------------------------------------------ 按键和面板
 
     private val nine = KeyPad(context, Layouts.GRID, this)
@@ -198,6 +245,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         setPadding(context.px(3), 0, context.px(3), 0)
         addView(tools, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(candidates, LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        addView(chip, LayoutParams(WRAP_CONTENT, context.px(38), Gravity.CENTER))
         addView(notice, LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
     private val column = LinearLayout(context).apply {
@@ -241,6 +289,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         addView(holder)
         addView(capsule)
         Feel.level = prefs.feel
+        Feel.pulsing = prefs.pulse
         setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.mandatorySystemGestures())
             v.setPadding(bars.left.coerceAtMost(context.px(48)), 0, bars.right.coerceAtMost(context.px(48)), bars.bottom + context.px(4))
@@ -299,7 +348,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         }
         candidates.visibility = if (next.active) VISIBLE else INVISIBLE
         tools.visibility = if (next.active) INVISIBLE else VISIBLE
-        if (next.active) hideNotice()
+        if (next.active) {
+            hideNotice()
+            hideChip()
+        }
         if (mode == ValleyIme.Mode.NINE) {
             // 键面只在开始拼、拼完时变，打字途中不重建。
             if (turned || nine.keys.isEmpty()) render()
@@ -376,11 +428,14 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     }
 
     /** 正在拼、正在点、开着面板或提示：这时不换深浅。 */
-    val busy get() = now.active || nine.touched || qwerty.touched || holder.visibility == VISIBLE || notice.visibility == VISIBLE || sizer != null || answer.shown
+    val busy get() = now.active || nine.touched || qwerty.touched || holder.visibility == VISIBLE || notice.visibility == VISIBLE || chip.visibility == VISIBLE || sizer != null || answer.shown
 
     /** 展开的一层等着点选时，点上面的栏就是不选了。 */
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-        if (e.actionMasked == MotionEvent.ACTION_DOWN && e.y < bar.bottom && (nine.dismiss() || qwerty.dismiss())) return true
+        if (e.actionMasked == MotionEvent.ACTION_DOWN && e.y < bar.bottom && (nine.dismiss() || qwerty.dismiss())) {
+            Feel.function(this)
+            return true
+        }
         return super.dispatchTouchEvent(e)
     }
 
@@ -426,6 +481,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         // 单手模式那两个圆钮也让开，不然压在波形上。
         handy.animate().alpha(0f).setDuration(120).start()
         hideNotice()
+        hideChip()
     }
 
     fun keys() {
@@ -435,7 +491,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         handy.animate().alpha(1f).setDuration(200).start()
     }
 
-    fun level(v: Float) = capsule.level(v)
+    fun level(v: Float) {
+        capsule.level(v)
+        if (capsule.recording) Feel.pulse(v)
+    }
 
     /** 粒子在光标处凝成字；返回该等多久再真正写字，飞不了就是 0。 */
     fun land(text: String): Long = if (prefs.particles) flight.land(caret, text) else 0
@@ -451,11 +510,13 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
 
     fun notice(text: String, action: String = "", keep: Boolean = false, close: (() -> Unit)? = null, run: (() -> Unit)? = null) {
         removeCallbacks(hideNotice)
+        hideChip()
         noticeClose = close
         noticeText.text = text
         noticeAction.text = action
         noticeAction.visibility = if (action.isEmpty()) GONE else VISIBLE
         noticeAction.setOnClickListener {
+            Feel.function(it)
             hideNotice()
             run?.invoke()
         }
@@ -529,8 +590,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         capsule.move(x + a[0] - b[0], y + a[1] - b[1])
     }
 
-    override fun wipe(back: Boolean) {
-        if (now.active) Pinyin.clear() else on.wipe(back)
+    override fun wipe(back: Boolean): Boolean {
+        if (!now.active) return on.wipe(back)
+        Pinyin.clear()
+        return true
     }
 
     override fun prime(on: Boolean) {
@@ -544,17 +607,22 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         if (k.id == KeyPad.SPACE && capsule.holding) capsule.drop()
     }
 
+    /** 按着说话时手指被系统的手势收走了：接着录，改成再点一下结束。 */
+    override fun lost(k: Key) {
+        if (k.id == KeyPad.SPACE && capsule.holding) capsule.release()
+    }
+
     override fun resting() = !now.active
     override fun retract(k: Key) = if (mode != ValleyIme.Mode.NINE || Pinyin.ready) on.delete() else Unit
-    override fun slide(steps: Int): Boolean = on.moveCursor(steps)
+    override fun slide(steps: Int): Int? = on.moveCursor(steps)
     override fun slid() = on.cursorDone()
 
     override fun fan(k: Key): List<String> = when {
         k.id == Layouts.DOT -> Layouts.OPERATORS
         k.id == "numbers" -> Layouts.boards(if (mode == ValleyIme.Mode.QWERTY) "九键" else "英文")
-        k.id == "emoji" -> Layouts.faces(prefs.recent("emoji"))
+        k.id == "emoji" -> Layouts.faces(prefs.often("emoji"))
         mode != ValleyIme.Mode.NINE -> emptyList()
-        k.id == Layouts.SEP -> if (now.active) now.readings.take(Layouts.CELLS) else Layouts.PUNCTUATION
+        k.id == Layouts.SEP -> if (now.active) now.readings.take(Layouts.CELLS) else Layouts.marks(prefs.often("symbols", 1.5f)) { prefs.score("symbols", it) }
         else -> Layouts.around(k)
     }
 
@@ -572,13 +640,14 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             k.id == Layouts.SEP && now.active -> Pinyin.read(s)
             s in Layouts.PAIRS -> {
                 on.type(s)
+                prefs.used("symbols", s)
                 // 光标留在一对中间，接着打就行。
-                if (on.moveCursor(0)) on.moveCursor(-1)
+                if (on.moveCursor(0) != null) on.moveCursor(-1)
                 on.cursorDone()
             }
             else -> {
                 on.type(s)
-                if (k.id == "emoji") prefs.used("emoji", s)
+                if (k.id == "emoji") prefs.used("emoji", s) else if (k.id == Layouts.SEP) prefs.used("symbols", s)
             }
         }
     }
@@ -648,8 +717,12 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         Triple("按键震感", listOf("关", "轻", "中", "重"), prefs.feel to { i: Int ->
             prefs.feel = i
             Feel.level = i
-            Feel.letter(this)
         }),
+        Triple("说话时跟着声音震", listOf("开", "关"), (if (prefs.pulse) 0 else 1) to { i: Int ->
+            prefs.pulse = i == 0
+            Feel.pulsing = prefs.pulse
+        }),
+        Triple("中文和英文、数字之间自动空格", listOf("开", "关"), (if (prefs.spacing) 0 else 1) to { i: Int -> prefs.spacing = i == 0 }),
         Triple("说话时的粒子", listOf("开", "关"), (if (prefs.particles) 0 else 1) to { i: Int ->
             prefs.particles = i == 0
             capsule.particles = prefs.particles

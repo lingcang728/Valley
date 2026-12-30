@@ -79,15 +79,30 @@ object Layouts {
 
     /** 手指按在左上角那格：往下一格是句号，往右一格是问号。 */
     val PUNCTUATION = listOf("，", "？", "…", "——", "。", "！", "：", "～", "、", "“”", "（）", "《》", "；", "‘’", "·", MORE)
+
+    /**
+     * 按用得多的调整标点那一层：默认的位置都不动，手指记得住；完整面板里常用、这里又没有的，才换掉最少用的那几格。
+     * [often] 是常用的，从多到少；[score] 是用得多不多。
+     */
+    fun marks(often: List<String>, score: (String) -> Float): List<String> {
+        val out = PUNCTUATION.toMutableList()
+        val spare = (1 until CELLS - 1).sortedWith(compareBy({ score(out[it]) }, { -it })).iterator()
+        for (s in often.filter { it !in PUNCTUATION }.take(5)) {
+            val i = spare.next()
+            if (score(s) > score(out[i])) out[i] = s
+        }
+        return out
+    }
+
     val PAIRS = setOf("“”", "‘’", "（）", "《》")
     val OPERATORS = listOf("+", "-", "×", "÷", "(", ")", "=", ".", "%", "/", ":", ",", "<", ">", "~", "#")
 
     /** 按住 123：左边数字滑到就打一个，右边一列换键盘。 */
     fun boards(other: String) = listOf("1", "2", "3", other, "4", "5", "6", "符号", "7", "8", "9", "设置", ".", "0", "@", "数字")
 
-    /** 表情从右边的键展开，最近用的放在离手指最近的格子。 */
-    fun faces(recent: List<String>): List<String> {
-        val all = (recent + FACES).distinct()
+    /** 表情从右边的键展开，越常用的离手指越近。 */
+    fun faces(often: List<String>): List<String> {
+        val all = (often + FACES).distinct()
         val near = listOf(6, 3, 11, 2, 10, 5, 1, 9, 7, 14, 4, 0, 8, 13, 12)
         return List(CELLS) { i -> if (i == CELLS - 1) MORE else all[near.indexOf(i)] }
     }

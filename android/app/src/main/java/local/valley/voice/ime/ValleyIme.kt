@@ -41,7 +41,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     private var secret = false
 
     private var phase = Dictation.Phase.IDLE.ordinal
-    /** 开口时的输入框；说完已经换了地方就不乱写。 */
+    /** 说完那一刻的输入框，字就写到这里；等字的时候又换了地方就不乱写。 */
     private var spokeAt = ""
 
     /** 说完却没能写进去的字，留在候选栏上等用户点。 */
@@ -51,11 +51,12 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     override fun onCreate() {
         super.onCreate()
+        Feel.open(this)
         voice = VoiceLink(this, this).also { it.open() }
         // 省电之类会临时关掉系统虚化，底色得跟着换，不然后面的界面会硬生生露出来。
         getSystemService(android.view.WindowManager::class.java).addCrossWindowBlurEnabledListener(mainExecutor, blurWatch)
         Pinyin.listener = { commit, now ->
-            if (commit.isNotEmpty()) currentInputConnection?.commitText(commit, 1)
+            if (commit.isNotEmpty()) put(commit)
             board?.compose(now)
         }
         Pinyin.start(this) { if (Pinyin.failed) board?.notice("词库没能打开，先用英文和语音") }
@@ -170,6 +171,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         if (restarting) return
         gone = null
         picking = null
+        moved()
+        spacious = false
         Pinyin.reset()
         board?.compose(Composition())
     }
@@ -177,6 +180,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         secret = ScreenReader.isSecret(info)
+        spacious = roomy(info)
         Pinyin.learning = !secret && info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
         if (!restarting) {
             mode = modeFor(info)
@@ -196,8 +200,6 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        // 键盘都收起来了就别再开着麦克风：已经说的照常识别，字留到下次弹出时给。
-        if (phase == Dictation.Phase.RECORDING.ordinal && !finishingInput) finishVoice(VoiceService.TYPE)
         Pinyin.reset()
         board?.compose(Composition())
         board?.release()
@@ -209,7 +211,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     override fun onWindowHidden() {
         super.onWindowHidden()
-        if (phase == Dictation.Phase.RECORDING.ordinal) finishVoice(VoiceService.TYPE)
+        // 正在录音也不停：切去别的应用、发张图片回来接着说。这期间由悬浮球显示和结束，见 VoiceService。
         voice.shown(false)
         board?.home()
     }
@@ -249,9 +251,56 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     }
 
     /** 直接上屏的字；正拼着就先把首选打出去。 */
-    override fun type(text: String) = Pinyin.flush { currentInputConnection?.commitText(text, 1) }
+    override fun type(text: String) = Pinyin.flush { put(text) }
 
-    override fun space() = Pinyin.space { currentInputConnection?.commitText(" ", 1) }
+    override fun space() = Pinyin.space { put(" ") }
+
+    // ------------------------------------------------------------------ 中英文之间的空格
+
+    /** 这个输入框适不适合自动留空格：网址、邮箱、密码、纯数字都不留。 */
+    private var spacious = false
+
+    private fun roomy(info: EditorInfo): Boolean {
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        return !secret && info.inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT && variation !in LATIN && variation != InputType.TYPE_TEXT_VARIATION_FILTER
+    }
+
+    /** 光标前的那个字。每打一个字都去问应用会拖慢手感，所以自己记着；光标被别人动过就忘掉，下次再问。 */
+    private var last: Char? = null
+    private var cursor = -1
+    private val expected = ArrayDeque<Int>()
+
+    /** 刚才替用户补了空格，打的又只是一个字：收回这个字时空格一起收回。 */
+    private var padded = false
+
+    /** 用户刚亲手删掉一个空格：这一下别又补回来。 */
+    private var refused = false
+
+    private fun moved() {
+        last = null
+        cursor = -1
+        expected.clear()
+        padded = false
+        refused = false
+    }
+
+    /** 上屏。[raw] 是原样写，不补空格。 */
+    private fun put(text: String, raw: Boolean = false) {
+        val ic = currentInputConnection ?: return
+        if (text.isEmpty()) return
+        val need = !raw && !refused && spacious && prefs.spacing && Spacing.matters(text[0]) &&
+            (last ?: ic.getTextBeforeCursor(1, 0)?.lastOrNull())?.let { Spacing.between(it, text[0]) } == true
+        val out = if (need) " $text" else text
+        ic.commitText(out, 1)
+        padded = need && text.length == 1
+        refused = false
+        last = text.last()
+        if (cursor >= 0) {
+            cursor += out.length
+            expected.addLast(cursor)
+            if (expected.size > 32) expected.removeFirst()
+        }
+    }
     override fun separator() = Pinyin.separator { board?.symbols() }
     override fun delete() = Pinyin.backspace(::deleteText)
 
@@ -262,10 +311,13 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
                 if (currentInputEditorInfo?.inputType == InputType.TYPE_NULL) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) else ic.commitText("\n", 1)
             else -> ic.performEditorAction(a)
         }
+        moved()
     }
 
     private fun deleteText() {
         val ic = currentInputConnection ?: return
+        val pair = padded
+        moved()
         if (!ic.getSelectedText(0).isNullOrEmpty()) {
             keep(ic.getSelectedText(0).toString(), "")
             ic.commitText("", 1)
@@ -278,7 +330,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         }
         // 一次删一个看得见的字，表情和组合字符不会只删半个。
         val it = BreakIterator.getCharacterInstance().apply { setText(before) }
-        val from = it.preceding(before.length)
+        val from = it.preceding(before.length).let { at -> if (pair && at > 0 && before[at - 1] == ' ') at - 1 else at }
+        refused = before.substring(from) == " "
         // 接着上次往前删的，拼到一起，下划时一次全回来。
         val more = gone?.takeIf { before.takeLast(TAIL) == goneTail }
         keep(before.substring(from) + more?.first.orEmpty(), more?.second.orEmpty())
@@ -295,33 +348,39 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         goneTail = ""
     }
 
-    override fun wipe(back: Boolean) {
-        val ic = currentInputConnection ?: return
+    override fun wipe(back: Boolean): Boolean {
+        val ic = currentInputConnection ?: return false
         if (back) {
-            val (before, after) = gone ?: return
+            val (before, after) = gone ?: return false
             gone = null
+            board?.hideChip()
+            moved()
             ic.beginBatchEdit()
             if (before.isNotEmpty()) ic.commitText(before, 1)
             // 光标回到原来的位置：后半段放在光标后面。
             if (after.isNotEmpty()) ic.commitText(after, 0)
             ic.endBatchEdit()
-            return
+            return true
         }
         val before = ic.getTextBeforeCursor(MOST, 0)?.toString().orEmpty()
         val after = ic.getTextAfterCursor(MOST, 0)?.toString().orEmpty()
         val picked = ic.getSelectedText(0)?.toString().orEmpty()
         // 手指按下时已经删了一个字，也算在这一次里。
         val more = gone?.takeIf { before.takeLast(TAIL) == goneTail }
-        if ((before + picked + after).isEmpty() && more == null) return
+        if ((before + picked + after).isEmpty() && more == null) return false
+        moved()
         ic.beginBatchEdit()
         if (picked.isNotEmpty()) ic.commitText("", 1)
         ic.deleteSurroundingText(before.length, after.length)
         ic.endBatchEdit()
         keep(before + picked + more?.first.orEmpty(), more?.second.orEmpty() + after)
-        undoable("已全部删除")
+        undoable()
+        return true
     }
 
-    private fun undoable(text: String) = board?.notice(text, if (gone == null) "" else "撤回") { wipe(true) }
+    private fun undoable() {
+        if (gone == null) board?.hideChip() else board?.chip("撤回") { wipe(true) }
+    }
 
     /** 正在用删除键往左选：[text] 是光标前的字，[end] 是光标在全文里的位置（应用不报就是 -1），[cuts] 是从光标往前每个字的边界。 */
     private class Picking(val text: String, val end: Int, val cuts: IntArray) {
@@ -344,7 +403,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         if (n == p.count) return n
         p.count = n
         if (p.end >= 0) ic.setSelection(p.end - (p.text.length - p.cuts[n]), p.end)
-        board?.notice(if (n == 0) "松手不删" else "松手删掉 $n 个字", keep = true)
+        if (n == 0) board?.hideChip() else board?.chip("松手删 $n 字")
         return n
     }
 
@@ -354,9 +413,10 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         val ic = currentInputConnection
         if (ic == null || !cut || p.count == 0) {
             if (p.end >= 0) ic?.setSelection(p.end, p.end)
-            board?.hideNotice()
+            board?.hideChip()
             return
         }
+        moved()
         val from = p.cuts[p.count]
         // 手指按下时已经删了一个字，也算在这一次里。
         val more = gone?.takeIf { p.text.takeLast(TAIL) == goneTail }
@@ -366,7 +426,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         ic.endBatchEdit()
         keep(p.text.substring(from) + more?.first.orEmpty(), more?.second.orEmpty())
         goneTail = p.text.substring(0, from).takeLast(TAIL)
-        undoable("已删掉 ${p.count} 个字")
+        undoable()
     }
 
     override fun switchMode(next: Mode?) {
@@ -384,12 +444,12 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     private var moving: Moving? = null
 
-    override fun moveCursor(steps: Int): Boolean {
-        val ic = currentInputConnection ?: return false
+    override fun moveCursor(steps: Int): Int? {
+        val ic = currentInputConnection ?: return null
         val m = moving ?: run {
-            val before = ic.getTextBeforeCursor(2000, 0)?.toString() ?: return false
+            val before = ic.getTextBeforeCursor(2000, 0)?.toString() ?: return null
             val after = ic.getTextAfterCursor(2000, 0)?.toString().orEmpty()
-            if (before.isEmpty() && after.isEmpty()) return false
+            if (before.isEmpty() && after.isEmpty()) return null
             val at = ic.getExtractedText(ExtractedTextRequest(), 0)?.let { it.startOffset + it.selectionStart } ?: -1
             val chars = BreakIterator.getCharacterInstance()
             chars.setText(before)
@@ -399,13 +459,14 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             Moving(at, back, ahead).also { moving = it }
         }
         val to = steps.coerceIn(-(m.back.size - 1), m.ahead.size - 1)
-        if (to == m.now) return steps == 0
+        if (to == m.now) return to
+        moved()
         if (m.at >= 0) {
             val p = m.at + if (to < 0) -m.back[-to] else m.ahead[to]
             ic.setSelection(p, p)
         } else repeat(kotlin.math.abs(to - m.now)) { sendDownUpKeyEvents(if (to < m.now) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT) }
         m.now = to
-        return true
+        return to
     }
 
     override fun cursorDone() {
@@ -414,7 +475,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     override fun paste() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)
-        if (clip.isNullOrEmpty()) board?.notice("剪贴板里没有文字") else type(clip.toString())
+        if (clip.isNullOrEmpty()) board?.notice("剪贴板里没有文字") else Pinyin.flush { put(clip.toString(), raw = true) }
     }
 
     override fun hide() = requestHideSelf(0)
@@ -423,6 +484,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     override fun edit(e: Sheet.Edit, selecting: Boolean) {
         val ic = currentInputConnection ?: return
+        moved()
         fun key(code: Int, meta: Int = 0) {
             val at = SystemClock.uptimeMillis()
             val all = meta or if (selecting) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
@@ -486,7 +548,6 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         pending = null
         voicedAt = 0
         Pinyin.flush {
-            spokeAt = here()
             board?.caret = null
             val ic = currentInputConnection
             ic?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR)
@@ -531,6 +592,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     }
 
     override fun voicePhase(phase: Int) {
+        // 说的时候可以随便换地方，说完那一刻在哪就写到哪。
+        if (this.phase == Dictation.Phase.RECORDING.ordinal && phase != this.phase) spokeAt = if (isInputViewShown) here() else ""
         this.phase = phase
         if (phase == Dictation.Phase.IDLE.ordinal) board?.keys() else board?.voice(phase)
     }
@@ -560,7 +623,9 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         }
         val app = currentInputEditorInfo?.packageName
         val field = currentInputEditorInfo?.fieldId ?: 0
-        ic.commitText(text, 1)
+        // 和光标后面的字之间也留个空。
+        val after = if (spacious && prefs.spacing) ic.getTextAfterCursor(1, 0)?.firstOrNull() else null
+        put(if (after != null && Spacing.between(text.last(), after)) "$text " else text)
         // 有的输入框会悄悄拒收。读得回来就核对，对不上就把字留给用户。
         main.postDelayed({
             if (here() != spokeAt) return@postDelayed
@@ -603,6 +668,14 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     override fun onUpdateSelection(oldStart: Int, oldEnd: Int, start: Int, end: Int, spanStart: Int, spanEnd: Int) {
         super.onUpdateSelection(oldStart, oldEnd, start, end, spanStart, spanEnd)
+        if (start == end && start in expected) {
+            while (expected.removeFirst() != start) Unit
+        } else {
+            val keep = refused
+            moved()
+            refused = keep
+            if (start == end) cursor = start
+        }
         main.removeCallbacks(report)
         if (voicedAt != 0L && SystemClock.elapsedRealtime() - voicedAt < WATCH_MS && here() == spokeAt) main.postDelayed(report, 900)
     }
@@ -618,7 +691,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         if (secret) return
         board?.notice(text, "插入", keep = true, close = { pending = null }) {
             pending = null
-            currentInputConnection?.commitText(text, 1)
+            put(text)
         }
         copy(text)
     }

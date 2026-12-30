@@ -49,6 +49,9 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
     private var message: View? = null
 
     private val phase get() = dictation.phase
+
+    /** 键盘那边正在进行的口述。键盘收起后由球接着显示：点一下说完，长按取消。 */
+    private val guest get() = Dictation.active?.takeIf { it !== dictation && !VoiceService.keyboardShown }
     private var polishing = false
     private var was = Target(null, 0)
     private var lastNote = ""
@@ -256,7 +259,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
         val idle = phase == Dictation.Phase.IDLE
         // 山谷键盘自己带语音键，它在屏幕上时球让开；下拉开关收起的球也不出来。
         val wanted = !store.ballPaused && !VoiceService.keyboardShown && (typing || !store.onlyWhileTyping)
-        val show = !locked && (wanted || !idle)
+        val show = !locked && (wanted || !idle || guest != null)
         if (!show) {
             val b = ball ?: return
             if (hidingBall === b) return
@@ -271,6 +274,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
             }
             return
         }
+        stayAwake()
         val screen = wm.maximumWindowMetrics.bounds
         val half = px(BallView.WINDOW) / 2
         var cy = (screen.height() * store.ballY).toInt()
@@ -290,10 +294,17 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
             }
         } else {
             if (hidingBall === b) hidingBall = null
+            b.show(face())
             b.appearIn()
             if (b.right != store.ballRight) b.right = store.ballRight
             if (ballAt.x != targetX || ballAt.y != targetY) animateBallTo(targetX, targetY, b)
         }
+    }
+
+    /** 键盘那次口述搬到球上以后，屏幕也别熄。 */
+    private fun stayAwake() {
+        val on = Dictation.active?.takeIf { it === dictation || it === guest }?.phase == Dictation.Phase.RECORDING
+        if ((ballAt.flags and LayoutParams.FLAG_KEEP_SCREEN_ON != 0) != on) keepScreenOn(on)
     }
 
     /** 键盘顶起/落下时平滑过渡，不再瞬移。 */
@@ -345,6 +356,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
     // ------------------------------------------------------------------ 一次口述
 
     override fun tap() {
+        if (guest != null) return VoiceService.current?.tapped() ?: Unit
         when (phase) {
             Dictation.Phase.IDLE -> begin()
             Dictation.Phase.RECORDING -> {
@@ -357,10 +369,10 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
 
     /** 录音中或整理中长按悬浮球 0.45 秒：取消本次口述，整理结果不再上屏也不写历史。 */
     override fun cancel() {
-        if (dictation.cancel()) say("已取消")
+        if (if (guest != null) VoiceService.current?.dropped() == true else dictation.cancel()) say("已取消")
     }
 
-    override fun level(): Float = dictation.level
+    override fun level(): Float = (guest ?: dictation).level
 
     private fun begin() {
         dismissMessage()
@@ -371,7 +383,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
         }
     }
 
-    private fun face() = when (phase) {
+    private fun face() = when (guest?.phase ?: phase) {
         Dictation.Phase.IDLE -> BallView.State.IDLE
         Dictation.Phase.RECORDING -> BallView.State.LISTENING
         Dictation.Phase.WORKING -> if (polishing) BallView.State.POLISHING else BallView.State.WORKING

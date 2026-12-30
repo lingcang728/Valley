@@ -1,29 +1,116 @@
 package local.valley.voice.ime
 
+import android.content.Context
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.os.SystemClock
+import android.os.VibrationAttributes
+import android.os.VibrationEffect
+import android.os.VibratorManager
+import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.View
+import java.lang.reflect.Method
 
 /**
- * 按键手感。只用老的触感常量：ColorOS 会忽略安卓 14 之后新增的那些。
- * Find X9 上 CLOCK_TICK 是最脆的一下，KEYBOARD_TAP 稍实，LONG_PRESS 最重。
+ * 按键手感。ColorOS 在输入法里把轻触、长按、确认全换成同一个拖沓的波形，所以又飘又分不出轻重；
+ * 这里直接用它自家线性马达里 14 毫秒的短脆波形 [CRISP]，轻重只靠力度分。
+ * 不要换成更「有劲」的长波形：2 号力度最大，但要响 38 毫秒，手上就是「嗡」，用户 2026-12-30 明确否掉。
  */
 object Feel {
+    private const val CRISP = 288
+
+    /** 说话时最密多久跳一下，和没声音时隔多久轻轻提醒一下。只是提醒还在录，宁可少，不能连成一片。 */
+    private const val BEAT_MS = 450L
+    private const val REST_MS = 2500L
+
+    /** 一格一下最密隔多久。 */
+    private const val STEP_MS = 65L
+
     var level = 2
 
-    fun letter(v: View) = play(v, HapticFeedbackConstants.CLOCK_TICK, HapticFeedbackConstants.CLOCK_TICK, HapticFeedbackConstants.KEYBOARD_TAP)
-    fun function(v: View) = play(v, HapticFeedbackConstants.CLOCK_TICK, HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.LONG_PRESS)
+    /** 说话时跟着声音震。 */
+    var pulsing = true
 
-    /** 开始说话、说完、取消、长按生效。 */
-    fun mark(v: View) = play(v, HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.LONG_PRESS, HapticFeedbackConstants.LONG_PRESS)
+    private val touch = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH)
+    private val made = HashMap<Int, VibrationEffect?>()
+    private var motor: Any? = null
+    private var maker: Method? = null
+    private var vibrator: android.os.Vibrator? = null
 
-    /** 滑动移光标、拖滑杆时一格一下。 */
-    fun step(v: View) = play(v, HapticFeedbackConstants.CLOCK_TICK, HapticFeedbackConstants.CLOCK_TICK, HapticFeedbackConstants.CLOCK_TICK)
+    // 震动要跨进程，放到自己的线程上，打字那条线不等它。
+    private val hand by lazy { Handler(HandlerThread("valley-feel", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }.looper) }
+    private var quietUntil = 0L
+    private var beatAt = 0L
+    private var steppedAt = 0L
 
-    private fun play(v: View, light: Int, medium: Int, strong: Int) {
-        when (level) {
-            1 -> v.performHapticFeedback(light)
-            2 -> v.performHapticFeedback(medium)
-            3 -> v.performHapticFeedback(strong)
+    fun open(context: Context) {
+        if (vibrator != null) return
+        val app = context.applicationContext
+        vibrator = app.getSystemService(VibratorManager::class.java).defaultVibrator
+        runCatching {
+            val m = app.getSystemService("linearmotor") ?: return
+            maker = m.javaClass.getMethod("createWaveformEffect", Int::class.java, Int::class.java, Int::class.java)
+            motor = m
         }
+        hand.post { Log.i("ValleyIme", "feel motor=${effect(2400) != null}") }
+    }
+
+    /** 只在 [hand] 线程上调。 */
+    private fun effect(strength: Int): VibrationEffect? = made.getOrPut(strength) {
+        runCatching { maker?.invoke(motor, CRISP, strength, -1) as? VibrationEffect }.getOrNull()
+    }
+
+    fun letter(v: View) = play(v, 1000, 1700, 2400, HapticFeedbackConstants.KEYBOARD_TAP)
+    fun function(v: View) = play(v, 1200, 1900, 2400, HapticFeedbackConstants.KEYBOARD_TAP)
+
+    /** 开始说话、说完、长按生效。 */
+    fun mark(v: View) = play(v, 1500, 2200, 2400, HapticFeedbackConstants.LONG_PRESS)
+
+    /**
+     * 一格一下：滑光标、选字、连着删、拖滑杆、在展开层里挪。比按键轻一档，但要摸得到。
+     * 走得飞快时隔着点震，一下是一下，不会连成一片嗡。
+     */
+    fun step(v: View) {
+        val now = SystemClock.uptimeMillis()
+        if (now - steppedAt < STEP_MS) return
+        steppedAt = now
+        play(v, 800, 1300, 1900, HapticFeedbackConstants.CLOCK_TICK)
+    }
+
+    /** 全删是一重一轻往下落，放回来反过来，不看也分得清。 */
+    fun wipe(v: View) = twice(v, 2400, 1200)
+    fun restore(v: View) = twice(v, 1200, 2400)
+
+    private fun play(v: View, light: Int, medium: Int, strong: Int, plain: Int) {
+        if (level == 0) return
+        quietUntil = SystemClock.uptimeMillis() + BEAT_MS
+        beat(v, if (level == 1) light else if (level == 2) medium else strong, plain)
+    }
+
+    private fun beat(v: View, strength: Int, plain: Int) {
+        hand.post {
+            val e = effect(strength)
+            if (e == null) v.post { v.performHapticFeedback(plain) } else runCatching { vibrator?.vibrate(e, touch) }
+        }
+    }
+
+    private fun twice(v: View, first: Int, then: Int) {
+        if (level == 0) return
+        val soft = if (level == 1) 2 else 1
+        beat(v, first / soft, HapticFeedbackConstants.LONG_PRESS)
+        v.postDelayed({ beat(v, then / soft, HapticFeedbackConstants.LONG_PRESS) }, 80)
+    }
+
+    /** 正在听：说着话时稀疏地轻点，声音大一点就稍实一点；没声音时更久才点一下。[loud] 是 0 到 1。 */
+    fun pulse(loud: Float) {
+        if (!pulsing || level == 0) return
+        val now = SystemClock.uptimeMillis()
+        val talking = loud > 0.12f
+        if (now < quietUntil || now - beatAt < if (talking) BEAT_MS else REST_MS) return
+        beatAt = now
+        val strength = if (talking) 400 + (300 * loud).toInt() / 100 * 100 else 400
+        hand.post { effect(strength)?.let { runCatching { vibrator?.vibrate(it, touch) } } }
     }
 }
