@@ -446,7 +446,10 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
                 touches[e.getPointerId(p)]?.let { move(it, e.getX(p), e.getY(p), e.eventTime) }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                // 只有普普通通按一下才有弹起；滑动、长按、展开各有自己的震动。
+                var lone = false
                 touches.remove(e.getPointerId(i))?.let {
+                    lone = !it.sliding && !it.held && !it.picking && it.fan == null
                     fading[it.key.id] = it to SystemClock.uptimeMillis()
                     calm(it)
                     val f = it.fan
@@ -457,7 +460,10 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
                     else if (it.sliding && it.key.id != DELETE) on.slid()
                     else if (it.held) on.drop(it.key) else if (it.picking) on.picked(true) else commit(it)
                 }
-                if (touches.isEmpty()) timer.removeCallbacksAndMessages(null)
+                if (touches.isEmpty()) {
+                    timer.removeCallbacksAndMessages(null)
+                    if (lone) Feel.release()
+                }
             }
             MotionEvent.ACTION_CANCEL -> releaseAll()
         }
