@@ -40,11 +40,6 @@ class ImePrefs(context: Context) {
         get() = p.getInt("feel", 2)
         set(v) = edit { putInt("feel", v) }
 
-    /** 震动种类，存名字，以后增减种类不会串位。 */
-    var style: Feel.Style
-        get() = Feel.Style.entries.find { it.name == p.getString("feel_style", null) } ?: Feel.Style.MECHANICAL
-        set(v) = edit { putString("feel_style", v.name) }
-
     var toolsRight: Boolean
         get() = p.getBoolean("tools_right", true)
         set(v) = edit { putBoolean("tools_right", v) }

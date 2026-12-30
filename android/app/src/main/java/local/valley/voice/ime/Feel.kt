@@ -15,27 +15,21 @@ import java.lang.reflect.Method
 
 /**
  * 按键手感。ColorOS 在输入法里把轻触、长按、确认全换成同一个拖沓的波形，所以又飘又分不出轻重；
- * 这里直接点它自家线性马达的波形，有哪几种见 [Style]，轻重只靠力度分。
+ * 这里直接点它自家线性马达的波形，轻重只靠力度分。
  * 不要换成更「有劲」的长波形：2 号力度最大，但要响 38 毫秒，手上就是「嗡」，用户 2026-12-30 明确否掉。
  */
 object Feel {
     /**
-     * 震动的种类，波形编号来自手机的 `/my_product/etc/vibrator/effect_waveform.xml`。
-     * 真键盘的感觉在于按下一声、弹起一声，所以有 [up] 的在松手时再来一下。
+     * 系统的「仿真键盘」，按下和弹起是配好的一对，波形编号来自手机的 `/my_product/etc/vibrator/effect_waveform.xml`。
+     * 真键盘的感觉在于按下一声、弹起一声。用户 2026-12-30 试过六种后只留这一种。
      */
-    enum class Style(val title: String, val down: Int, val up: Int = 0) {
-        /** 系统的「仿真键盘」，按下和弹起是配好的一对。 */
-        MECHANICAL("机械", 302, 303),
-        QUIET("静音", 304, 305),
+    private const val DOWN = 302
+    private const val UP = 303
 
-        /** 雷蛇给系统做的段落轴、线性轴，只有按下。 */
-        CLICKY("段落", 288),
-        LINEAR("线性", 289),
-        GRAIN("颗粒", 68),
-        DOT("点触", 10),
-    }
+    /** 一格一下用的最短波形。 */
+    private const val DOT = 10
 
-    /** 说话时的提醒固定用这个最短的，不跟着种类变。 */
+    /** 说话时的提醒用的短脆波形。 */
     private const val CRISP = 288
 
     /** 弹起那一下离按下至少隔多久，挨太近两下会糊成一下。 */
@@ -49,12 +43,6 @@ object Feel {
     private const val STEP_MS = 65L
 
     var level = 2
-
-    @Volatile
-    var style = Style.MECHANICAL
-
-    /** 这台手机能不能挑种类；别的手机只有系统自带的那一种。 */
-    val choosable get() = maker != null
 
     /** 说话时跟着声音震。 */
     var pulsing = true
@@ -95,10 +83,9 @@ object Feel {
 
     /** 手指抬起来，键弹回去的那一下。下一个键已经按下就不弹了，不然会把它的震动顶掉。 */
     fun release() {
-        val wave = style.up
-        if (level == 0 || wave == 0 || !choosable) return
+        if (level == 0 || maker == null) return
         val strength = if (level == 1) 1000 else if (level == 2) 1700 else 2400
-        hand.postAtTime({ effect(wave, strength)?.let { runCatching { vibrator?.vibrate(it, touch) } } }, rise, maxOf(SystemClock.uptimeMillis(), downAt + UP_MS))
+        hand.postAtTime({ effect(UP, strength)?.let { runCatching { vibrator?.vibrate(it, touch) } } }, rise, maxOf(SystemClock.uptimeMillis(), downAt + UP_MS))
     }
 
     /** 开始说话、说完、长按生效。 */
@@ -106,30 +93,30 @@ object Feel {
 
     /**
      * 一格一下：滑光标、选字、连着删、拖滑杆、在展开层里挪。比按键轻一档，但要摸得到。
-     * 固定用最短的 [Style.DOT]：机械那条要响 35 毫秒，连着来就糊成一片嗡。走得飞快时也隔着点震。
+     * 固定用最短的 [DOT]：按键那条要响 35 毫秒，连着来就糊成一片嗡。走得飞快时也隔着点震。
      */
     fun step(v: View) {
         val now = SystemClock.uptimeMillis()
         if (now - steppedAt < STEP_MS) return
         steppedAt = now
-        play(v, 800, 1300, 1900, HapticFeedbackConstants.CLOCK_TICK, Style.DOT)
+        play(v, 800, 1300, 1900, HapticFeedbackConstants.CLOCK_TICK, DOT)
     }
 
     /** 全删是一重一轻往下落，放回来反过来，不看也分得清。 */
     fun wipe(v: View) = twice(v, 2400, 1200)
     fun restore(v: View) = twice(v, 1200, 2400)
 
-    private fun play(v: View, light: Int, medium: Int, strong: Int, plain: Int, kind: Style = style) {
+    private fun play(v: View, light: Int, medium: Int, strong: Int, plain: Int, wave: Int = DOWN) {
         if (level == 0) return
         quietUntil = SystemClock.uptimeMillis() + BEAT_MS
-        beat(v, if (level == 1) light else if (level == 2) medium else strong, plain, kind)
+        beat(v, if (level == 1) light else if (level == 2) medium else strong, plain, wave)
     }
 
-    private fun beat(v: View, strength: Int, plain: Int, kind: Style = style) {
+    private fun beat(v: View, strength: Int, plain: Int, wave: Int = DOWN) {
         downAt = SystemClock.uptimeMillis()
         hand.removeCallbacksAndMessages(rise)
         hand.post {
-            val e = effect(kind.down, strength)
+            val e = effect(wave, strength)
             if (e == null) v.post { v.performHapticFeedback(plain) } else runCatching { vibrator?.vibrate(e, touch) }
         }
     }

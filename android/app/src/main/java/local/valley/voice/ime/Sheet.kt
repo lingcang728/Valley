@@ -3,7 +3,6 @@ package local.valley.voice.ime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -66,32 +65,18 @@ class Sheet(context: Context, title: String, back: () -> Unit) : LinearLayout(co
         }
     }
 
-    /** 一行一个切换器。[keys] 是放在第一行下面的几颗试按的键。 */
-    @SuppressLint("ClickableViewAccessibility")
-    fun choices(rows: List<Triple<String, List<String>, Pair<Int, (Int) -> Unit>>>, keys: String = "") = apply {
+    /** 一行一个切换器。 */
+    fun choices(vararg rows: Triple<String, List<String>, Pair<Int, (Int) -> Unit>>) = apply {
         body(LinearLayout(context).apply {
             orientation = VERTICAL
             setPadding(context.px(16), context.px(6), context.px(16), context.px(10))
-            rows.forEachIndexed { i, (title, names, state) ->
+            for ((title, names, state) in rows) {
                 addView(UiKit.label(context, title, UiKit.FS_BODY, R.color.muted).apply { setPadding(context.px(4), context.px(8), 0, context.px(8)) })
                 addView(Segment(context, names, state.first) {
                     state.second(it)
                     Feel.function(this)
                     postDelayed({ Feel.release() }, 110)
                 }.apply { isHapticFeedbackEnabled = false }, LayoutParams(MATCH_PARENT, context.px(44)))
-                if (i == 0 && keys.isNotEmpty()) addView(LinearLayout(context).apply {
-                    for (k in keys) addView(Parts.button(context, k.toString(), radiusDp = 14) {}.apply {
-                        setOnClickListener(null)
-                        setOnTouchListener { v, e ->
-                            when (e.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> Feel.letter(v)
-                                MotionEvent.ACTION_UP -> Feel.release()
-                            }
-                            false
-                        }
-                        isClickable = true
-                    }, LayoutParams(0, context.px(48), 1f).apply { setMargins(context.px(3), context.px(10), context.px(3), 0) })
-                })
             }
         })
     }

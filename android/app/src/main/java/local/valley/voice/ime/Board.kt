@@ -289,7 +289,6 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         addView(holder)
         addView(capsule)
         Feel.level = prefs.feel
-        Feel.style = prefs.style
         Feel.pulsing = prefs.pulse
         setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.mandatorySystemGestures())
@@ -714,11 +713,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         openSheet(shelf())
     }
 
-    private fun feel() = Sheet(context, "手感", ::closeSheet).choices(listOfNotNull(
-        if (!Feel.choosable) null else Triple("震动种类", Feel.Style.entries.map { it.title }, prefs.style.ordinal to { i: Int ->
-            prefs.style = Feel.Style.entries[i]
-            Feel.style = prefs.style
-        }),
+    private fun feel() = Sheet(context, "手感", ::closeSheet).choices(
         Triple("震动轻重", listOf("关", "轻", "中", "重"), prefs.feel to { i: Int ->
             prefs.feel = i
             Feel.level = i
@@ -732,7 +727,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             prefs.particles = i == 0
             capsule.particles = prefs.particles
         }),
-    ), keys = "试打几下")
+    )
 
     override fun fold() = on.hide()
     override fun speak(held: Boolean) {
