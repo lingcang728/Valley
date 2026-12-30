@@ -386,11 +386,6 @@ impl Engine {
         Ok(Self { next,errors,failure:None,child, stdin, replies: rx, ready: false })
     }
 
-    /// 非阻塞检查推理进程是否已发出就绪信号（避免录音期间一直以为模型没就绪而跳过分段）。
-    pub fn poll_ready(&mut self) -> bool {
-        self.wait_ready(Duration::ZERO).is_ok()
-    }
-
     pub fn wait_ready(&mut self, timeout: Duration) -> Result<u64, String> {
         let start = Instant::now();
         while !self.ready {

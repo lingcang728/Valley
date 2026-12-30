@@ -1694,11 +1694,6 @@ async fn test_polish_api(base: String, key: String, model: String) -> Result<Str
 }
 
 #[tauri::command]
-fn preview_dictionary(text: String) -> Vec<dict::PreviewPart> {
-    dict::preview(&text)
-}
-
-#[tauri::command]
 fn get_words() -> Result<dict::WordsFile, String> {
     dict::get_words()
 }
@@ -1900,7 +1895,6 @@ pub fn run() {
             models::download_model,
             models::cancel_model_download,
             models::install_engine,
-            preview_dictionary,
             get_words,
             save_word,
             set_word_state,

@@ -6,17 +6,6 @@ use serde_json::json;
 pub use valley_text::guard;
 pub use valley_text::polish::*;
 
-/// 深度润色（OpenAI 兼容 API），接口取自设置。第二个返回值是这次请求的用量（请求没发出去或没返回就是 None）。
-pub fn run_deep(
-    cfg: &crate::config::Config,
-    text: &str,
-    dict_hits: &[String],
-    candidate_terms: &[String],
-    screen: &str,
-) -> (PolishOutcome, Option<ApiUsage>) {
-    valley_text::polish::run_deep(&cfg.deep_api(), text, dict_hits, candidate_terms, screen)
-}
-
 /// 评测和调试用（`valley.exe --pipeline [数据目录]`）：走和正式版同一份文字管线（`valley_text::pipeline`）。
 /// 数据目录缺省是 `%APPDATA%\local.valley.voice`，词典、学到的词和整理接口都从那里读。
 /// 每行读 `{"segments":[["识别原文", 是否带上一段重叠], …]}`（或只给 `"text"`，当一段），可选 `"mode":"deep"`、`"screen"`；

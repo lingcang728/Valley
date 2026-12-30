@@ -269,12 +269,6 @@ impl Recorder {
         }
         rx.recv().unwrap_or((Vec::new(), 16000, 0, Vec::new()))
     }
-
-    /// 停止录音，返回 16 kHz 单声道样本。
-    pub fn stop(&self) -> Vec<f32> {
-        let (raw, rate) = self.stop_raw();
-        resample(&raw, rate)
-    }
 }
 
 fn device_label(dev: &cpal::Device) -> (String, String) {

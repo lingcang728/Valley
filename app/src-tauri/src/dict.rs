@@ -125,26 +125,6 @@ pub fn with<R>(f: impl FnOnce(&Dict) -> R) -> R {
     f(&cell().read().unwrap().dict)
 }
 
-pub fn apply(text: &str) -> (String, Vec<String>) {
-    cell().read().unwrap().dict.apply(text)
-}
-
-pub fn candidates_for(text: &str, max_terms: usize) -> Vec<String> {
-    cell().read().unwrap().dict.candidates_for(text, max_terms)
-}
-
-pub fn is_canonical(word: &str) -> bool {
-    cell().read().unwrap().dict.is_canonical(word)
-}
-
-pub fn terms_in(text: &str) -> Vec<String> {
-    cell().read().unwrap().dict.terms_in(text)
-}
-
-pub fn preview(text: &str) -> Vec<PreviewPart> {
-    cell().read().unwrap().dict.preview(text)
-}
-
 pub fn get_words() -> Result<WordsFile, String> {
     let st = cell().read().unwrap();
     st.ensure_loaded()?;

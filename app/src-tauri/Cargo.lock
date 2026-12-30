@@ -4514,7 +4514,6 @@ dependencies = [
  "png",
  "qrcode",
  "rcgen",
- "regex",
  "rusqlite",
  "rustls",
  "serde",

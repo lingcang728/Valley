@@ -1,5 +1,4 @@
 import { Component, memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { invoke } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { lessMotion, type ThemeOrigin } from '@alightjs/core'
 import { IconProvider, SegmentTrack, type SegmentItem } from '@alightjs/react'
