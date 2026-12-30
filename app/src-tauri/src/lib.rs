@@ -45,10 +45,14 @@ use valley_text::rolling::{Ask, Rolling};
 use valley_text::speech::decode_piece;
 use valley_text::speech::{Decoded, Piece};
 
-/// 按住模式下短于这个时长当误触，不识别。
+/// 按住模式下短于这个时长当误触，不识别；点按模式下短于这个时长收到重复说话键当抖动/回声忽略，避免秒停报「没有听到说话」。
 const MIN_HOLD: Duration = Duration::from_millis(280);
 /// 结束录音前多采 200ms 尾音，避免 WASAPI 缓冲截断最后一个字的辅音。
 const TAIL_CAPTURE_MS: u64 = 200;
+
+fn is_toggle_bounce(started: Instant, pressed: Instant) -> bool {
+    pressed.saturating_duration_since(started) < MIN_HOLD
+}
 
 /// 胶囊窗口显示什么。前端收到的是小写字符串（`capsule/main.tsx` 的 `CapsuleState`）。
 #[derive(Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1083,6 +1087,10 @@ impl Controller {
                     OVERLAY.orb.store(0, Ordering::Release);
                     self.start(at, None, false);
                 } else if !hold {
+                    if self.recording.as_ref().is_some_and(|st| is_toggle_bounce(st.t0, at)) {
+                        trace!("忽略开录 {}ms 内的重复说话键", at.saturating_duration_since(self.recording.as_ref().unwrap().t0).as_millis());
+                        return;
+                    }
                     self.finish(at, typeless::EndedBy::TalkKey);
                 }
             }
@@ -2012,6 +2020,15 @@ mod pipeline_tests {
             assert_eq!(message.note.contains("已复制"), copied);
             assert_eq!(message.note.contains("复制失败"), !copied);
         }
+    }
+
+    #[test]
+    fn toggle_mode_ignores_immediate_double_trigger_bounce() {
+        let opened = Instant::now();
+        assert!(is_toggle_bounce(opened, opened));
+        assert!(is_toggle_bounce(opened, opened + Duration::from_millis(125)));
+        assert!(is_toggle_bounce(opened, opened + Duration::from_millis(279)));
+        assert!(!is_toggle_bounce(opened, opened + Duration::from_millis(280)));
     }
 
     #[test]

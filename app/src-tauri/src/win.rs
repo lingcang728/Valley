@@ -103,6 +103,18 @@ const TYPELESS_REARM_MAX_DEFERS: u8 = 20;
 
 const HOTKEY_ID_TALK: i32 = 1;
 const HOTKEY_ID_PASTE: i32 = 2;
+/// 说话键与粘贴键的最小去抖间隔（ms），防鼠标微动双击、宏重复或外部延迟回放误触发。
+const TALK_DEBOUNCE_MS: u64 = 150;
+
+#[inline]
+fn talk_debounced(last_ms: u64, now_ms: u64) -> bool {
+    last_ms != 0 && now_ms.saturating_sub(last_ms) < TALK_DEBOUNCE_MS
+}
+
+#[inline]
+fn should_release_talk_on_heal(talk: u64, raw_down: &[AtomicU64; 4]) -> bool {
+    !packed_all_down(talk, raw_down)
+}
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 pub(crate) fn now_ms() -> u64 {
@@ -802,13 +814,16 @@ unsafe fn heal_ll_hook_if_needed(current_vk: u32, talk: u64) {
     for i in 0..4 {
         DOWN[i].store(RAW_DOWN[i].load(Ordering::Relaxed), Ordering::Relaxed);
     }
+    clear_bits(&DOWN_INJECTED);
     clear_bits(&SWALLOWED);
-    TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
-    if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
-        RAW_OWNED_TALK.store(false, Ordering::Relaxed);
-        send(Key::TalkUp);
+    if should_release_talk_on_heal(talk, &RAW_DOWN) {
+        TALK_TRIGGER_VK.store(0, Ordering::Relaxed);
+        if TALK_ACTIVE.swap(false, Ordering::Relaxed) {
+            RAW_OWNED_TALK.store(false, Ordering::Relaxed);
+            send(Key::TalkUp);
+        }
+        TALK_OTHER.store(false, Ordering::Relaxed);
     }
-    TALK_OTHER.store(false, Ordering::Relaxed);
     st.hook = install_ll_hook();
     st.last_reinstall = Instant::now();
 }
@@ -1024,7 +1039,7 @@ unsafe fn handle_raw_input(lparam: LPARAM) {
         send(Key::TalkAbort);
     }
     if packed_complete(talk, vk, &RAW_DOWN) && !TALK_ACTIVE.load(Ordering::Relaxed) {
-        if now.saturating_sub(LAST_TALK_FIRE_MS.load(Ordering::Relaxed)) >= 150 {
+        if !talk_debounced(LAST_TALK_FIRE_MS.load(Ordering::Relaxed), now) {
             LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
             TALK_ACTIVE.store(true, Ordering::Relaxed);
             TALK_OTHER.store(false, Ordering::Relaxed);
@@ -1274,6 +1289,9 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
     let vk = kb.vkCode & 0xFF;
     record_hook_seen(vk, down, now);
     if kb.flags.0 & LLKHF_INJECTED.0 != 0 && kb.dwExtraInfo == OURS {
+        if packed_contains(TALK.load(Ordering::Relaxed), vk) {
+            trace_key(now, vk, down, Some(OURS));
+        }
         return false;
     }
     let injected = kb.flags.0 & LLKHF_INJECTED.0 != 0;
@@ -1381,6 +1399,13 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         && chord_source_consistent(talk, &DOWN_INJECTED)
         && !TALK_ACTIVE.load(Ordering::Relaxed)
     {
+        if talk_debounced(LAST_TALK_FIRE_MS.load(Ordering::Relaxed), now) {
+            if !crate::typeless::shared() && !is_modifier(vk) {
+                set_bit(&SWALLOWED, vk, true);
+                return true;
+            }
+            return false;
+        }
         LAST_TALK_FIRE_MS.store(now, Ordering::Relaxed);
         TALK_ACTIVE.store(true, Ordering::Relaxed);
         TALK_OTHER.store(false, Ordering::Relaxed);
@@ -2215,6 +2240,24 @@ mod tests {
         // 全注入（如鼠标宏 0x484B 同时注入 LCtrl + LAlt）：允许触发。
         set_bit(&inj, VK_LMENU_U32, true);
         assert!(chord_source_consistent(talk, &inj));
+    }
+
+    #[test]
+    fn talk_debounce_and_heal_preserve_active_hold() {
+        // 首次触发（last=0）即使在进程刚启动 <150ms 内也不拦截；150ms 内的重复脉冲按抖动/回声丢弃。
+        assert!(!talk_debounced(0, 50));
+        assert!(talk_debounced(1_000, 1_080));
+        assert!(talk_debounced(1_000, 1_149));
+        assert!(!talk_debounced(1_000, 1_150));
+
+        // Raw Input 自愈重装钩子时，若说话组合键仍在物理按住，绝不强行发 TalkUp 中断按住说话。
+        let talk = pack(&[VK_LCONTROL_U32, VK_LMENU_U32]);
+        let raw = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        set_bit(&raw, VK_LCONTROL_U32, true);
+        set_bit(&raw, VK_LMENU_U32, true);
+        assert!(!should_release_talk_on_heal(talk, &raw));
+        set_bit(&raw, VK_LMENU_U32, false);
+        assert!(should_release_talk_on_heal(talk, &raw));
     }
 }
 
