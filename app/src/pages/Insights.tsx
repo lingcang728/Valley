@@ -56,6 +56,9 @@ interface DayLatency {
   paired_count: number
   paired_valley_med_ms: number | null
   paired_typeless_med_ms: number | null
+  paired_valley_wins: number
+  paired_ties: number
+  paired_typeless_wins: number
 }
 
 interface LatencyInsights {
@@ -621,11 +624,17 @@ function LatencyLab({ data, defaultOpen }: { data?: LatencyInsights; defaultOpen
   if (!data) return null
   const p = data.paired
   const winRate = p.count > 0 ? Math.round((p.valley_wins / p.count) * 100) + '%' : '—'
+  // 全部历史会盖住最近的变化，所以主看近 7 天，全部只作参照。
+  const week = rows.slice(-7).reduce(
+    (a, r) => ({ n: a.n + (r.stat?.paired_count ?? 0), wins: a.wins + (r.stat?.paired_valley_wins ?? 0) }),
+    { n: 0, wins: 0 },
+  )
+  const weekRate = week.n > 0 ? Math.round((week.wins / week.n) * 100) + '%' : '—'
   const h = hover !== null ? rows[hover] : null
   const hs = h?.stat
 
   const summaryLine = p.count > 0
-    ? `同句双录 ${count(p.count)} 对 · 山谷中位数 ${sec(p.valley_med_ms)} vs Typeless ${sec(p.typeless_med_ms)} · 山谷更快 ${winRate}`
+    ? `同句双录 ${count(p.count)} 对 · 山谷中位数 ${sec(p.valley_med_ms)} vs Typeless ${sec(p.typeless_med_ms)} · 山谷更快：近 7 天 ${weekRate}，全部 ${winRate}`
     : '按需展开查看山谷与 Typeless 历史转录耗时对比'
 
   const hoverSummary = () => {
@@ -643,7 +652,7 @@ function LatencyLab({ data, defaultOpen }: { data?: LatencyInsights; defaultOpen
       const split = hs.valley_asr_med_ms && hs.valley_polish_med_ms
         ? `（识别 ${sec(hs.valley_asr_med_ms)} + 整理 ${sec(hs.valley_polish_med_ms)}）`
         : ''
-      return `${dayLabel(h.date)} · 同句 ${hs.paired_count} 对 · 山谷 ${sec(hs.paired_valley_med_ms)}${split} · Typeless ${sec(hs.paired_typeless_med_ms)}${verText}`
+      return `${dayLabel(h.date)} · 同句 ${hs.paired_count} 对（山谷快 ${hs.paired_valley_wins} · 持平 ${hs.paired_ties} · Typeless 快 ${hs.paired_typeless_wins}） · 山谷 ${sec(hs.paired_valley_med_ms)}${split} · Typeless ${sec(hs.paired_typeless_med_ms)}${verText}`
     }
     const parts: string[] = []
     if (hs.valley_count > 0) {
@@ -712,7 +721,7 @@ function LatencyLab({ data, defaultOpen }: { data?: LatencyInsights; defaultOpen
                   <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                     <Stat label="山谷中位数" value={sec(p.valley_med_ms)} tone="brand" roll />
                     <Stat label="Typeless 中位数" value={sec(p.typeless_med_ms)} roll />
-                    <Stat label="同句山谷更快" value={winRate} roll />
+                    <Stat label={`近 7 天山谷更快（${count(week.n)} 对）`} value={weekRate} roll />
                     <Stat
                       label="识别 + 整理"
                       value={p.valley_asr_med_ms || p.valley_polish_med_ms ? `${sec(p.valley_asr_med_ms)} + ${sec(p.valley_polish_med_ms)}` : '—'}
@@ -760,9 +769,16 @@ function LatencyLab({ data, defaultOpen }: { data?: LatencyInsights; defaultOpen
                     })}
                   </div>
                 </div>
-                <div className="mt-1.5 flex justify-between text-meta text-faint tabular-nums">
+                <div className="mt-1 hidden gap-[3px] text-center text-meta text-faint tabular-nums md:flex">
+                  {rows.map((r, i) => (
+                    <span key={i} className={'min-w-0 flex-1 ' + (hover === i ? 'text-ink' : '')}>
+                      {(effectiveScope === 'paired' ? r.stat?.paired_count : r.stat?.valley_count) || ''}
+                    </span>
+                  ))}
+                </div>
+                <div className="mt-1 flex justify-between text-meta text-faint tabular-nums">
                   <span>{rows[0].date.getMonth() + 1}/{rows[0].date.getDate()}</span>
-                  <span>近 30 天每天中位数</span>
+                  <span>近 30 天每天中位数，柱下是当天{effectiveScope === 'paired' ? '双录对数' : '山谷条数'}</span>
                   <span>今天</span>
                 </div>
                 <p className="mt-1.5 min-h-[1.5em] text-hint text-muted tabular-nums">{hoverSummary()}</p>

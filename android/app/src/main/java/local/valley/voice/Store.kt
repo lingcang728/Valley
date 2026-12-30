@@ -39,6 +39,21 @@ class Store(context: Context) {
         get() = prefs.getBoolean("only_typing", true)
         set(v) = prefs.edit().putBoolean("only_typing", v).apply()
 
+    /** 用户从通知或下拉开关把球收起来了（服务还在，随时能放出来）。 */
+    var ballPaused: Boolean
+        get() = prefs.getBoolean("ball_paused", false)
+        set(v) = prefs.edit().putBoolean("ball_paused", v).apply()
+
+    /** 下拉面板里已经有悬浮球开关了。 */
+    var tileAdded: Boolean
+        get() = prefs.getBoolean("tile_added", false)
+        set(v) = prefs.edit().putBoolean("tile_added", v).apply()
+
+    /** 历史页上次选的来源：all / valley（电脑）/ phone。 */
+    var historyScope: String
+        get() = prefs.getString("history_scope", "all").orEmpty().ifBlank { "all" }
+        set(v) = prefs.edit().putString("history_scope", v).apply()
+
     /** 这台手机的持久化设备编号（同步用，首次生成后不变）。 */
     val deviceId: String
         get() {
@@ -93,6 +108,11 @@ class Store(context: Context) {
     var translateLang: String
         get() = prefs.getString("translate_lang", "en").orEmpty().ifBlank { "en" }
         set(v) = prefs.edit().putString("translate_lang", v).apply()
+
+    /** 键盘按住说话滑到「翻译」时译成什么语言。 */
+    var voiceLang: String
+        get() = prefs.getString("voice_lang", "en").orEmpty().ifBlank { "en" }
+        set(v) = prefs.edit().putString("voice_lang", v).apply()
 
     val paired: Boolean get() = prefs.contains("lan_peer")
     var lanPeer: String

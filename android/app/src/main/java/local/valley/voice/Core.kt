@@ -19,6 +19,7 @@ object Core {
     external fun unload()
     external fun modelRuntimeState(): String
     external fun start(modelPath: String, seq: Long)
+    external fun polishAhead(how: String, seq: Long)
     external fun setLanAsr(on: Boolean)
     external fun push(samples: ShortArray, n: Int)
     external fun pushScreen(title: String, before: String, after: String, visible: String, ms: Int)
@@ -58,6 +59,9 @@ object Core {
 
     // DeepSeek 连通测速与历史卡片单条翻译 JNI（不占 STORE/DICT 锁）
     external fun testApi(base: String, key: String, model: String): String
+    const val API = "https://api.deepseek.com"
+    const val CLOUD_MODEL = "deepseek-flash"
+    external fun askText(base: String, key: String, model: String, question: String, selected: String): String
     external fun translateText(base: String, key: String, model: String, text: String, langZh: String, langNative: String): String
 
     // 改词自动学词 JNI（共用 valley-text::learn）

@@ -40,6 +40,7 @@ use decode::{Decoder, Pending};
 use engine::Style;
 use config::{Mode, Trigger};
 use win::{Focus, Key};
+use valley_text::rolling::{Ask, Rolling};
 #[cfg(test)]
 use valley_text::speech::decode_piece;
 use valley_text::speech::{Decoded, Piece};
@@ -492,6 +493,8 @@ struct Recording {
     lead: usize,
     /// 上一段识别出的原文，用来去掉下一段开头的重复。
     last_raw: String,
+    /// 边说边整理好的前文（见 `valley_text::rolling`）。
+    rolling: Mutex<Rolling>,
 }
 
 impl Recording {
@@ -524,6 +527,28 @@ impl Recording {
             diag_segs: Vec::new(),
             lead: 0,
             last_raw: String::new(),
+            rolling: Default::default(),
+        }
+    }
+
+    /// 又定稿了一段：说话的时候就把前文整理掉，松键后只剩最后几句。
+    fn polish_ahead(&self) {
+        if self.cfg.mode != Mode::Deep { return; }
+        let faithful = text::join_parts(&self.committed_aliased);
+        let ask = self.ask(faithful, self.cfg.style_for_app(&self.focus_app));
+        self.rolling.lock().unwrap().advance(ask);
+    }
+
+    fn ask(&self, faithful: String, style: polish::PolishStyle) -> Ask {
+        let api = self.cfg.deep_api();
+        Ask {
+            terms: if api.ready() { dict::with(|d| pipeline::terms(d, &faithful)) } else { Vec::new() },
+            // 屏幕长了按和这次口述的相关度挑行（valley_text::screen::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
+            screen: self.screen.get().map(|_| self.screen.deep_for(&faithful)).unwrap_or_default(),
+            api,
+            faithful,
+            hits: self.committed_hits.clone(),
+            style,
         }
     }
 
@@ -982,6 +1007,7 @@ impl Controller {
                     let consumed = pending.consumed;
                     st.pending = None;
                     st.commit_segment(out.unwrap_or_else(|_| Err("识别线程已退出".into())), consumed);
+                    st.polish_ahead();
                 },
                 default(self.next_level.saturating_duration_since(Instant::now())) => return Err(RecvTimeoutError::Timeout),
             }
@@ -1406,21 +1432,18 @@ impl Controller {
         if !control.raw && st.cfg.mode == Mode::Deep && style != polish::PolishStyle::Faithful {
             show(&self.app, st.target, Capsule { state: CapsuleState::Working, note: "整理中".into(), ..Default::default() });
             let (ptx, prx) = mpsc::bounded(1);
-            let src = faithful.to_owned();
-            let hits = st.committed_hits.clone();
             let api = st.cfg.deep_api();
             // 屏幕文字一起发给 DeepSeek 纠错（2026-12-15 A/B 差别很大）。短句松键时后台可能还没读完，最多再等 400 ms。
             let until = Instant::now() + Duration::from_millis(400);
             while api.ready() && st.screen.get().is_none() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            // 屏幕长了按和这次口述的相关度挑行（valley_text::screen::pick_lines），仍然最多 DEEP_SCREEN_MAX 字。
-            let screen_text = st.screen.get().map(|_| st.screen.deep_for(&src)).unwrap_or_default();
+            let ask = st.ask(faithful.to_owned(), style);
+            let rolling = std::mem::take(&mut *st.rolling.lock().unwrap());
             std::thread::Builder::new()
                 .name("polish-deep".into())
                 .spawn(move || {
-                    let candidates = if api.ready() { dict::with(|d| pipeline::terms(d, &src)) } else { Vec::new() };
-                    let _ = ptx.send(pipeline::deep_styled(&api, &src, &hits, &candidates, &screen_text, style));
+                    let _ = ptx.send(rolling.finish(&ask));
                 })
                 .ok();
             match control.wait(&prx, true)? {

@@ -47,7 +47,7 @@ class HistoryTab(
     private val reqSeq = AtomicLong(0)
     private val trSeq = AtomicLong(0)
 
-    private var scope = "all"
+    private var scope = store.historyScope
     private var query = ""
     /** 0=今天, 1=近7天, 2=近14天, 3=近30天, 4=全部日期（默认展示全量按日流式列表） */
     private var rangeIdx = 4
@@ -63,8 +63,6 @@ class HistoryTab(
     private var copiedId = ""
     private var active = false
     private var resumed = false
-
-    private data class Lang(val code: String, val zh: String, val nativeName: String)
 
     private data class TranslationState(
         val entryId: String,
@@ -169,12 +167,9 @@ class HistoryTab(
             }
             addView(countView)
             addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            val seg = Segment(activity, listOf("全部", "电脑", "手机"), 0, compact = true) { idx ->
-                scope = when (idx) {
-                    1 -> "valley"
-                    2 -> "phone"
-                    else -> "all"
-                }
+            val seg = Segment(activity, listOf("全部", "电脑", "手机"), SCOPES.indexOf(scope).coerceAtLeast(0), compact = true) { idx ->
+                scope = SCOPES[idx]
+                store.historyScope = scope
                 clearTranslation()
                 loadFirstPage()
             }
@@ -752,15 +747,13 @@ class HistoryTab(
 
     // ------------------------------------------------------------------ 卡片内手动翻译与语言选择
 
-    private fun langByCode(code: String): Lang = LANGUAGES.firstOrNull { it.code == code } ?: LANGUAGES.first()
-
     private fun toggleTranslation(e: UiEntry) {
         val cur = activeTranslation
         if (cur != null && cur.entryId == e.id && cur.bodyHash == previewSource(e).trim().hashCode()) {
             clearTranslation()
             return
         }
-        requestTranslation(e, langByCode(store.translateLang))
+        requestTranslation(e, Lang.of(store.translateLang))
     }
 
     private fun previewSource(e: UiEntry): String =
@@ -787,7 +780,7 @@ class HistoryTab(
             if (myReq != trSeq.get() || activity.isDestroyed) return@execute
             val key = store.apiKey
             val raw = runCatching {
-                Core.translateText("https://api.deepseek.com", key, "deepseek-flash", sourceText, lang.zh, lang.nativeName)
+                Core.translateText(Core.API, key, Core.CLOUD_MODEL, sourceText, lang.zh, lang.nativeName)
             }.getOrDefault("""{"ok":false,"message":"翻译异常，请重试"}""")
             val obj = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
             val ok = obj.optBoolean("ok", false)
@@ -808,51 +801,7 @@ class HistoryTab(
         }
     }
 
-    private fun openLanguagePicker(e: UiEntry, currentCode: String) {
-        BottomSheet(activity, "翻译成") { sheet, body ->
-            val listBox = UiKit.column(activity)
-            fun render(q: String) {
-                listBox.removeAllViews()
-                val low = q.trim().lowercase()
-                val matches = LANGUAGES.filter {
-                    low.isEmpty() || it.zh.lowercase().contains(low) || it.nativeName.lowercase().contains(low)
-                }
-                if (matches.isEmpty()) {
-                    listBox.addView(UiKit.label(activity, "没有找到匹配的语言", UiKit.FS_HINT, R.color.muted).apply {
-                        gravity = Gravity.CENTER
-                        setPadding(0, activity.px(20), 0, activity.px(12))
-                    })
-                    return
-                }
-                matches.forEachIndexed { idx, lang ->
-                    if (idx > 0) listBox.addView(UiKit.line(activity, startDp = 0))
-                    val row = UiKit.row(activity).apply {
-                        minimumHeight = activity.px(48)
-                        setPadding(activity.px(8), activity.px(10), activity.px(8), activity.px(10))
-                        background = UiKit.ripple(activity, radiusDp = 12)
-                        addView(UiKit.label(activity, lang.zh, UiKit.FS_BODY, R.color.ink, bold = lang.code == currentCode))
-                        addView(
-                            UiKit.label(activity, lang.nativeName, UiKit.FS_META, R.color.muted).apply {
-                                setPadding(activity.px(10), 0, 0, 0)
-                            },
-                            LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f),
-                        )
-                        if (lang.code == currentCode) {
-                            addView(UiKit.vectorIcon(activity, R.drawable.ic_check, 18, R.color.accent_ink_soft))
-                        }
-                        setOnClickListener {
-                            sheet.dismiss()
-                            requestTranslation(e, lang)
-                        }
-                    }
-                    listBox.addView(row)
-                }
-            }
-            body.addView(UiKit.searchBox(activity, "搜索语言（如 日语 / English）") { render(it) }.view, UiKit.wide(activity, bottom = 10))
-            body.addView(listBox)
-            render("")
-        }.show()
-    }
+    private fun openLanguagePicker(e: UiEntry, currentCode: String) = Lang.pick(activity, currentCode) { requestTranslation(e, it) }
 
     // ------------------------------------------------------------------ 收词 BottomSheet
 
@@ -989,7 +938,7 @@ class HistoryTab(
                     setLineSpacing(activity.px(6).toFloat(), 1f)
                 }, UiKit.wide(activity, top = 4, bottom = 6))
             }
-            if (translation?.status == "done") section(langByCode(translation.langCode).zh, translation.text)
+            if (translation?.status == "done") section(Lang.of(translation.langCode).zh, translation.text)
             section("听写内容", e.body)
             if (e.showRawDiff || (query.isNotEmpty() && e.raw.contains(query, true) && !e.body.contains(query, true))) {
                 section("识别原话", e.raw)
@@ -1223,7 +1172,7 @@ class HistoryTab(
                     isClickable = false
                     isFocusable = false
                 } else {
-                    text = langByCode(tr.langCode).zh + if (tr.status == "loading") " · 翻译中" else ""
+                    text = Lang.of(tr.langCode).zh + if (tr.status == "loading") " · 翻译中" else ""
                     actionIcon(R.drawable.ic_chevron_down, true, end = true)
                     setOnClickListener { openLanguagePicker(e, tr.langCode) }
                     isFocusable = true
@@ -1240,7 +1189,7 @@ class HistoryTab(
                 }
                 actionIcon(R.drawable.ic_translate, tr != null)
                 setOnClickListener {
-                    if (tr?.status == "error") requestTranslation(e, langByCode(tr.langCode))
+                    if (tr?.status == "error") requestTranslation(e, Lang.of(tr.langCode))
                     else toggleTranslation(e)
                 }
                 setOnLongClickListener { openLanguagePicker(e, tr?.langCode ?: store.translateLang); true }
@@ -1268,21 +1217,7 @@ class HistoryTab(
 
     private companion object {
         const val BATCH_SIZE = 24
-        val LANGUAGES = listOf(
-            Lang("en", "英语", "English"),
-            Lang("ja", "日语", "日本語"),
-            Lang("ko", "韩语", "한국어"),
-            Lang("fr", "法语", "Français"),
-            Lang("de", "德语", "Deutsch"),
-            Lang("es", "西班牙语", "Español"),
-            Lang("ru", "俄语", "Русский"),
-            Lang("pt", "葡萄牙语", "Português"),
-            Lang("it", "意大利语", "Italiano"),
-            Lang("ar", "阿拉伯语", "العربية"),
-            Lang("th", "泰语", "ไทย"),
-            Lang("vi", "越南语", "Tiếng Việt"),
-            Lang("zh-Hant", "繁体中文", "繁體中文"),
-        )
+        val SCOPES = listOf("all", "valley", "phone")
     }
 }
 

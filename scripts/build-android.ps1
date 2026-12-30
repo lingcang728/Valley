@@ -67,6 +67,8 @@ Push-Location "$root\android\core"
 try { Run cargo @('build', '--release', '--target', 'aarch64-linux-android', '--lib') } finally { Pop-Location }
 Run "$llvm\llvm-strip.exe" @('-o', "$libs\libvalley_android.so", "$cache\cargo-target-mobile\aarch64-linux-android\release\libvalley_android.so")
 
+& "$PSScriptRoot\build-ime.ps1"
+
 $env:VALLEY_ANDROID_BUILD = "$cache\valley-android"
 Push-Location "$root\android"
 # 不留常驻进程：它会攥着输出管道，让调用方一直等不到结束。

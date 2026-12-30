@@ -289,6 +289,7 @@ fn latency_insights_and_typeless_meta_compare_fairly() -> Result<()> {
     assert_eq!(lat.paired.buckets[1].typeless_med_ms, Some(3200));
     assert_eq!(lat.paired.buckets[2].typeless_med_ms, Some(7900));
     assert_eq!(lat.days.len(), 1);
+    assert_eq!((lat.days[0].paired_valley_wins, lat.days[0].paired_ties, lat.days[0].paired_typeless_wins), (2, 0, 1));
     assert_eq!(lat.days[0].typeless_count, 3); // 第 4 条 1 小时的异常 proc_ms 被过滤
     assert_eq!(lat.days[0].typeless_version.as_deref(), Some("win_2.17.0"));
 

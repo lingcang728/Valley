@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use valley_text::dict::Dict;
 use valley_text::pipeline;
 use valley_text::polish::{ApiUsage, DeepApi, PolishStyle};
+use valley_text::rolling::{Ask, Rolling};
 use valley_text::screen::{self, ScreenText};
 use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts, Piece};
 
@@ -149,7 +150,7 @@ pub fn worker<R>(
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Finish {
     /// 忠实听写只走本机，不联网。
@@ -194,13 +195,37 @@ pub struct Outcome {
     pub asr_backend: String,
 }
 
+impl Finish {
+    fn ask(&self, dict: &Dict, faithful: pipeline::Faithful, screen: String) -> Ask {
+        Ask {
+            api: DeepApi { base: self.base.clone(), key: self.key.clone(), model: self.model.clone() },
+            terms: pipeline::terms(dict, &faithful.text),
+            faithful: faithful.text,
+            hits: faithful.hits,
+            screen,
+            style: self.style,
+        }
+    }
+}
+
+struct Part {
+    rx: Receiver<Decoded>,
+    overlapped: bool,
+    got: Option<Decoded>,
+}
+
 pub struct Dictation {
     jobs: Sender<Job>,
     model_path: String,
     pcm: Vec<f32>,
     from: usize,
     checked: usize,
-    parts: Vec<(Receiver<Decoded>, bool)>,
+    parts: Vec<Part>,
+    /// 边说边整理：说话时就知道要怎么整理才有。
+    ahead: Option<(Finish, Arc<Dict>)>,
+    rolling: Rolling,
+    /// 有新识别出来的段还没拿去提前整理。
+    fresh: bool,
     cancelled: Arc<AtomicBool>,
     stop_prefetch: Arc<AtomicBool>,
     screen: ScreenText,
@@ -225,6 +250,9 @@ impl Dictation {
             from: 0,
             checked: 0,
             parts: Vec::new(),
+            ahead: None,
+            rolling: Rolling::default(),
+            fresh: false,
             cancelled: Arc::default(),
             screen: ScreenText::default(),
             screen_reads: 0,
@@ -239,7 +267,41 @@ impl Dictation {
         self.screen_ms = ms;
     }
 
+    /// 开口时就告诉它说完要怎么整理，前文才能提前整理。
+    pub fn polish_ahead(&mut self, how: Finish, dict: Arc<Dict>) {
+        self.ahead = how.deep.then_some((how, dict));
+    }
+
+    fn screen_text(&self, faithful: &str) -> String {
+        if self.screen_reads > 0 { screen::deep_text(&self.screen, faithful) } else { String::new() }
+    }
+
+    fn roll(&mut self) {
+        let Some((how, dict)) = &self.ahead else { return };
+        for p in self.parts.iter_mut().filter(|p| p.got.is_none()) {
+            let Ok(got) = p.rx.try_recv() else { break };
+            p.got = Some(got);
+            self.fresh = true;
+        }
+        if !self.fresh || !self.rolling.idle() {
+            return;
+        }
+        self.fresh = false;
+        let mut segments = Vec::new();
+        for p in &self.parts {
+            match &p.got {
+                Some(Ok(d)) => segments.extend(d.piece.as_ref().map(|x| (x.text.clone(), p.overlapped))),
+                _ => break,
+            }
+        }
+        let faithful = pipeline::faithful(dict, &segments);
+        let screen = self.screen_text(&faithful.text);
+        let ask = how.ask(dict, faithful, screen);
+        self.rolling.advance(ask);
+    }
+
     pub fn push(&mut self, samples: &[i16]) {
+        self.roll();
         self.pcm.extend(samples.iter().map(|&s| s as f32 / 32768.0));
         if self.pcm.len() < self.checked + CHECK_EVERY {
             return;
@@ -267,7 +329,7 @@ impl Dictation {
             cancelled: self.cancelled.clone(),
             reply,
         });
-        self.parts.push((rx, lead > 0));
+        self.parts.push(Part { rx, overlapped: lead > 0, got: None });
         self.from = end;
     }
 
@@ -277,7 +339,7 @@ impl Dictation {
         Some(Self{
             jobs:self.jobs.clone(),model_path:self.model_path.clone(),pcm:self.pcm.clone(),
             screen:self.screen.clone(),screen_reads:self.screen_reads,screen_ms:self.screen_ms,
-            from:0,checked:0,parts:vec![],cancelled:Arc::default(),
+            from:0,checked:0,parts:vec![],ahead:None,rolling:Rolling::default(),fresh:false,cancelled:Arc::default(),
             released_at:None,stop_prefetch:Arc::default(),
         })
     }
@@ -308,8 +370,8 @@ impl Dictation {
         let mut max_gain = 0.0f32;
         let mut failed = None;
         let mut asr_backend = String::new();
-        for (rx, overlapped) in &self.parts {
-            match rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into())) {
+        for Part { rx, overlapped, got } in std::mem::take(&mut self.parts) {
+            match got.unwrap_or_else(|| rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into()))) {
                 Ok(decoded) => {
                     load_ms += decoded.load_ms;
                     asr_queue_ms += decoded.queue_ms;
@@ -323,7 +385,7 @@ impl Dictation {
                         piece_ms.push(piece.ms);
                         max_gain = max_gain.max(piece.gain_db);
                         pieces.push(piece.text.clone());
-                        segments.push((piece.text, *overlapped));
+                        segments.push((piece.text, overlapped));
                     }
                 }
                 Err(e) => failed = Some(e),
@@ -384,17 +446,12 @@ impl Dictation {
         if let Some(expansion)=dict.snippet(&out.raw) {
             out.text=expansion;
         } else if how.deep {
-            let api = DeepApi { base: how.base.clone(), key: how.key.clone(), model: how.model.clone() };
-            if api.ready() {
+            let screen = self.screen_text(&faithful.text);
+            let ask = how.ask(dict, faithful, screen);
+            if ask.api.ready() {
                 let t = Instant::now();
-                let terms = pipeline::terms(dict, &faithful.text);
-                let screen_text = if self.screen_reads > 0 {
-                    screen::deep_text(&self.screen, &faithful.text)
-                } else {
-                    String::new()
-                };
                 set_work_stage(2);
-                let (polished, usage) = pipeline::deep_styled(&api, &faithful.text, &faithful.hits, &terms, &screen_text, how.style);
+                let (polished, usage) = std::mem::take(&mut self.rolling).finish(&ask);
                 out.polish_ms = t.elapsed().as_millis() as u64;
                 out.polish_chunks = polished.chunks;
                 out.polished = !polished.used_fallback;
@@ -402,7 +459,7 @@ impl Dictation {
                 out.guard_reasons = polished.guard_reasons;
                 out.usage = usage;
                 if polished.used_fallback {
-                    out.note = "没整理成，先给你原话".into();
+                    out.note = if polished.note.starts_with("最后") { polished.note } else { "没整理成，先给你原话".into() };
                 }
             } else {
                 out.note = "没填 DeepSeek Key，先给你原话".into();

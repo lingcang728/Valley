@@ -111,6 +111,11 @@ fn is_cn_stopword(s: &str) -> bool {
     )
 }
 
+/// 单个字母（「J → g」）换到哪句话里都会误伤，连待确认都不进。
+fn is_single_letter(s: &str) -> bool {
+    s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+}
+
 /// 2–3 位大写代号/字母数字代号（如 FID、PTH、D1、M5、V3）改词风险极高，绝不自动写入全局硬替换。
 fn is_short_code_token(s: &str) -> bool {
     let n = s.len();
@@ -279,7 +284,7 @@ pub fn suggest_pairs(raw: &str, polished: &str) -> Vec<(String, String)> {
         }
         let wrong = p[sp.p0..sp.p1].iter().collect::<String>().trim().to_owned();
         let right = r[sp.r0..sp.r1].iter().collect::<String>().trim().to_owned();
-        if wrong.is_empty() || right.is_empty() || wrong == right || bad(&wrong) || bad(&right) {
+        if wrong.is_empty() || right.is_empty() || wrong == right || bad(&wrong) || bad(&right) || is_single_letter(&wrong) || is_single_letter(&right) {
             continue;
         }
         if !out.iter().any(|(w, x)| w == &wrong && x == &right) {
@@ -408,6 +413,8 @@ pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) ->
                 || is_cn_stopword(&wrong)
                 || is_cn_stopword(&right)
                 || is_cn_ordinal_or_quantifier(&wrong)
+                || is_single_letter(&wrong)
+                || is_single_letter(&right)
             {
                 return None;
             }
@@ -534,6 +541,9 @@ mod tests {
         assert!(corrections("第一句话保留，第二句话不要了", "", "", "第一句话保留").is_empty());
         // 接着往下写不学
         assert!(corrections("今天测试一下", "", "", "今天测试一下，顺便补充一点内容").is_empty());
+        // 单个字母的改动直接丢弃，连待确认都不进
+        assert!(corrections("按 J 键", "", "", "按 g 键").is_empty());
+        assert!(suggest_pairs("按 J 键", "按 g 键").is_empty());
         // 单字中文改动保守扩 1 字并进待确认（auto = false）；两字及以上改动直接自动记住（auto = true）
         let single = corrections("用山股同步一下", "前面已有内容：", "（末尾）", "前面已有内容：用山谷同步一下（末尾）");
         assert_eq!(single, vec![Edit { wrong: "山股".into(), right: "山谷".into(), auto: false }]);

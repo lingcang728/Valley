@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 只听“窗口变了”（键盘弹出、收起）。不听焦点和光标，空闲时不占主线程。 -->
+<!-- 只听“窗口变了”（键盘弹出、收起）。不听焦点和光标，空闲时不占主线程；山谷键盘显示期间才临时加听滚动。
+     canTakeScreenshot 只用来看键盘背后是亮是暗，见 Behind.kt。 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowsChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagInputMethodEditor|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
     android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
     android:description="@string/service_description"
     android:notificationTimeout="120"
     android:settingsActivity="local.valley.voice.MainActivity" />

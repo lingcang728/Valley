@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 悬浮球的常驻通知。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 用于无障碍掉线后一键恢复悬浮球服务；未通过 adb 授权时自动回退到系统无障碍设置页。 -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
@@ -37,6 +40,7 @@
         <service
             android:name=".BallService"
             android:exported="false"
+            android:foregroundServiceType="specialUse"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -45,6 +49,43 @@
             <meta-data
                 android:name="android.accessibilityservice"
                 android:resource="@xml/ball_service" />
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="floating dictation button" />
         </service>
+
+        <!-- 键盘单独一个进程：识别模型在主进程，占得再多也拖不垮打字。 -->
+        <service
+            android:name=".ime.ValleyIme"
+            android:exported="true"
+            android:label="@string/ime_name"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:process=":ime">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/ime" />
+        </service>
+
+        <service
+            android:name=".VoiceService"
+            android:exported="false" />
+
+        <service
+            android:name=".BallTile"
+            android:exported="true"
+            android:icon="@drawable/ic_mic"
+            android:label="@string/tile_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".BallSwitchReceiver"
+            android:exported="false" />
     </application>
 </manifest>

@@ -1,0 +1,657 @@
+package local.valley.voice.ime
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.content.res.Configuration
+import android.icu.text.BreakIterator
+import android.graphics.RectF
+import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.ContextThemeWrapper
+import android.view.View
+import android.widget.FrameLayout
+import android.view.WindowInsetsController
+import android.view.inputmethod.CursorAnchorInfo
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InputConnection
+import local.valley.voice.Dictation
+import local.valley.voice.MainActivity
+import local.valley.voice.Page
+import local.valley.voice.ScreenReader
+import local.valley.voice.VoiceService
+
+/**
+ * 山谷键盘。跑在独立的 `:ime` 进程，只装拼音引擎；识别模型在主进程，通过 [VoiceLink] 说话。
+ * 不碰 `valley` 那份设置（两个进程同时写会互相覆盖），键盘自己的记忆放在 `ime`。
+ */
+class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
+    enum class Mode { NINE, QWERTY, NUMBERS }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var voice: VoiceLink
+    private var board: Board? = null
+    private var mode = Mode.NINE
+    private var secret = false
+
+    private var phase = Dictation.Phase.IDLE.ordinal
+    /** 开口时的输入框；说完已经换了地方就不乱写。 */
+    private var spokeAt = ""
+
+    /** 说完却没能写进去的字，留在候选栏上等用户点。 */
+    private var pending: String? = null
+
+    private val prefs by lazy { ImePrefs(this) }
+
+    override fun onCreate() {
+        super.onCreate()
+        voice = VoiceLink(this, this).also { it.open() }
+        // 省电之类会临时关掉系统虚化，底色得跟着换，不然后面的界面会硬生生露出来。
+        getSystemService(android.view.WindowManager::class.java).addCrossWindowBlurEnabledListener(mainExecutor, blurWatch)
+        Pinyin.listener = { commit, now ->
+            if (commit.isNotEmpty()) currentInputConnection?.commitText(commit, 1)
+            board?.compose(now)
+        }
+        Pinyin.start(this) { if (Pinyin.failed) board?.notice("词库没能打开，先用英文和语音") }
+    }
+
+    private val blurWatch = java.util.function.Consumer<Boolean> { board?.frost(blurs(), page, blind) }
+
+    override fun onDestroy() {
+        getSystemService(android.view.WindowManager::class.java).removeCrossWindowBlurEnabledListener(blurWatch)
+        Pinyin.listener = null
+        main.removeCallbacksAndMessages(null)
+        voice.close()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ 界面
+
+    /** 键盘深浅跟着背后的页面走。[page] 是看到的颜色，空就是没看到；[pages] 记着看过的应用，下次弹出一开始就对。 */
+    private var dark = true
+    private var page: Page? = null
+    private var shownAt = 0L
+    /** 页面不让看、密码框、悬浮球没开：背后是什么无从知道。 */
+    private var blind = false
+    private val blinds = HashSet<String?>()
+    private val shades = HashMap<String, Boolean>()
+    private val pages = HashMap<String, Page>()
+    private var stage: FrameLayout? = null
+
+    private fun night() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+
+    override fun onCreateInputView(): View = FrameLayout(this).also {
+        it.clipChildren = false
+        stage = it
+        shadeFor(currentInputEditorInfo?.packageName)
+        it.addView(make(), FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun shadeFor(app: String?) {
+        val known = shades[app]
+        dark = known ?: night()
+        page = pages[app]
+        blind = app in blinds
+    }
+
+    override fun voiceShade(page: Page?) {
+        val app = currentInputEditorInfo?.packageName ?: return
+        // 有的应用要等键盘滑完才缩短页面，刚弹出时看到的不算数；认识的应用等停稳那次再说，免得每次弹出都闪一下。
+        if (app in shades && SystemClock.uptimeMillis() - shownAt < 390) return
+        if (page == null) {
+            blinds.add(app)
+            shades.remove(app)
+            pages.remove(app)
+            return reshade.run()
+        }
+        blinds.remove(app)
+        pages[app] = page
+        val bright = page.bright
+        // 中间地带不动，免得来回闪。
+        shades[app] = if (bright > 58) false else if (bright < 42) true else shades[app] ?: dark
+        reshade.run()
+    }
+
+    private val reshade: Runnable = Runnable { reshade() }
+
+    private fun reshade(instant: Boolean = false) {
+        main.removeCallbacks(reshade)
+        val old = board ?: return
+        val app = currentInputEditorInfo?.packageName
+        // 只换玻璃底不碍打字，马上换；深浅要换就得换整块键盘，等手停下来。
+        if (phase != Dictation.Phase.IDLE.ordinal || old.busy && (shades[app] ?: night()) != dark) {
+            main.postDelayed(reshade, 250)
+            return
+        }
+        val was = Triple(dark, page, blind)
+        shadeFor(app)
+        if (was.first == dark && was.second === page && was.third == blind) return
+        if (was.first == dark) {
+            // 背后一直有真画面透上来时，系统虚化自己就是活的，不用换底。
+            if (was.second?.flat == false && page?.flat == false && blurs()) return
+            return old.frost(blurs(), page, blind)
+        }
+        val stage = stage ?: return
+        val next = make()
+        next.alpha = if (instant) 1f else 0f
+        stage.addView(next, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        next.requestApplyInsets()
+        old.release()
+        if (instant) return stage.removeView(old)
+        next.animate().alpha(1f).setDuration(160).withEndAction {
+            stage.removeView(old)
+            next.warm()
+        }.start()
+    }
+
+    /** 换一套颜色就是换一份资源配置，取色的地方都不用管现在是深是浅。 */
+    private fun make(): Board = Board(
+        ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_InputMethod).apply {
+            // 字体大小填 0 是不改，跟着系统。
+            applyOverrideConfiguration(Configuration().apply { fontScale = 0f; uiMode = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO })
+        },
+        prefs, blurs(), page, blind, this,
+    ).also {
+        board = it
+        it.layout(mode, enterLabel())
+        if (phase != Dictation.Phase.IDLE.ordinal) it.voice(phase)
+    }
+
+    override fun onEvaluateFullscreenMode() = false
+
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        if (restarting) return
+        gone = null
+        picking = null
+        Pinyin.reset()
+        board?.compose(Composition())
+    }
+
+    override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        secret = ScreenReader.isSecret(info)
+        Pinyin.learning = !secret && info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
+        if (!restarting) {
+            mode = modeFor(info)
+            board?.compose(Composition())
+            board?.home()
+            // 刚弹出：直接就是对的样子，不演过渡。
+            reshade(true)
+        }
+        board?.layout(mode, enterLabel())
+        shownAt = SystemClock.uptimeMillis()
+        voice.shown(true)
+        pending?.let(::offer)
+        main.postDelayed(warm, 900)
+    }
+
+    private val warm = Runnable { if (isInputViewShown) board?.warm() }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        super.onFinishInputView(finishingInput)
+        // 键盘都收起来了就别再开着麦克风：已经说的照常识别，字留到下次弹出时给。
+        if (phase == Dictation.Phase.RECORDING.ordinal && !finishingInput) finishVoice(VoiceService.TYPE)
+        Pinyin.reset()
+        board?.compose(Composition())
+        board?.release()
+        moving = null
+        main.removeCallbacks(warm)
+        main.removeCallbacks(reshade)
+        main.removeCallbacks(report)
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        if (phase == Dictation.Phase.RECORDING.ordinal) finishVoice(VoiceService.TYPE)
+        voice.shown(false)
+        board?.home()
+    }
+
+    private fun modeFor(info: EditorInfo): Mode {
+        val kind = info.inputType and InputType.TYPE_MASK_CLASS
+        val variation = info.inputType and InputType.TYPE_MASK_VARIATION
+        val latin = secret || kind == InputType.TYPE_CLASS_TEXT && variation in LATIN
+        return when {
+            kind == InputType.TYPE_CLASS_NUMBER || kind == InputType.TYPE_CLASS_PHONE || kind == InputType.TYPE_CLASS_DATETIME -> Mode.NUMBERS
+            latin -> Mode.QWERTY
+            else -> letters()
+        }
+    }
+
+    private fun letters() = if (prefs.english) Mode.QWERTY else Mode.NINE
+
+    private fun action(): Int {
+        val o = currentInputEditorInfo?.imeOptions ?: return EditorInfo.IME_ACTION_NONE
+        return if (o and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) EditorInfo.IME_ACTION_NONE else o and EditorInfo.IME_MASK_ACTION
+    }
+
+    private fun enterLabel() = when (action()) {
+        EditorInfo.IME_ACTION_SEND -> "发送"
+        EditorInfo.IME_ACTION_SEARCH -> "搜索"
+        EditorInfo.IME_ACTION_GO -> "前往"
+        EditorInfo.IME_ACTION_DONE -> "完成"
+        EditorInfo.IME_ACTION_NEXT -> "下一项"
+        else -> "换行"
+    }
+
+    // ------------------------------------------------------------------ 打字
+
+    override fun digit(d: Char) = if (Pinyin.ready) Pinyin.key(d) else {
+        board?.notice(if (Pinyin.failed) "词库没能打开，先用英文和语音" else "正在准备词库，稍等几秒")
+        Unit
+    }
+
+    /** 直接上屏的字；正拼着就先把首选打出去。 */
+    override fun type(text: String) = Pinyin.flush { currentInputConnection?.commitText(text, 1) }
+
+    override fun space() = Pinyin.space { currentInputConnection?.commitText(" ", 1) }
+    override fun separator() = Pinyin.separator { board?.symbols() }
+    override fun delete() = Pinyin.backspace(::deleteText)
+
+    override fun enter() {
+        val ic = currentInputConnection ?: return
+        when (val a = action()) {
+            EditorInfo.IME_ACTION_NONE, EditorInfo.IME_ACTION_UNSPECIFIED ->
+                if (currentInputEditorInfo?.inputType == InputType.TYPE_NULL) sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER) else ic.commitText("\n", 1)
+            else -> ic.performEditorAction(a)
+        }
+    }
+
+    private fun deleteText() {
+        val ic = currentInputConnection ?: return
+        if (!ic.getSelectedText(0).isNullOrEmpty()) {
+            keep(ic.getSelectedText(0).toString(), "")
+            ic.commitText("", 1)
+            return
+        }
+        val before = ic.getTextBeforeCursor(32, 0)?.toString()
+        if (before.isNullOrEmpty()) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            return
+        }
+        // 一次删一个看得见的字，表情和组合字符不会只删半个。
+        val it = BreakIterator.getCharacterInstance().apply { setText(before) }
+        val from = it.preceding(before.length)
+        // 接着上次往前删的，拼到一起，下划时一次全回来。
+        val more = gone?.takeIf { before.takeLast(TAIL) == goneTail }
+        keep(before.substring(from) + more?.first.orEmpty(), more?.second.orEmpty())
+        goneTail = before.substring(0, from).takeLast(TAIL)
+        ic.deleteSurroundingText(before.length - from, 0)
+    }
+
+    /** 刚删掉的字：光标前的和光标后的。只留在内存里，换输入框就忘。 */
+    private var gone: Pair<String, String>? = null
+    private var goneTail = ""
+
+    private fun keep(before: String, after: String) {
+        gone = if (secret) null else before to after
+        goneTail = ""
+    }
+
+    override fun wipe(back: Boolean) {
+        val ic = currentInputConnection ?: return
+        if (back) {
+            val (before, after) = gone ?: return
+            gone = null
+            ic.beginBatchEdit()
+            if (before.isNotEmpty()) ic.commitText(before, 1)
+            // 光标回到原来的位置：后半段放在光标后面。
+            if (after.isNotEmpty()) ic.commitText(after, 0)
+            ic.endBatchEdit()
+            return
+        }
+        val before = ic.getTextBeforeCursor(MOST, 0)?.toString().orEmpty()
+        val after = ic.getTextAfterCursor(MOST, 0)?.toString().orEmpty()
+        val picked = ic.getSelectedText(0)?.toString().orEmpty()
+        // 手指按下时已经删了一个字，也算在这一次里。
+        val more = gone?.takeIf { before.takeLast(TAIL) == goneTail }
+        if ((before + picked + after).isEmpty() && more == null) return
+        ic.beginBatchEdit()
+        if (picked.isNotEmpty()) ic.commitText("", 1)
+        ic.deleteSurroundingText(before.length, after.length)
+        ic.endBatchEdit()
+        keep(before + picked + more?.first.orEmpty(), more?.second.orEmpty() + after)
+        undoable("已全部删除")
+    }
+
+    private fun undoable(text: String) = board?.notice(text, if (gone == null) "" else "撤回") { wipe(true) }
+
+    /** 正在用删除键往左选：[text] 是光标前的字，[end] 是光标在全文里的位置（应用不报就是 -1），[cuts] 是从光标往前每个字的边界。 */
+    private class Picking(val text: String, val end: Int, val cuts: IntArray) {
+        var count = 0
+    }
+
+    private var picking: Picking? = null
+
+    override fun pick(count: Int): Int {
+        val ic = currentInputConnection ?: return -1
+        val p = picking ?: run {
+            // 只看光标前两千字，滑一次够不着更远的；要全删有上滑。
+            val text = ic.getTextBeforeCursor(2000, 0)?.toString() ?: return -1
+            val end = ic.getExtractedText(ExtractedTextRequest(), 0)?.let { it.startOffset + it.selectionEnd } ?: -1
+            val it = BreakIterator.getCharacterInstance().apply { setText(text) }
+            val cuts = generateSequence(it.last()) { _ -> it.previous().takeIf { at -> at != BreakIterator.DONE } }.toList().toIntArray()
+            Picking(text, end, cuts).also { picking = it }
+        }
+        val n = count.coerceAtMost(p.cuts.size - 1)
+        if (n == p.count) return n
+        p.count = n
+        if (p.end >= 0) ic.setSelection(p.end - (p.text.length - p.cuts[n]), p.end)
+        board?.notice(if (n == 0) "松手不删" else "松手删掉 $n 个字", keep = true)
+        return n
+    }
+
+    override fun picked(cut: Boolean) {
+        val p = picking ?: return
+        picking = null
+        val ic = currentInputConnection
+        if (ic == null || !cut || p.count == 0) {
+            if (p.end >= 0) ic?.setSelection(p.end, p.end)
+            board?.hideNotice()
+            return
+        }
+        val from = p.cuts[p.count]
+        // 手指按下时已经删了一个字，也算在这一次里。
+        val more = gone?.takeIf { p.text.takeLast(TAIL) == goneTail }
+        ic.beginBatchEdit()
+        if (p.end >= 0) ic.setSelection(p.end, p.end)
+        ic.deleteSurroundingText(p.text.length - from, 0)
+        ic.endBatchEdit()
+        keep(p.text.substring(from) + more?.first.orEmpty(), more?.second.orEmpty())
+        goneTail = p.text.substring(0, from).takeLast(TAIL)
+        undoable("已删掉 ${p.count} 个字")
+    }
+
+    override fun switchMode(next: Mode?) {
+        // 先切过去再收尾：等拼音引擎回话才切的话，中途输入框一重置，这一下就白按了。
+        Pinyin.flush {}
+        mode = next ?: letters()
+        if (next == Mode.NINE || next == Mode.QWERTY) prefs.english = next == Mode.QWERTY
+        board?.layout(mode, enterLabel())
+    }
+
+    /** 正在用手指挪光标：[at] 是起点在全文里的位置（应用不报就是 -1），[back]、[ahead] 是往前往后每个字的边界离起点多远。 */
+    private class Moving(val at: Int, val back: IntArray, val ahead: IntArray) {
+        var now = 0
+    }
+
+    private var moving: Moving? = null
+
+    override fun moveCursor(steps: Int): Boolean {
+        val ic = currentInputConnection ?: return false
+        val m = moving ?: run {
+            val before = ic.getTextBeforeCursor(2000, 0)?.toString() ?: return false
+            val after = ic.getTextAfterCursor(2000, 0)?.toString().orEmpty()
+            if (before.isEmpty() && after.isEmpty()) return false
+            val at = ic.getExtractedText(ExtractedTextRequest(), 0)?.let { it.startOffset + it.selectionStart } ?: -1
+            val chars = BreakIterator.getCharacterInstance()
+            chars.setText(before)
+            val back = generateSequence(chars.last()) { _ -> chars.previous().takeIf { it != BreakIterator.DONE } }.map { before.length - it }.toList().toIntArray()
+            chars.setText(after)
+            val ahead = generateSequence(chars.first()) { _ -> chars.next().takeIf { it != BreakIterator.DONE } }.toList().toIntArray()
+            Moving(at, back, ahead).also { moving = it }
+        }
+        val to = steps.coerceIn(-(m.back.size - 1), m.ahead.size - 1)
+        if (to == m.now) return steps == 0
+        if (m.at >= 0) {
+            val p = m.at + if (to < 0) -m.back[-to] else m.ahead[to]
+            ic.setSelection(p, p)
+        } else repeat(kotlin.math.abs(to - m.now)) { sendDownUpKeyEvents(if (to < m.now) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT) }
+        m.now = to
+        return true
+    }
+
+    override fun cursorDone() {
+        moving = null
+    }
+
+    override fun paste() {
+        val clip = getSystemService(ClipboardManager::class.java).primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)
+        if (clip.isNullOrEmpty()) board?.notice("剪贴板里没有文字") else type(clip.toString())
+    }
+
+    override fun hide() = requestHideSelf(0)
+
+    override fun copy(text: String) = getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("山谷", text))
+
+    override fun edit(e: Sheet.Edit, selecting: Boolean) {
+        val ic = currentInputConnection ?: return
+        fun key(code: Int, meta: Int = 0) {
+            val at = SystemClock.uptimeMillis()
+            val all = meta or if (selecting) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+            for (a in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                ic.sendKeyEvent(KeyEvent(at, at, a, code, 0, all, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE))
+            }
+        }
+        val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        when (e) {
+            Sheet.Edit.LEFT -> key(KeyEvent.KEYCODE_DPAD_LEFT)
+            Sheet.Edit.RIGHT -> key(KeyEvent.KEYCODE_DPAD_RIGHT)
+            Sheet.Edit.UP -> key(KeyEvent.KEYCODE_DPAD_UP)
+            Sheet.Edit.DOWN -> key(KeyEvent.KEYCODE_DPAD_DOWN)
+            Sheet.Edit.START -> key(KeyEvent.KEYCODE_MOVE_HOME, ctrl)
+            Sheet.Edit.END -> key(KeyEvent.KEYCODE_MOVE_END, ctrl)
+            Sheet.Edit.ALL -> ic.performContextMenuAction(android.R.id.selectAll)
+            Sheet.Edit.CUT -> ic.performContextMenuAction(android.R.id.cut)
+            Sheet.Edit.COPY -> ic.performContextMenuAction(android.R.id.copy)
+            Sheet.Edit.PASTE -> ic.performContextMenuAction(android.R.id.paste)
+            Sheet.Edit.DELETE -> deleteText()
+        }
+    }
+
+    /** 系统允许的话，把键盘后面的画面虚化掉，玻璃才是真的透。 */
+    private fun blurs(): Boolean {
+        val w = window.window ?: return false
+        val ok = getSystemService(android.view.WindowManager::class.java).isCrossWindowBlurEnabled
+        val flat = page?.flat == true
+        // 虚化的范围跟着窗口背景的圆角走，上面两角才不会露出一块方的。
+        w.setBackgroundDrawable(android.graphics.drawable.GradientDrawable().apply {
+            setColor(0)
+            // 背后只剩纯色时没什么可虚化，圆角外面还要补页面的颜色，这个圆角会把补的颜色裁掉。
+            cornerRadius = if (flat) 0f else Glass.CORNER * resources.displayMetrics.density
+        })
+        // 最底下系统画的收起和切换图标，浅色时要用深的。
+        val light = !dark
+        val bars = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        w.insetsController?.setSystemBarsAppearance(if (light) bars else 0, bars)
+        w.setBackgroundBlurRadius(if (ok && !flat) (BLUR * resources.displayMetrics.density).toInt() else 0)
+        return ok
+    }
+
+    override fun openApp() {
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    // ------------------------------------------------------------------ 说话
+
+    private fun here() = currentInputEditorInfo?.let { "${it.packageName}/${it.fieldId}" }.orEmpty()
+
+    override fun primeVoice(on: Boolean) {
+        if (phase == Dictation.Phase.IDLE.ordinal && !secret) voice.send(VoiceService.PRIME, if (on) 1 else 0)
+    }
+
+    override fun startVoice() {
+        if (phase != Dictation.Phase.IDLE.ordinal) return
+        if (secret) {
+            board?.notice("密码框里不听写")
+            return
+        }
+        pending = null
+        voicedAt = 0
+        Pinyin.flush {
+            spokeAt = here()
+            board?.caret = null
+            val ic = currentInputConnection
+            ic?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE or InputConnection.CURSOR_UPDATE_MONITOR)
+            val before = ic?.getTextBeforeCursor(ScreenReader.CURSOR_CHARS, 0)
+            val after = ic?.getTextAfterCursor(ScreenReader.CURSOR_CHARS, 0)
+            val ok = voice.send(VoiceService.START) {
+                putString("app", currentInputEditorInfo?.packageName)
+                if (before != null) putString("before", before.toString())
+                putString("after", after?.toString().orEmpty())
+            }
+            if (!ok) {
+                voice.open()
+                board?.notice("语音正在启动，稍等再点一次")
+            }
+        }
+    }
+
+    override fun finishVoice(job: Int) {
+        voice.send(VoiceService.FINISH, job) {
+            putString("app", currentInputEditorInfo?.packageName)
+            // 选中了一段再问，就是问这一段。
+            if (job == VoiceService.ASK && !secret) putString("selected", currentInputConnection?.getSelectedText(0)?.take(4000)?.toString())
+        }
+    }
+
+    /** 光标在屏幕上的位置，粒子要飞过去。有的应用不报，那就不飞。 */
+    override fun onUpdateCursorAnchorInfo(info: CursorAnchorInfo) {
+        val x = info.insertionMarkerHorizontal
+        if (x.isNaN() || info.insertionMarkerFlags and CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION == 0) {
+            board?.caret = null
+            return
+        }
+        board?.caret = RectF(x, info.insertionMarkerTop, x + 1, info.insertionMarkerBottom).also(info.matrix::mapRect)
+    }
+
+    override fun voiceAnswer(question: String, text: String, ok: Boolean) {
+        if (isInputViewShown) board?.answer(question, text, ok)
+    }
+
+    override fun cancelVoice() {
+        voice.send(VoiceService.CANCEL)
+    }
+
+    override fun voicePhase(phase: Int) {
+        this.phase = phase
+        if (phase == Dictation.Phase.IDLE.ordinal) board?.keys() else board?.voice(phase)
+    }
+
+    override fun voiceLevel(level: Float) {
+        board?.level(level)
+    }
+
+    override fun voiceText(text: String, made: Boolean) {
+        val ic = currentInputConnection
+        if (ic == null || !isInputViewShown || here() != spokeAt || secret) {
+            pending = text
+            if (isInputViewShown) offer(text)
+            return
+        }
+        val wait = board?.land(text) ?: 0
+        if (wait > 0) main.postDelayed({ write(text, made) }, wait) else write(text, made)
+    }
+
+    private fun write(text: String, made: Boolean) {
+        val ic = currentInputConnection
+        // 粒子在飞的这一小会儿里换了地方，字就留着等用户点。
+        if (ic == null || here() != spokeAt) {
+            pending = text
+            if (isInputViewShown) offer(text)
+            return
+        }
+        val app = currentInputEditorInfo?.packageName
+        val field = currentInputEditorInfo?.fieldId ?: 0
+        ic.commitText(text, 1)
+        // 有的输入框会悄悄拒收。读得回来就核对，对不上就把字留给用户。
+        main.postDelayed({
+            if (here() != spokeAt) return@postDelayed
+            val back = currentInputConnection?.getTextBeforeCursor(text.length + 8, 0) ?: return@postDelayed
+            val tail = text.filterNot(Char::isWhitespace).takeLast(12)
+            if (tail in back.filterNot(Char::isWhitespace)) {
+                if (!made && !secret) {
+                    voicedAt = SystemClock.elapsedRealtime()
+                    voice.send(VoiceService.COMMITTED, field) {
+                        putString("app", app)
+                        putString("text", text)
+                        around(this)
+                    }
+                }
+            } else {
+                pending = text
+                offer(text)
+            }
+        }, 150)
+    }
+
+    /** 上次说完写进 [spokeAt] 的时刻。 */
+    private var voicedAt = 0L
+
+    private fun around(b: android.os.Bundle) {
+        val ic = currentInputConnection ?: return
+        b.putString("before", ic.getTextBeforeCursor(2000, 0)?.toString())
+        b.putString("after", ic.getTextAfterCursor(2000, 0)?.toString().orEmpty())
+    }
+
+    /** 说完以后用户在改字：停下来不打了，就把改后的样子交给主进程，看是不是在纠正听错的词。 */
+    private val report = Runnable {
+        if (Pinyin.composing || moving != null || here() != spokeAt || secret) return@Runnable
+        val field = currentInputEditorInfo?.fieldId ?: 0
+        voice.send(VoiceService.EDITED, field) {
+            putString("app", currentInputEditorInfo?.packageName)
+            around(this)
+        }
+    }
+
+    override fun onUpdateSelection(oldStart: Int, oldEnd: Int, start: Int, end: Int, spanStart: Int, spanEnd: Int) {
+        super.onUpdateSelection(oldStart, oldEnd, start, end, spanStart, spanEnd)
+        main.removeCallbacks(report)
+        if (voicedAt != 0L && SystemClock.elapsedRealtime() - voicedAt < WATCH_MS && here() == spokeAt) main.postDelayed(report, 900)
+    }
+
+    override fun voiceLearned(text: String, undo: Boolean) {
+        if (undo) board?.notice(text, "撤销", keep = true) { voice.send(VoiceService.UNDO) } else board?.notice(text)
+    }
+
+    override fun voiceWords(words: String) = Pinyin.lend(words)
+
+    /** 没写进去的字：点一下插到现在的光标处，不要就关掉；同时放进剪贴板兜底。 */
+    private fun offer(text: String) {
+        if (secret) return
+        board?.notice(text, "插入", keep = true, close = { pending = null }) {
+            pending = null
+            currentInputConnection?.commitText(text, 1)
+        }
+        copy(text)
+    }
+
+    override fun voiceSay(text: String) {
+        board?.notice(text)
+    }
+
+    override fun voiceFailed() {
+        board?.notice("识别失败，录音还在", "重试", keep = true, close = { voice.send(VoiceService.FORGET) }) { voice.send(VoiceService.RETRY) }
+    }
+
+    override fun voiceSetup() {
+        board?.notice("先允许麦克风并下好识别模型", "去设置", keep = true) { openApp() }
+    }
+
+    override fun voiceLost() {
+        if (phase == Dictation.Phase.IDLE.ordinal) return
+        voicePhase(Dictation.Phase.IDLE.ordinal)
+        board?.notice("语音被系统中断了，请重说一遍")
+    }
+
+    private companion object {
+        const val TAIL = 24
+        /** 只糊掉文字和细节，后面的形状和颜色要透得出来；再大就成一片雾，不像玻璃了。 */
+        const val BLUR = 26
+        /** 说完后这么久之内改的字都算在纠错。键盘是自己的，不用像读屏那样只看一分钟。 */
+        const val WATCH_MS = 5 * 60_000L
+        const val MOST = 20_000
+        val LATIN = setOf(
+            InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+        )
+    }
+}

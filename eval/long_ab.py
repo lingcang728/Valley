@@ -144,7 +144,7 @@ def judge(name: str) -> None:
         return {**r, "judge": json.loads(raw)}
 
     try:
-        with ThreadPoolExecutor(6) as ex:
+        with ThreadPoolExecutor(16) as ex:
             for r in ex.map(one, [r for r in rows.values() if "points" not in r.get("judge", {})]):
                 rows[r["id"]] = r
     finally:

@@ -665,6 +665,9 @@ pub struct DayLatency {
     pub paired_count: usize,
     pub paired_valley_med_ms: Option<i64>,
     pub paired_typeless_med_ms: Option<i64>,
+    pub paired_valley_wins: usize,
+    pub paired_ties: usize,
+    pub paired_typeless_wins: usize,
 }
 
 #[derive(Debug, Serialize, Default, Clone, PartialEq)]
@@ -708,6 +711,8 @@ struct DayAcc {
     typeless_version: Option<String>,
     paired_valley: Vec<i64>,
     paired_typeless: Vec<i64>,
+    valley_wins: usize,
+    ties: usize,
 }
 
 fn latency_insights(db: &Connection) -> Result<LatencyInsights> {
@@ -796,11 +801,14 @@ fn latency_insights(db: &Connection) -> Result<LatencyInsights> {
             if let Some(pol) = valid_latency(r.get::<_, Option<i64>>(4)?) {
                 pv_pol.push(pol);
             }
+            let acc = by_day.entry(day).or_default();
             let diff = v_tot - t_ms;
             if diff.abs() <= 100 {
                 ties += 1;
+                acc.ties += 1;
             } else if diff < 0 {
                 valley_wins += 1;
+                acc.valley_wins += 1;
             } else {
                 typeless_wins += 1;
             }
@@ -814,7 +822,6 @@ fn latency_insights(db: &Connection) -> Result<LatencyInsights> {
             bucket.0.push(v_tot);
             bucket.1.push(t_ms);
 
-            let acc = by_day.entry(day).or_default();
             acc.paired_valley.push(v_tot);
             acc.paired_typeless.push(t_ms);
         }
@@ -858,6 +865,9 @@ fn latency_insights(db: &Connection) -> Result<LatencyInsights> {
             typeless_med_ms: median_ms(&mut a.typeless),
             typeless_version: a.typeless_version,
             paired_count: a.paired_valley.len(),
+            paired_valley_wins: a.valley_wins,
+            paired_ties: a.ties,
+            paired_typeless_wins: a.paired_valley.len() - a.valley_wins - a.ties,
             paired_valley_med_ms: median_ms(&mut a.paired_valley),
             paired_typeless_med_ms: median_ms(&mut a.paired_typeless),
         })

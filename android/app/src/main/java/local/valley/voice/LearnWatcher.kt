@@ -1,6 +1,7 @@
 package local.valley.voice
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -12,16 +13,21 @@ import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 手机端「改词自动记住」观察器（阶段五）：
- * - 往输入框写字成功后观察同一个输入框，最多 60 秒；
- * - 通过自定义 AccessibilityService.InputMethod 的 onUpdateSelection 感知变动并用 getSurroundingText 读回；
+ * - 往输入框写字成功后观察同一个输入框，悬浮球最多 60 秒、键盘最多 5 分钟；
+ * - 悬浮球写的字靠读屏服务读回输入框，山谷键盘写的字由键盘自己把改后的样子报过来（[look] 是取现在的样子）；
  * - 正在拼音组字（candidatesStart/End 有效）时不判断；内容停下 0.9 秒后再交由共享 Rust `valley_text::learn` 提取；
  * - 换输入框、内容清空（发送）、开始下次录音或开关关闭时立刻停止，读到的文字只在内存里用完即丢。
  */
 class LearnWatcher(
-    private val service: AccessibilityService,
+    private val context: Context,
     private val store: Store,
+    private val watchMs: Long,
+    private val look: (margin: Int) -> Seen?,
     private val onToast: (text: String, undo: (((MessageView.UndoResult) -> Unit) -> Unit)?) -> Unit,
 ) {
+    /** 输入框现在的样子。[text] 是读到的一段，选区是 [from] 到 [to]，前面还有没读到的就是 [cut]；一时读不到时 [text] 为空。 */
+    class Seen(val app: String, val field: Int, val secret: Boolean, val text: String?, val from: Int = 0, val to: Int = 0, val cut: Boolean = false)
+
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "valley-learn").apply { isDaemon = true }
     }
@@ -50,7 +56,7 @@ class LearnWatcher(
     @Volatile private var session: Session? = null
     @Volatile private var composing: Boolean = false
 
-    private val expireTask = Runnable { stop("60 秒到") }
+    private val expireTask = Runnable { stop("到时间") }
     private val settleTask = Runnable { evaluateIfReady() }
 
     fun stop(reason: String = "") {
@@ -84,8 +90,8 @@ class LearnWatcher(
             stop("开关已关")
             return
         }
-        if (System.currentTimeMillis() - s.startedAt >= WATCH_MS) {
-            stop("60 秒到")
+        if (System.currentTimeMillis() - s.startedAt >= watchMs) {
+            stop("到时间")
             return
         }
         val nowComposing = candidatesStart != -1 && candidatesEnd != -1 && candidatesEnd > candidatesStart
@@ -112,14 +118,10 @@ class LearnWatcher(
             for (attempt in 0 until 8) {
                 if (seq.get() != myId || !store.learnAuto) return@execute
                 if (attempt > 0) Thread.sleep(140L)
-                val im = service.inputMethod ?: return@execute
-                val info = im.currentInputEditorInfo ?: return@execute
-                if (!im.currentInputStarted || ScreenReader.isSecret(info)) return@execute
-                if (info.packageName.orEmpty() != pkg || info.fieldId != fieldId) return@execute
-                val conn = im.currentInputConnection ?: return@execute
-                val sur = runCatching { conn.getSurroundingText(readMargin, 320, 0) }.getOrNull() ?: continue
-                val full = normNl(sur.text.toString())
-                val split = splitBaseline(full, sur.selectionStart, sur.selectionEnd, pasted) ?: continue
+                val now = look(readMargin) ?: return@execute
+                if (now.secret || now.app != pkg || now.field != fieldId) return@execute
+                val full = normNl(now.text ?: continue)
+                val split = splitBaseline(full, now.from, now.to, pasted) ?: continue
                 val (prefix, suffix) = split
                 found = Session(
                     id = myId,
@@ -131,7 +133,7 @@ class LearnWatcher(
                     fullBefore = full,
                     anchorPrefix = prefix.takeLast(64),
                     anchorSuffix = suffix.take(64),
-                    prefixTruncated = sur.offset > 0 || prefix.length >= readMargin - pasted.length - 8,
+                    prefixTruncated = now.cut || prefix.length >= readMargin - pasted.length - 8,
                     suffixTruncated = suffix.length >= 312,
                     readMargin = readMargin,
                     startedAt = System.currentTimeMillis(),
@@ -147,41 +149,41 @@ class LearnWatcher(
             main.post {
                 if (seq.get() == myId) {
                     main.removeCallbacks(expireTask)
-                    main.postDelayed(expireTask, WATCH_MS)
+                    main.postDelayed(expireTask, watchMs)
                 }
             }
         }
     }
 
+    /** 键盘报来了改后的样子，已经等用户停过手了。 */
+    fun changed() = evaluateIfReady()
+
     private fun evaluateIfReady() {
         val s = session ?: return
         if (composing || !store.learnAuto) return
         val myId = s.id
-        if (System.currentTimeMillis() - s.startedAt >= WATCH_MS) {
-            stop("60 秒到")
+        if (System.currentTimeMillis() - s.startedAt >= watchMs) {
+            stop("到时间")
             return
         }
         worker.execute {
             if (seq.get() != myId || composing || !store.learnAuto) return@execute
-            val im = service.inputMethod ?: return@execute
-            val info = im.currentInputEditorInfo ?: return@execute
-            if (!im.currentInputStarted || ScreenReader.isSecret(info)) {
+            val now = look(s.readMargin) ?: return@execute
+            if (now.secret) {
                 main.post { stop("失去焦点或密码框") }
                 return@execute
             }
-            if (info.packageName.orEmpty() != s.app || info.fieldId != s.fieldId) {
+            if (now.app != s.app || now.field != s.fieldId) {
                 main.post { stop("换了输入框") }
                 return@execute
             }
-            val conn = im.currentInputConnection ?: return@execute
-            val sur = runCatching { conn.getSurroundingText(s.readMargin, s.readMargin, 0) }.getOrNull()
-            if (sur == null) {
+            if (now.text == null) {
                 s.missCount++
                 if (s.missCount >= 3) main.post { stop("输入框读不到了") }
                 return@execute
             }
             s.missCount = 0
-            val after = normNl(sur.text.toString())
+            val after = normNl(now.text)
             if (after.isBlank()) {
                 main.post { stop("输入框清空") }
                 return@execute
@@ -190,7 +192,7 @@ class LearnWatcher(
             s.lastObserved = after
 
             val (effPrefix, effSuffix, effAfter) = sliceToFrame(s, after) ?: return@execute
-            Core.ensureStoreSync(service)
+            Core.ensureStoreSync(context)
             val extractedRaw = runCatching {
                 Core.learnExtract(s.pasted, effPrefix, effSuffix, effAfter)
             }.getOrDefault("{}")
@@ -235,13 +237,13 @@ class LearnWatcher(
                 return@execute
             }
             store.bumpWords()
-            SyncManager.triggerAfter(service, 2000L)
+            SyncManager.triggerAfter(context, 2000L)
 
             val undoFn: (((MessageView.UndoResult) -> Unit) -> Unit)? = if (receipts.isNotEmpty()) {
                 val payload = JSONArray().apply { receipts.forEach { put(it) } }.toString()
                 val handler: ((MessageView.UndoResult) -> Unit) -> Unit = { report ->
                     worker.execute {
-                        Core.ensureStoreSync(service)
+                        Core.ensureStoreSync(context)
                         val raw = runCatching { Core.undoReceipts(payload) }.getOrDefault("""{"error":"撤销失败"}""")
                         val obj = runCatching { JSONObject(raw) }.getOrNull()
                         val err = obj?.optString("error").orEmpty()
@@ -253,7 +255,7 @@ class LearnWatcher(
                                 MessageView.UndoResult(MessageView.UndoResultKind.CONFLICT, "词条已被修改，请到词典确认")
                             else -> {
                                 store.bumpWords()
-                                SyncManager.triggerAfter(service, 2000L)
+                                SyncManager.triggerAfter(context, 2000L)
                                 val queued = obj.optBoolean("sync_queued", true)
                                 MessageView.UndoResult(
                                     MessageView.UndoResultKind.OK,
@@ -312,9 +314,19 @@ class LearnWatcher(
 
     private fun normNl(s: String): String = s.replace("\r\n", "\n").replace('\r', '\n')
 
-    private companion object {
-        const val TAG = "ValleyLearn"
-        const val WATCH_MS = 60_000L
-        const val SETTLE_MS = 900L
+    companion object {
+        private const val TAG = "ValleyLearn"
+
+        /** 靠读屏服务读输入框，悬浮球用。 */
+        fun screen(service: AccessibilityService): (Int) -> Seen? = look@{ margin ->
+            val im = service.inputMethod ?: return@look null
+            val info = im.currentInputEditorInfo ?: return@look null
+            val app = info.packageName.orEmpty()
+            if (!im.currentInputStarted || ScreenReader.isSecret(info)) return@look Seen(app, info.fieldId, true, null)
+            val around = runCatching { im.currentInputConnection?.getSurroundingText(margin, margin, 0) }.getOrNull()
+                ?: return@look Seen(app, info.fieldId, false, null)
+            Seen(app, info.fieldId, false, around.text.toString(), around.selectionStart, around.selectionEnd, around.offset > 0)
+        }
+        private const val SETTLE_MS = 900L
     }
 }

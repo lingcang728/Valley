@@ -42,7 +42,7 @@
 | `docs/decisions.md` | 现行已定决定（短）：模式分工、ASR、学词、评测指标 | 改了就要和代码一致 |
 | `AGENTS.md` | 本文 | 用户同意后改 |
 | `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例）；`src-tauri/valley-store/` 是跨端共享数据层（`history.sqlite3`、统计查询、`words.json` 与局域网直连同步，不依赖 Tauri / Windows / 全局单例） | 正常开发 |
-| `android/` | 安卓端原生 View 应用与 Rust JNI 核心（`android/core/`），复用 `valley-text` 与 `valley-store`，本地跑 Cohere Transcribe 2.0 | 正常开发 |
+| `android/` | 安卓端原生 View 应用与 Rust JNI 核心（`android/core/`），复用 `valley-text` 与 `valley-store`，本地跑 Cohere Transcribe 2.0；山谷键盘在 `ime/`（自研九键引擎，Rust，`scripts/build-ime.ps1` 编译并打包词库），跑在独立的 `:ime` 进程 | 正常开发 |
 | `app/src/components/` | `AlightIcons.tsx`（Alight 图标桥）与 `Toast.tsx`（轻量通知）；原 `liquid-glass/` 已于 2026-12-23 删除改用 `@alightjs/core` + `@alightjs/react` | 正常开发 |
 | `app/src/data/seed-aliases.json` | 新装时的默认别名和语境词组 | 生效词典在数据目录的 `words.json`（`%APPDATA%\local.valley.voice\`，改后免重启热生效）。仓库公开，个人词典原件、听写历史和使用统计只放本机 `eval/corpus/`，不进 git |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |

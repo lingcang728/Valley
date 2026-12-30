@@ -7,10 +7,16 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import java.io.File
 import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /** 16 kHz 单声道录音，边录边交给 [Core]。 */
 class Mic(private val context: Context) {
+    /** 键盘上的粒子跟着它跳。 */
+    @Volatile var meter = 0f
+        private set
+    private var quiet = -58.0
+    private var loudest = -30.0
     @Volatile var level = 0f
         private set
 
@@ -26,9 +32,22 @@ class Mic(private val context: Context) {
     fun reserve(): Long = synchronized(lock) {
         heard = false
         silenced = false
+        early = null
         sessionToken.incrementAndGet()
     }
     private var thread: Thread? = null
+
+    /** 先收着、还没交给识别的声音；空表示直接交。 */
+    private var early: ArrayDeque<ShortArray>? = null
+
+    /** 手指刚按下就先开麦，声音攒在手里。[claim] 之后才算数，[stop] 就全扔掉。 */
+    fun prime(): Long = reserve().also { synchronized(lock) { early = ArrayDeque() } }
+
+    /** 确定是要说话：把攒着的先交出去，后面的直接交。 */
+    fun claim() = synchronized(lock) {
+        early?.forEach { Core.push(it, it.size) }
+        early = null
+    }
 
     @SuppressLint("MissingPermission")
     fun start(token: Long): Boolean {
@@ -73,6 +92,8 @@ class Mic(private val context: Context) {
         val old = synchronized(lock) {
             if (!sessionToken.compareAndSet(token, token + 1)) return
             level = 0f
+            meter = 0f
+            early = null
             thread.also { thread = null }
         }
         old?.join(500)
@@ -88,12 +109,19 @@ class Mic(private val context: Context) {
     }
 
     private fun feed(buf: ShortArray, n: Int) {
-        Core.push(buf, n)
+        early?.let {
+            it.addLast(buf.copyOf(n))
+            if (it.size > EARLY) it.removeFirst()
+        } ?: Core.push(buf, n)
         var sum = 0.0
         for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
         val db = 20 * log10(sqrt(sum / n) / 32768 + 1e-6)
         if (db >= -64) heard = true
         level = ((db + 58) / 40).coerceIn(0.0, 1.0).toFloat()
+        // 各人嗓门、手机离嘴远近差很多，按这一刻的底噪和最近的最大声来定满格，小声说话也看得出起伏。
+        quiet = if (db < quiet) db else minOf(quiet + 0.12, -48.0)
+        loudest = maxOf(db, loudest - 0.04, quiet + 26)
+        meter = ((db - quiet - 5) / (loudest - quiet - 5)).coerceIn(0.0, 1.0).pow(1.5).toFloat()
     }
 
     /** 调试包专用：把应用私有目录里的 mic.wav（用 run-as 放进去）按真实速度当麦克风放一遍。 */
@@ -112,5 +140,8 @@ class Mic(private val context: Context) {
     private companion object {
         const val RATE = 16_000
         const val FRAME = 640
+
+        /** 最多先攒 2 秒。 */
+        const val EARLY = 50
     }
 }

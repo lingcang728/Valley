@@ -8,6 +8,7 @@ pub mod learn;
 pub mod phonetic;
 pub mod pipeline;
 pub mod polish;
+pub mod rolling;
 pub mod screen;
 pub mod speech;
 pub mod vocab_bias;

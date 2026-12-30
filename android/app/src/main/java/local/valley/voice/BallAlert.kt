@@ -9,7 +9,6 @@ import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -100,6 +99,9 @@ object BallAlert {
         }
     }
 
+    fun canRepair(context: Context): Boolean =
+        context.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+
     /**
      * 尝试直接重新开启山谷的悬浮球无障碍服务（需要系统授予 WRITE_SECURE_SETTINGS，可在本机用 adb 一次性授权）。
      * 没有权限时返回 false，由调用方回退到系统无障碍设置页。
@@ -169,18 +171,14 @@ object BallAlert {
         }
         nm.createNotificationChannel(channel)
 
-        val openSettings = PendingIntent.getActivity(
-            context,
-            NOTIF_ID,
-            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        // 有授权时点一下通知就直接接回来，没有才进系统设置。
+        val tap = if (canRepair(context)) BallSwitch.tapIntent(context) else BallSwitch.settingsIntent(context)
         val notif = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("山谷悬浮球无障碍已掉线")
             .setContentText(detail)
             .setStyle(Notification.BigTextStyle().bigText(detail))
-            .setContentIntent(openSettings)
+            .setContentIntent(tap)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_STATUS)
@@ -241,7 +239,7 @@ class AccessibilityWatchJob : JobService() {
                     store.a11yDropNotified = true
                     BallAlert.notifyDropped(
                         this,
-                        "悬浮球服务被系统清理导致掉线，点此进入无障碍设置先关闭再重新开启。",
+                        "悬浮球服务被系统清理导致掉线，点此恢复。",
                     )
                 }
             }

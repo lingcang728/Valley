@@ -304,6 +304,20 @@ mod bridge {
         *current = Some(Dictation::new_at(jobs(), path));
     }
 
+    /// 说完要怎么整理（同 [`Finish`]），开口时就给，前文才能边说边整理。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_polishAhead(mut env: JNIEnv, _: JClass, how: JString, seq: jlong) {
+        let how: Finish = serde_json::from_str(&string(&mut env, &how)).unwrap_or_default();
+        let dict = current_dict();
+        let mut current = CURRENT.lock().unwrap();
+        if SESSION.load(Ordering::Acquire) != seq as u64 {
+            return;
+        }
+        if let Some(d) = current.as_mut() {
+            d.polish_ahead(how, dict);
+        }
+    }
+
     /// 开始录音后的 180ms 局域网探活结果：true 走电脑显卡识别，false/失败自动用本机模型。
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_setLanAsr(_: JNIEnv, _: JClass, on: jboolean) {
@@ -774,6 +788,27 @@ mod bridge {
         let lang_zh = string(&mut env, &lang_zh);
         let lang_native = string(&mut env, &lang_native);
         let res = valley_text::polish::translate_text(&api, &text, &lang_zh, &lang_native);
+        reply(&env, serde_json::to_value(res).unwrap_or_default())
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_askText(
+        mut env: JNIEnv,
+        _: JClass,
+        base: JString,
+        key: JString,
+        model: JString,
+        question: JString,
+        selected: JString,
+    ) -> jstring {
+        let api = valley_text::polish::DeepApi {
+            base: string(&mut env, &base),
+            key: string(&mut env, &key),
+            model: string(&mut env, &model),
+        };
+        let question = string(&mut env, &question);
+        let selected = string(&mut env, &selected);
+        let res = valley_text::polish::ask_text(&api, &question, &selected);
         reply(&env, serde_json::to_value(res).unwrap_or_default())
     }
 

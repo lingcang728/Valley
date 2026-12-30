@@ -1,8 +1,13 @@
 package local.valley.voice
 
 import android.app.Activity
+import android.app.StatusBarManager
+import android.content.ComponentName
+import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -10,6 +15,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -23,8 +29,8 @@ import java.util.concurrent.ExecutorService
 /**
  * 设置页（原生安卓 M3 重构）：
  * - M3 不透明分组卡片 + 原生弹簧开关与分段轨道；
- * - 在「识别模型与性能」中提供实时进程内存占用（与开发者选项同口径 PSS）、
- *   当前加速后端（如 KleidiAI SME2 + Repack）与最近听写分阶段耗时。
+ * - 悬浮球放最上面，只给一个状态和一个修复按钮；
+ * - 识别来源、内存、加速引擎和上次耗时收进「运行状态」一行，点开再看。
  */
 class SettingsTab(
     private val activity: Activity,
@@ -43,11 +49,10 @@ class SettingsTab(
     private lateinit var pairButton: TextView
     private lateinit var localSync: TextView
     private var lanAsrRow: View? = null
-    private var lastBackendView: TextView? = null
-    private lateinit var a11yStateView: TextView
-    private lateinit var batteryStateView: TextView
-    private var batteryRow: LinearLayout? = null
-    private lateinit var notifStateView: TextView
+    private lateinit var ballState: TextView
+    private lateinit var ballFix: TextView
+    private lateinit var tileRow: View
+    private lateinit var imeState: TextView
     private var trialHint: TextView? = null
     val scanner = PairScanner(activity, io) { qr ->
         val host = qr.getJSONArray("hosts").getString(0)
@@ -76,10 +81,12 @@ class SettingsTab(
         }
     }
     private lateinit var modelBox: LinearLayout
-    private lateinit var runtimeStateView: TextView
-    private lateinit var runtimeActionView: TextView
-    private lateinit var memStateView: TextView
-    private lateinit var accelStateView: TextView
+    private lateinit var runtimeSummary: TextView
+
+    /** 「运行状态」弹层打开时才有。 */
+    private var detail: RuntimeDetail? = null
+
+    private class RuntimeDetail(val source: TextView, val state: TextView, val memory: TextView, val accel: TextView, val action: TextView)
     private var lastTimingSummary: String = ""
 
     private var active = false
@@ -124,8 +131,63 @@ class SettingsTab(
         setupBox = UiKit.column(activity)
         page.addView(setupBox)
 
-        // 1. 识别与整理
-        page.addView(sectionLabel("识别与整理"), UiKit.wide(activity, top = 14, bottom = 6))
+        // 1. 悬浮球：最常出问题，放最上面，一个状态加一个按钮
+        page.addView(sectionLabel("悬浮球"), UiKit.wide(activity, top = 14, bottom = 6))
+        page.addView(UiKit.card(activity).apply {
+            ballState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted)
+            ballFix = UiKit.pill(activity, "修复", primary = true, heightDp = 34) {}
+            val end = UiKit.row(activity).apply {
+                addView(UiKit.iconButton(activity, "怎样让悬浮球不掉线", R.drawable.ic_help, sizeDp = 40, iconSizeDp = 18) {
+                    BottomSheet.showHelp(
+                        activity,
+                        "让悬浮球不掉线",
+                        "手机系统会清理后台，山谷被清掉后悬浮球就不见了。有两件事只能由你在系统里做：\n\n" +
+                            "1. 打开最近任务，按住山谷的卡片，选「锁定」。\n2. 在系统的应用设置里允许山谷自启动。\n\n" +
+                            "万一又掉了，点通知，或下拉面板里的「悬浮球」开关，就能恢复。山谷键盘在用时也会自动把它接回来。",
+                    )
+                })
+                addView(ballState)
+                addView(ballFix, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(10) })
+            }
+            addView(UiKit.item(activity, "悬浮球", end))
+            addView(UiKit.line(activity))
+            val (onlyRow, _) = switchRow(activity, "打字时才出现", store.onlyWhileTyping) {
+                store.onlyWhileTyping = it
+            }
+            addView(onlyRow)
+            tileRow = UiKit.column(activity).apply {
+                addView(UiKit.line(activity))
+                addView(UiKit.item(activity, "下拉快捷开关", UiKit.pill(activity, "添加", heightDp = 34) { addTile() }))
+            }
+            addView(tileRow)
+        })
+
+        // 2. 山谷键盘
+        page.addView(sectionLabel("山谷键盘"), UiKit.wide(activity, top = 16, bottom = 6))
+        page.addView(UiKit.card(activity).apply {
+            imeState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
+            addView(UiKit.item(activity, "九键与语音键盘", imeState, showChevron = true).apply {
+                background = UiKit.ripple(activity)
+                setOnClickListener {
+                    if (imeStatus() == 0) runCatching { activity.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+                    else activity.getSystemService(InputMethodManager::class.java).showInputMethodPicker()
+                }
+            })
+            addView(UiKit.line(activity))
+            val lang = UiKit.label(activity, Lang.of(store.voiceLang).zh, UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
+            addView(UiKit.item(activity, "说话翻译成", lang, showChevron = true).apply {
+                background = UiKit.ripple(activity)
+                setOnClickListener {
+                    Lang.pick(activity, store.voiceLang) {
+                        store.voiceLang = it.code
+                        lang.text = it.zh
+                    }
+                }
+            })
+        })
+
+        // 3. 识别与整理
+        page.addView(sectionLabel("识别与整理"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             addView(UiKit.item(activity, "说完后", Segment(activity, listOf("原话", "整理"), if (store.deep) 1 else 0) {
                 store.deep = it == 1
@@ -166,7 +228,7 @@ class SettingsTab(
             addView(learnRow)
         })
 
-        // 2. 电脑直连
+        // 4. 电脑直连
         page.addView(sectionLabel("电脑直连"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             lanStatus = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 400).apply {
@@ -225,79 +287,16 @@ class SettingsTab(
             renderLanStatus(pending = 0L)
         })
 
-        // 3. 悬浮球与外观
-        page.addView(sectionLabel("悬浮球与外观"), UiKit.wide(activity, top = 16, bottom = 6))
-        page.addView(UiKit.card(activity).apply {
-            a11yStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(activity, "悬浮球无障碍服务", a11yStateView, showChevron = true).apply {
-                background = UiKit.ripple(activity)
-                setOnClickListener { BallAlert.openAccessibilitySettings(activity) }
-            })
-            addView(UiKit.line(activity))
-            batteryStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            val batItem = UiKit.item(
-                activity,
-                "后台无限制运行",
-                batteryStateView,
-                showChevron = true,
-            ).apply {
-                background = UiKit.ripple(activity)
-                setOnClickListener { BallAlert.openBatteryWhitelist(activity) }
-            }
-            batteryRow = batItem
-            addView(batItem)
-            addView(UiKit.line(activity))
-            notifStateView = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
-            addView(UiKit.item(
-                activity,
-                "无障碍掉线提醒",
-                notifStateView,
-                showChevron = true,
-            ).apply {
-                background = UiKit.ripple(activity)
-                setOnClickListener {
-                    if (!BallAlert.hasNotificationPermission(activity)) {
-                        activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), BallAlert.REQ_NOTIFICATIONS)
-                    } else {
-                        val intent = android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                            putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.packageName)
-                        }
-                        runCatching { activity.startActivity(intent) }
-                    }
-                }
-            })
-            addView(UiKit.line(activity))
-            val (onlyRow, _) = switchRow(activity, "打字时才出现悬浮球", store.onlyWhileTyping) {
-                store.onlyWhileTyping = it
-            }
-            addView(onlyRow)
-            addView(UiKit.line(activity))
-            val themeIdx = when (store.themeMode) {
-                "light" -> 0
-                "dark" -> 1
-                else -> 2
-            }
-            addView(UiKit.item(activity, "外观", Segment(activity, listOf("浅色", "深色", "系统"), themeIdx, compact = true) { idx ->
-                val mode = when (idx) {
-                    0 -> "light"
-                    1 -> "dark"
-                    else -> "system"
-                }
-                store.themeMode = mode
-                UiKit.applyThemeMode(activity, mode)
-            }))
-        })
-
-        // 4. 识别模型与性能
-        page.addView(sectionLabel("识别模型与性能"), UiKit.wide(activity, top = 16, bottom = 6))
+        // 5. 识别模型
+        page.addView(sectionLabel("识别模型"), UiKit.wide(activity, top = 16, bottom = 6))
         modelBox = UiKit.card(activity)
         page.addView(modelBox)
 
-        // 5. 试说一句
+        // 6. 试说一句
         page.addView(sectionLabel("试说一句"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             val box = EditText(activity).apply {
-                hint = "点这里打开键盘，再点悬浮球说话，说完再点一下"
+                hint = "点这里打开键盘，点悬浮球或语音键说话，说完再点一下"
                 background = null
                 textSize = UiKit.FS_BODY
                 gravity = Gravity.TOP
@@ -318,6 +317,27 @@ class SettingsTab(
             trialHint = hint
             addView(hint, UiKit.wide(activity, top = 6, bottom = 6).apply { marginStart = activity.px(12); marginEnd = activity.px(12) })
             box.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) updateTrialHint() }
+        })
+
+        // 7. 外观与版本
+        page.addView(sectionLabel("外观与版本"), UiKit.wide(activity, top = 16, bottom = 6))
+        page.addView(UiKit.card(activity).apply {
+            val themeIdx = when (store.themeMode) {
+                "light" -> 0
+                "dark" -> 1
+                else -> 2
+            }
+            addView(UiKit.item(activity, "外观", Segment(activity, listOf("浅色", "深色", "系统"), themeIdx, compact = true) { idx ->
+                val mode = when (idx) {
+                    0 -> "light"
+                    1 -> "dark"
+                    else -> "system"
+                }
+                store.themeMode = mode
+                UiKit.applyThemeMode(activity, mode)
+            }))
+            addView(UiKit.line(activity))
+            addView(UiKit.item(activity, "版本", UiKit.numLabel(activity, BuildConfig.VERSION_NAME, UiKit.FS_BODY, R.color.muted, weight = 400)))
         })
 
         return ScrollView(activity).apply {
@@ -343,42 +363,13 @@ class SettingsTab(
         )
 
         keyState.text = if (!store.hasApiKey) "未填" else "已保存"
-        when (BallAlert.checkA11yState(activity)) {
-            A11yState.RUNNING -> {
-                a11yStateView.text = "运行中"
-                a11yStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
-            }
-            A11yState.FAULTED -> {
-                a11yStateView.text = "已掉线，去恢复"
-                a11yStateView.setTextColor(activity.getColor(R.color.danger))
-            }
-            A11yState.DISABLED -> {
-                a11yStateView.text = "未开启"
-                a11yStateView.setTextColor(activity.getColor(R.color.danger))
-            }
+        refreshBall()
+        imeState.text = when (imeStatus()) {
+            0 -> "去启用"
+            1 -> "切换到山谷"
+            else -> "使用中"
         }
-        val batOk = BallAlert.isBatteryUnrestricted(activity)
-        val fullBg = BallAlert.isFullBackgroundAllowed(activity)
-        when {
-            batOk && fullBg -> {
-                batteryStateView.text = "完全无限制"
-                batteryStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
-                batteryRow?.setOnClickListener { BallAlert.openAppDetailsSettings(activity) }
-            }
-            batOk -> {
-                batteryStateView.text = "去应用详情"
-                batteryStateView.setTextColor(activity.getColor(R.color.amber_ink))
-                batteryRow?.setOnClickListener { BallAlert.openAppDetailsSettings(activity) }
-            }
-            else -> {
-                batteryStateView.text = "去允许"
-                batteryStateView.setTextColor(activity.getColor(R.color.amber_ink))
-                batteryRow?.setOnClickListener { BallAlert.openBatteryWhitelist(activity) }
-            }
-        }
-        val notifOk = BallAlert.hasNotificationPermission(activity)
-        notifStateView.text = if (notifOk) "已开启" else "去开启"
-        notifStateView.setTextColor(activity.getColor(if (notifOk) R.color.accent_ink_soft else R.color.muted))
+        imeState.setTextColor(activity.getColor(if (imeStatus() == 2) R.color.accent_ink_soft else R.color.muted))
 
         modelBox.removeAllViews()
         val tier = store.modelTier
@@ -396,41 +387,13 @@ class SettingsTab(
         modelBox.addView(UiKit.line(activity))
         modelBox.addView(UiKit.modelRow(activity, model, onRestartModel))
         modelBox.addView(UiKit.line(activity))
-        lastBackendView = UiKit.numLabel(activity, "", UiKit.FS_META, R.color.ink, weight = 500)
-        renderBackend(Core.lastTiming)
-        modelBox.addView(UiKit.item(activity, "识别来源", lastBackendView!!))
-        modelBox.addView(UiKit.line(activity))
-        runtimeStateView = UiKit.numLabel(activity, "检测中…", UiKit.FS_META, R.color.muted, weight = 400)
-        runtimeActionView = UiKit.textAction(activity, "", R.color.accent_ink_soft).apply {
-            visibility = View.GONE
-        }
-        val runtimeEnd = UiKit.row(activity).apply {
-            addView(runtimeStateView)
-            addView(runtimeActionView, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
-                marginStart = activity.px(4)
-            })
-        }
-        modelBox.addView(UiKit.item(activity, "运行状态", runtimeEnd).apply {
+        runtimeSummary = UiKit.numLabel(activity, "检测中…", UiKit.FS_META, R.color.muted, weight = 400)
+        modelBox.addView(UiKit.item(activity, "运行状态", runtimeSummary, showChevron = true).apply {
             background = UiKit.ripple(activity)
-            setOnClickListener {
-                BottomSheet.showHelp(
-                    activity,
-                    "模型与上次听写耗时",
-                    lastTimingSummary.ifEmpty { "键盘弹出时后台 8 核并行预热，收起闲置 3 分钟或锁屏 30 秒自动释放。" },
-                )
-            }
+            setOnClickListener { openRuntimePanel() }
         })
-        modelBox.addView(UiKit.line(activity))
-
-        memStateView = UiKit.numLabel(activity, "未检测", UiKit.FS_META, R.color.ink, weight = 500)
-        modelBox.addView(UiKit.item(activity, "内存占用", memStateView))
-        modelBox.addView(UiKit.line(activity))
-
-        accelStateView = UiKit.numLabel(activity, "未检测", UiKit.FS_META, R.color.muted, weight = 500)
-        modelBox.addView(UiKit.item(activity, "加速引擎", accelStateView))
         val t = Core.lastTiming
         if (t != null) {
-            modelBox.addView(UiKit.line(activity))
             val summary = buildString {
                 append("录音 ").append(fmtSec(t.audioMs))
                 append("\n识别 ").append(fmtSec(t.asrMs))
@@ -470,17 +433,86 @@ class SettingsTab(
         hint.visibility = if (BallAlert.checkA11yState(activity) == A11yState.RUNNING) View.GONE else View.VISIBLE
     }
 
-    private fun renderBackend(t: Core.StageTiming?) {
-        val view = lastBackendView ?: return
-        val lan = t?.asrBackend == "lan_pc"
-        view.text = when (t?.asrBackend) {
-            "lan_pc" -> "借用电脑显卡（Cohere 2.0）"
-            "local_sme2" -> "手机本地（满血 Cohere 2.0）"
-            "local_fast", "local_qwen3" -> "手机本地（极速 Fun-ASR Nano）"
-            else -> "尚未识别"
+    private fun backendName(t: Core.StageTiming?) = when (t?.asrBackend) {
+        "lan_pc" -> "电脑显卡"
+        "local_sme2" -> "手机满血模型"
+        "local_fast", "local_qwen3" -> "手机极速模型"
+        else -> ""
+    }
+
+    /** 悬浮球只给一个结论：现在怎么样，以及点一下能修的那一件事。 */
+    private fun refreshBall() {
+        val a11y = BallAlert.checkA11yState(activity)
+        var fix = "修复"
+        val (text, color, run) = when {
+            a11y == A11yState.FAULTED -> Triple("已掉线", R.color.danger) { BallAlert.openAccessibilitySettings(activity); Unit }
+            a11y == A11yState.DISABLED -> Triple("未开启", R.color.danger) { BallAlert.openAccessibilitySettings(activity); Unit }
+            !BallAlert.isBatteryUnrestricted(activity) -> Triple("容易被系统清理", R.color.amber_ink) { BallAlert.openBatteryWhitelist(activity) }
+            !BallAlert.isFullBackgroundAllowed(activity) -> Triple("容易被系统清理", R.color.amber_ink) { BallAlert.openAppDetailsSettings(activity) }
+            !BallAlert.hasNotificationPermission(activity) -> Triple("缺通知权限", R.color.amber_ink) {
+                activity.requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), BallAlert.REQ_NOTIFICATIONS)
+            }
+            store.ballPaused -> {
+                fix = "放出"
+                Triple("已收起", R.color.muted) { store.ballPaused = false; refreshBall() }
+            }
+            else -> Triple("运行中", R.color.accent_ink_soft, null)
         }
-        view.setTextColor(activity.getColor(if (lan) R.color.accent_ink_soft else R.color.ink))
-        view.typeface = UiKit.weight(if (lan) 600 else 500)
+        ballState.text = text
+        ballState.setTextColor(activity.getColor(color))
+        ballFix.text = fix
+        ballFix.visibility = if (run == null) View.GONE else View.VISIBLE
+        ballFix.setOnClickListener { run?.invoke() }
+        tileRow.visibility = if (store.tileAdded) View.GONE else View.VISIBLE
+    }
+
+    private fun addTile() {
+        activity.getSystemService(StatusBarManager::class.java).requestAddTileService(
+            ComponentName(activity, BallTile::class.java), activity.getString(R.string.tile_name),
+            Icon.createWithResource(activity, R.drawable.ic_mic), activity.mainExecutor,
+        ) { got ->
+            if (got == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED || got == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) {
+                store.tileAdded = true
+                refreshBall()
+            }
+        }
+    }
+
+    /** 0 没启用，1 启用了但没在用，2 正在用。 */
+    private fun imeStatus(): Int {
+        val imm = activity.getSystemService(InputMethodManager::class.java)
+        if (imm.enabledInputMethodList.none { it.packageName == activity.packageName }) return 0
+        val cur = Settings.Secure.getString(activity.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD).orEmpty()
+        return if (cur.startsWith(activity.packageName + "/")) 2 else 1
+    }
+
+    private fun openRuntimePanel() {
+        BottomSheet(activity, "识别运行状态") { _, body ->
+            fun value() = UiKit.numLabel(activity, "", UiKit.FS_HINT, R.color.muted, weight = 500)
+            val action = UiKit.pill(activity, "", heightDp = 40) {}
+            val d = RuntimeDetail(value(), value(), value(), value(), action)
+            val rows = UiKit.well(activity, radiusDp = 14)
+            listOf("上次识别" to d.source, "模型" to d.state, "内存占用" to d.memory, "加速引擎" to d.accel).forEachIndexed { i, (name, view) ->
+                if (i > 0) rows.addView(UiKit.line(activity))
+                rows.addView(UiKit.item(activity, name, view))
+            }
+            body.addView(rows, UiKit.wide(activity, bottom = 12))
+            if (lastTimingSummary.isNotEmpty()) {
+                body.addView(UiKit.numLabel(activity, lastTimingSummary, UiKit.FS_HINT, R.color.muted, weight = 400).apply {
+                    setLineSpacing(0f, 1.35f)
+                }, UiKit.wide(activity, bottom = 12))
+            }
+            body.addView(action, UiKit.wide(activity))
+            detail = d
+            // 弹层关掉后视图离开窗口，轮询就不再更新它。
+            action.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    if (detail === d) detail = null
+                }
+            })
+            refreshModelRuntime()
+        }.show()
     }
 
     private fun fmtSec(ms: Long): String = String.format(Locale.US, "%.2fs", ms / 1000.0)
@@ -520,53 +552,33 @@ class SettingsTab(
             }
             activity.runOnUiThread {
                 if (!active) return@runOnUiThread
-                if (::runtimeStateView.isInitialized) {
-                    runtimeStateView.text = label
-                    runtimeStateView.setTextColor(
-                        activity.getColor(if (st == "loaded") R.color.accent_ink_soft else R.color.muted),
-                    )
+                if (::runtimeSummary.isInitialized) {
+                    runtimeSummary.text = listOf(
+                        when (st) {
+                            "loaded" -> "已加载"
+                            "loading" -> "装载中"
+                            else -> "待机"
+                        },
+                        if (memMb > 0) fmtMem(memMb) else "",
+                    ).filter { it.isNotEmpty() }.joinToString(" · ")
                 }
-                if (::runtimeActionView.isInitialized) {
-                    when (st) {
-                        "loaded" -> {
-                            runtimeActionView.visibility = View.VISIBLE
-                            runtimeActionView.text = "释放"
-                            runtimeActionView.setTextColor(activity.getColor(R.color.muted))
-                            runtimeActionView.setOnClickListener {
-                                runtimeStateView.text = "正在释放…"
-                                runtimeActionView.visibility = View.GONE
-                                Core.releaseNow { refreshModelRuntime() }
-                            }
+                detail?.let { d ->
+                    d.source.text = backendName(Core.lastTiming).ifEmpty { "还没识别过" }
+                    d.state.text = label
+                    d.memory.text = memText
+                    d.accel.text = if (st == "loaded") accel.ifEmpty { "已装载" } else "装载后显示"
+                    d.action.visibility = if (st == "loading" || st == "unloaded" && Core.model(activity) == null) View.GONE else View.VISIBLE
+                    d.action.text = if (st == "loaded") "释放内存" else "立即预热"
+                    d.action.setOnClickListener {
+                        d.action.visibility = View.GONE
+                        if (st == "loaded") {
+                            d.state.text = "正在释放…"
+                            Core.releaseNow { refreshModelRuntime() }
+                        } else {
+                            d.state.text = "正在并行装载…"
+                            Core.warm(activity)
+                            main.postDelayed(pollRuntime, 600L)
                         }
-                        "unloaded" -> {
-                            if (Core.model(activity) != null) {
-                                runtimeActionView.visibility = View.VISIBLE
-                                runtimeActionView.text = "立即预热"
-                                runtimeActionView.setTextColor(activity.getColor(R.color.accent_ink_soft))
-                                runtimeActionView.setOnClickListener {
-                                    runtimeStateView.text = "正在并行装载…"
-                                    runtimeActionView.visibility = View.GONE
-                                    Core.warm(activity)
-                                    main.postDelayed(pollRuntime, 600L)
-                                }
-                            } else {
-                                runtimeActionView.visibility = View.GONE
-                            }
-                        }
-                        else -> runtimeActionView.visibility = View.GONE
-                    }
-                }
-                if (::memStateView.isInitialized) memStateView.text = memText
-                renderBackend(Core.lastTiming)
-                if (::accelStateView.isInitialized) {
-                    if (st == "loaded") {
-                        accelStateView.text = accel.ifEmpty { "已装载" }
-                        accelStateView.setTextColor(activity.getColor(R.color.accent_ink_soft))
-                        accelStateView.typeface = UiKit.weight(600)
-                    } else {
-                        accelStateView.text = if (st == "loading") "装载中…" else "KleidiAI SME2（装载后生效）"
-                        accelStateView.setTextColor(activity.getColor(R.color.muted))
-                        accelStateView.typeface = UiKit.weight(500)
                     }
                 }
                 // 停在设置页时轻量轮询：模型随键盘装载完成后，运行状态与加速引擎立刻转绿。
@@ -635,7 +647,7 @@ class SettingsTab(
     private fun openApiPanel() {
         BottomSheet(activity, "DeepSeek 接口与测速") { _, body ->
             val infoCard = UiKit.well(activity, radiusDp = 14)
-            infoCard.addView(UiKit.item(activity, "模型", UiKit.label(activity, "deepseek-flash", UiKit.FS_HINT, R.color.muted)))
+            infoCard.addView(UiKit.item(activity, "模型", UiKit.label(activity, Core.CLOUD_MODEL, UiKit.FS_HINT, R.color.muted)))
             infoCard.addView(UiKit.line(activity))
             val curKeyLabel = UiKit.numLabel(activity, maskKey(store.apiKey), UiKit.FS_HINT, R.color.muted)
             infoCard.addView(UiKit.item(activity, "当前密钥", curKeyLabel))
@@ -716,7 +728,7 @@ class SettingsTab(
                 statusView.setTextColor(activity.getColor(R.color.muted))
                 io.execute {
                     val raw = runCatching {
-                        Core.testApi("https://api.deepseek.com", keyToTest, "deepseek-flash")
+                        Core.testApi(Core.API, keyToTest, Core.CLOUD_MODEL)
                     }.getOrDefault("""{"ok":false,"message":"测试异常"}""")
                     val o = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
                     val ok = o.optBoolean("ok", false)

@@ -5,3 +5,5 @@
 /build/
 /core/target/
 /app/src/main/jniLibs/
+/app/src/main/assets/pinyin/
+/ime/target/

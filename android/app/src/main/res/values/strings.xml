@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">山谷</string>
+    <string name="ime_name">山谷键盘</string>
+    <string name="ime_subtype">中文九键</string>
+    <string name="tile_name">悬浮球</string>
     <string name="service_description">在别的应用上显示悬浮球，把你说的话写进正在打字的输入框。整理模式下会读取屏幕文字辅助纠错（可在设置中关闭），密码框不读也不写。</string>
 </resources>

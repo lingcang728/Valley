@@ -5,8 +5,10 @@ if (!$env:JAVA_HOME -and (Test-Path G:\build_cache\jdk-21)) { $env:JAVA_HOME = '
 if (!$env:VALLEY_ANDROID_BUILD) { $env:VALLEY_ANDROID_BUILD = 'G:\build_cache\valley-android' }
 Push-Location "$PSScriptRoot\..\android"
 try {
-    cargo test --manifest-path core/Cargo.toml --lib
-    if ($LASTEXITCODE) { throw "Android Rust tests failed" }
+    foreach ($c in "core", "ime") {
+        cargo test --manifest-path $c/Cargo.toml --lib
+        if ($LASTEXITCODE) { throw "Android Rust tests failed" }
+    }
     & .\gradlew.bat testReleaseUnitTest --no-daemon --max-workers=2
     if ($LASTEXITCODE) { throw "Android JVM tests failed" }
 } finally { Pop-Location }
