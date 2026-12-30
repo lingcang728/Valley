@@ -163,6 +163,10 @@ fn capsule_window_size_for(with_typeless: bool) -> (f64, f64) {
     if with_typeless { CAPSULE_SIZE_TYPELESS } else { CAPSULE_SIZE }
 }
 
+fn is_undo_note(note: &str) -> bool {
+    note.starts_with("undo\u{1f}") || note.starts_with("undo2\u{1f}")
+}
+
 /// 换说话键、粘贴键，以及与 Typeless 的协同模式。
 fn apply_bindings(cfg: &config::Config) {
     typeless::set_mode(typeless::active_mode(cfg));
@@ -197,7 +201,7 @@ fn show(app: &AppHandle, near: isize, c: Capsule) -> u64 {
     OVERLAY.panel.store(if c.state == CapsuleState::Card { g } else { 0 }, Ordering::Release);
     OVERLAY.orb.store(orb, Ordering::Release);
     // 键盘录音、识别和整理共用固定窗口，拖走以后不会被进度消息拉回原位。
-    let has_undo = c.state == CapsuleState::Toast && c.note.starts_with("undo\u{1f}");
+    let has_undo = c.state == CapsuleState::Toast && is_undo_note(&c.note);
     let (w, h) = match c.state {
         CapsuleState::Ball => BALL_SIZE,
         CapsuleState::Card => panel_size(false),
@@ -537,9 +541,11 @@ impl Recording {
 
     /// 又定稿了一段：说话的时候就把前文整理掉，松键后只剩最后几句。
     fn polish_ahead(&self) {
-        if self.cfg.mode != Mode::Deep { return; }
+        if self.cfg.mode != Mode::Deep || !self.cfg.api_ready() { return; }
+        let style = self.cfg.style_for_app(&self.focus_app);
+        if style == polish::PolishStyle::Faithful || !self.rolling.lock().unwrap().idle() { return; }
         let faithful = text::join_parts(&self.committed_aliased);
-        let ask = self.ask(faithful, self.cfg.style_for_app(&self.focus_app));
+        let ask = self.ask(faithful, style);
         self.rolling.lock().unwrap().advance(ask);
     }
 
@@ -1104,7 +1110,6 @@ impl Controller {
             Key::TalkAbort => {
                 if hold || self.recording.as_ref().is_some_and(|st| st.fresh) { self.cancel(false); }
             }
-            Key::Esc if self.failed_take.is_some() => {self.failed_take=None;hide(&self.app);}
             Key::Esc => self.cancel(true),
             Key::PasteLast => self.paste_last(),
         }
@@ -2020,6 +2025,14 @@ mod pipeline_tests {
             assert_eq!(message.note.contains("已复制"), copied);
             assert_eq!(message.note.contains("复制失败"), !copied);
         }
+    }
+
+    #[test]
+    fn undo_toast_note_recognizes_both_v1_and_v2_receipts() {
+        assert!(is_undo_note("undo\u{1f}错\u{1f}对"));
+        assert!(is_undo_note("undo2\u{1f}[{\"word_id\":\"a\"}]"));
+        assert!(!is_undo_note(""));
+        assert!(!is_undo_note("retry"));
     }
 
     #[test]

@@ -122,7 +122,7 @@ export function DictionaryPage() {
 
   const file = data ?? EMPTY_WORDS
 
-  const { mineRows, reviewWords, ignoredRows, liveContexts, liveSuggestions } = useMemo(() => {
+  const { mineRows, reviewWords, ignoredRows, liveContexts, liveSnippets, liveSuggestions } = useMemo(() => {
     const mine: WordEntry[] = []
     const review: WordEntry[] = []
     const ignored: WordEntry[] = []
@@ -137,6 +137,7 @@ export function DictionaryPage() {
       reviewWords: review,
       ignoredRows: ignored,
       liveContexts: file.contexts.filter((c) => !c.deleted),
+      liveSnippets: (file.snippets ?? []).filter((s) => !s.deleted),
       liveSuggestions: file.suggestions.filter((s) => !s.deleted),
     }
   }, [file])
@@ -147,10 +148,10 @@ export function DictionaryPage() {
     () => [
       { value: 'mine', label: `我的词库 ${mineRows.length}`, short: `词库 ${mineRows.length}` },
       { value: 'context', label: `语境提示组 ${liveContexts.length}`, short: `语境 ${liveContexts.length}` },
-      { value: 'snippet', label: '快捷短语', short: '短语' },
+      { value: 'snippet', label: `快捷短语 ${liveSnippets.length}`, short: `短语 ${liveSnippets.length}` },
       { value: 'ignored', label: `已忽略 ${ignoredRows.length}`, short: `忽略 ${ignoredRows.length}` },
     ],
-    [mineRows.length, liveContexts.length, ignoredRows.length],
+    [mineRows.length, liveContexts.length, liveSnippets.length, ignoredRows.length],
   )
 
   const needle = query.trim().toLowerCase()
@@ -176,6 +177,13 @@ export function DictionaryPage() {
       (r) => r.canonical.toLowerCase().includes(needle) || r.aliases.some((a) => a.toLowerCase().includes(needle)),
     )
   }, [ignoredRows, needle])
+
+  const shownSnippets = useMemo(() => {
+    if (!needle) return liveSnippets
+    return liveSnippets.filter((s) =>
+      [...s.triggers, s.expansion].some((v) => v.toLowerCase().includes(needle)),
+    )
+  }, [liveSnippets, needle])
 
   const visibleMine = shownMine.slice(0, visibleLimit)
 
@@ -417,15 +425,23 @@ export function DictionaryPage() {
         )
       )}
 
-      {tab === 'snippet' && <div className="space-y-3">
-        {(file.snippets ?? []).filter(s=>!s.deleted && [...s.triggers,s.expansion].some(v=>v.toLowerCase().includes(needle))).map(s=>
-          <div key={s.id} className="card flex items-center gap-3 p-4">
-            <div className="min-w-0 flex-1"><strong>{s.triggers.join('、')}</strong><p className="truncate">{s.expansion}</p></div>
-            <ActionButton onClick={e=>editSnippet({item:s,origin:e.currentTarget,triggerText:s.triggers.join('、')})}>编辑</ActionButton>
-            <ActionButton onClick={()=>void callWords('save_snippet',{id:s.id,triggers:[],expansion:''},'已删除快捷短语')}>删除</ActionButton>
-          </div>)}
-        {!file.snippets?.some(s=>!s.deleted) && <Empty>点「新增短语」设置整句口令</Empty>}
-      </div>}
+      {tab === 'snippet' && (
+        !shownSnippets.length ? (
+          <div className="card p-6">
+            <Empty>{needle ? '没有匹配的快捷短语' : '点「新增短语」设置整句口令'}</Empty>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {shownSnippets.map((s) => (
+              <div key={s.id} className="card flex items-center gap-3 p-4">
+                <div className="min-w-0 flex-1"><strong>{s.triggers.join('、')}</strong><p className="truncate">{s.expansion}</p></div>
+                <ActionButton onClick={(e) => editSnippet({ item: s, origin: e.currentTarget, triggerText: s.triggers.join('、') })}>编辑</ActionButton>
+                <ActionButton onClick={() => void callWords('save_snippet', { id: s.id, triggers: [], expansion: '' }, '已删除快捷短语')}>删除</ActionButton>
+              </div>
+            ))}
+          </div>
+        )
+      )}
       {snippet && <ModalDialog labelledby="snippet-title" origin={snippet.origin} maxWidth={520} onClose={()=>editSnippet(null)}>
         <form className="space-y-4 p-2" onSubmit={async e=>{
           e.preventDefault()

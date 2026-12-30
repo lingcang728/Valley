@@ -4,7 +4,7 @@ import { WaveEnvelope, WaveHistory } from './wave'
 export type Meter = { value: number; at: number }
 
 // 原生电平事件直接驱动波纹，CSS 在两次采样间插值。预览才用演示数据。
-export function useWave(running: boolean, meter?: RefObject<Meter>, level?: number, rewrite = false) {
+export function useWave(running: boolean, meter?: RefObject<Meter>, level?: number) {
   const root = useRef<HTMLSpanElement>(null)
   const latest = useRef(level)
   latest.current = level
@@ -38,6 +38,6 @@ export function useWave(running: boolean, meter?: RefObject<Meter>, level?: numb
       window.removeEventListener('valley-level', event)
       window.clearInterval(timer)
     }
-  }, [running, meter, rewrite])
+  }, [running, meter])
   return root
 }

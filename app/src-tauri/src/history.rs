@@ -73,6 +73,8 @@ pub(super) fn start(app: AppHandle) {
 }
 
 static IMPORT: Mutex<()> = Mutex::new(());
+/// 串行化山谷条目写入与 Typeless 粘贴耗时回填，避免 `insert` 读不到刚暂存的 `typeless_paste_ms` 的竞态丢失。
+static ENTRY_WRITE: Mutex<()> = Mutex::new(());
 /// 若 Typeless 粘贴比山谷写库更早到达，先暂存在内存里，等 `insert` 写 `v-{started}` 时顺手合并进去。
 static PENDING_TYPELESS_MS: Mutex<Vec<(i64, u64)>> = Mutex::new(Vec::new());
 
@@ -119,6 +121,7 @@ fn stash_pending_typeless_ms(started: i64, paste_ms: u64) {
 }
 
 fn attach_typeless_paste_ms(db: &mut Connection, started: i64, paste_ms: u64) -> Result<bool> {
+    let _guard = ENTRY_WRITE.lock().unwrap();
     let id = format!("v-{started}");
     let changed = db.execute(
         "UPDATE entries SET meta_json = json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, '$.typeless_paste_ms', ?2)
@@ -150,6 +153,7 @@ fn insert(db: &mut Connection, mut item: Dictation) -> Result<()> {
     if item.ms <= 0 && item.text.trim().is_empty() {
         return Err("记录为空".into());
     }
+    let _guard = ENTRY_WRITE.lock().unwrap();
     if let Some(paste_ms) = take_pending_typeless_ms(item.started) {
         item.meta_json = inject_meta_u64(&item.meta_json, "typeless_paste_ms", paste_ms);
     }

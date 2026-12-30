@@ -104,6 +104,7 @@ const EDGE_PUNCT = /^[\s，。！？、；：,.!?;:"'“”‘’（）()【】\
 const ONLY_PUNCT = /^[\s\p{P}]+$/u
 const ONLY_NUM = /^[\d\s.%:：/\\+-]+$/
 const HAS_ASCII_LETTER = /[A-Za-z]/
+const SINGLE_ASCII_LETTER = /^[A-Za-z]$/
 const ONLY_HAN = /^[\u3400-\u9FFF]+$/
 
 const STOPWORDS = new Set([
@@ -120,6 +121,7 @@ function isNoisyPair(wrong: string, right: string): boolean {
   if (ONLY_PUNCT.test(wrong) || ONLY_PUNCT.test(right)) return true
   if (ONLY_NUM.test(wrong) && ONLY_NUM.test(right)) return true
   if (STOPWORDS.has(wrong) || STOPWORDS.has(right)) return true
+  if (SINGLE_ASCII_LETTER.test(wrong) || SINGLE_ASCII_LETTER.test(right)) return true
   const hasEn = HAS_ASCII_LETTER.test(wrong) || HAS_ASCII_LETTER.test(right)
   if (!hasEn) {
     // 纯中文单字替换（如 两→三、有→在）或长度悬殊（整句改写）绝不作为词典替换候选。

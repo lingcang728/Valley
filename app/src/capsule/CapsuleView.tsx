@@ -225,12 +225,10 @@ function Face({
   nothing: boolean
 }) {
   if (state === 'listening') {
-    return (
-      <>
-        {note && <span className="mr-1.5 shrink-0 text-meta font-semibold whitespace-nowrap text-white">{note}</span>}
-        <Wave rewrite={!!note} levelRef={levelRef} level={level} running={running} />
-      </>
-    )
+    if (note) {
+      return <span className="rise-in truncate text-meta font-semibold tracking-tight text-white">{note}</span>
+    }
+    return <Wave levelRef={levelRef} level={level} running={running} />
   }
   if (state === 'working') {
     // 居中排布呼吸点与「整理中」，背景左右承接黑×白✓，中间留宽亮雾白保证高对比度与视觉居中。
@@ -258,15 +256,15 @@ function Face({
 const TAPERS = Array.from({ length: BARS }, (_, i) => Math.sin(((i + 0.5) / BARS) * Math.PI) ** 0.55)
 const COLORS = Array.from({ length: BARS }, (_, i) => waveBarColor(i))
 
-function Wave({ rewrite, levelRef, level, running }: { rewrite: boolean; levelRef?: RefObject<Meter>; level?: number; running: boolean }) {
-  const root = useWave(running, levelRef, level, rewrite)
+function Wave({ levelRef, level, running }: { levelRef?: RefObject<Meter>; level?: number; running: boolean }) {
+  const root = useWave(running, levelRef, level)
   return (
     <span ref={root} className="flex h-5 min-w-0 items-center gap-[3px]" aria-hidden>
-      {(rewrite ? COLORS.slice(2, -2) : COLORS).map((color, i) => (
+      {COLORS.map((color, i) => (
         <span
           key={i}
           className="capsule-wave-bar"
-          style={{ background: color, opacity: 0.78 + 0.22 * TAPERS[rewrite ? i + 2 : i] }}
+          style={{ background: color, opacity: 0.78 + 0.22 * TAPERS[i] }}
         />
       ))}
     </span>

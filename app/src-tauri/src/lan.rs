@@ -10,7 +10,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -717,8 +717,10 @@ fn serve_asr<S: Read + Write>(stream: &mut S) -> Result<()> {
         pcm = crate::audio::resample(&pcm, req.rate);
     }
     let t0 = Instant::now();
+    static LAN_ASR_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = LAN_ASR_SEQ.fetch_add(1, Ordering::Relaxed);
     let decoder = crate::shared_decoder();
-    let pending = decoder.submit(pcm, 16000, crate::engine::Style::Clean, [0, 0], req.live);
+    let pending = decoder.submit(pcm, 16000, crate::engine::Style::Clean, [0, seq], req.live);
     let reply = match pending.rx.recv_timeout(Duration::from_millis(4500)) {
         Ok(Ok(valley_text::speech::Decoded::Piece(piece))) => AsrReply {
             ok: true,

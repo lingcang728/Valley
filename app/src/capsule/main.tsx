@@ -66,7 +66,8 @@ function CapsuleApp() {
     return <RecordingBall key={payload.orb} id={payload.orb} state={payload.state} level={levelRef} />
   }
   if (payload.state === 'ball') return null
-  if (payload.note !== 'retry' && payload.floating && (payload.state === 'error' || (payload.state === 'toast' && !payload.note.startsWith('undo\x1f')))) {
+  const isUndoToast = payload.state === 'toast' && (payload.note.startsWith('undo\x1f') || payload.note.startsWith('undo2\x1f'))
+  if (payload.note !== 'retry' && payload.floating && (payload.state === 'error' || (payload.state === 'toast' && !isUndoToast))) {
     return (
       <div className="floating-note">
         <button

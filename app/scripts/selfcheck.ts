@@ -14,6 +14,9 @@ assert.deepEqual(learnCandidates('重要是无钱字，要写得非常刻苦迷�
 assert.deepEqual(learnCandidates('完全一样的一句话', '完全一样的一句话'), [])
 assert.deepEqual(learnCandidates('', '任意'), [])
 assert.deepEqual(learnCandidates('你好，世界', '你好世界'), [])
+// 任一边是单个英文字母的改动直接丢弃（对齐 2026-12-30 共享学词规则）。
+assert.deepEqual(learnCandidates('按一下 J 键', '按一下 g 键'), [])
+assert.deepEqual(learnCandidates('输入 X 即可', '输入 OK 即可'), [])
 // 真实双录改写：中间增删不导致后续错位配对，虚词和单字差异被过滤，绝不出「这个→的」「啊→吧」。
 const noisy = learnCandidates(
   '对，还有你这个结束转录整理，这个颜色太丑了。为什么整理中是不居中的？为什么这两个不居中呀？这很明显不对啊，你这个整理中的黑白很明显不对啊，不居中就很难看，也改一改。',
