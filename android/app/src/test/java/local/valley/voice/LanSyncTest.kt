@@ -136,6 +136,49 @@ class LanSyncTest {
     }
 
     @Test
+    fun activeBackoffStopsAfterExhaustingScheduleWhilePassiveDiscoveryStillWakesSync() {
+        val timer = FakeTimer()
+        var pcOnline = false
+        val attempts = AtomicInteger(0)
+        var passiveStopped = false
+        var passiveTrigger: (() -> Unit)? = null
+
+        val coord = SyncCoordinator(
+            isPaired = { true },
+            isWifiAvailable = { true },
+            runSync = {
+                attempts.incrementAndGet()
+                if (pcOnline) LanOutcome.Success(historyChanged = true) else LanOutcome.PcOffline
+            },
+            executeAsync = { it() },
+            scheduleDelayed = timer::schedule,
+            startPassiveDiscovery = { onFound ->
+                passiveStopped = false
+                passiveTrigger = onFound
+                { passiveStopped = true }
+            },
+            onStateChanged = {},
+        )
+
+        coord.triggerNow(manual = false)
+        assertEquals(1, attempts.get())
+        // 完整走完 5 阶指数退避（15s→30s→1m→2m→5m）后停止主动定时轮询，不再每 5 分钟空转。
+        val delays = SyncCoordinator.DEFAULT_BACKOFF_MS.map { timer.runNextActive() }
+        assertEquals(SyncCoordinator.DEFAULT_BACKOFF_MS.toList(), delays)
+        assertEquals(0, timer.activeCount())
+        assertEquals(1 + SyncCoordinator.DEFAULT_BACKOFF_MS.size, attempts.get())
+        assertFalse(passiveStopped)
+
+        // 电脑稍后上线发通告：被动发现仍可在 500ms 内唤醒同步并收尾。
+        pcOnline = true
+        passiveTrigger?.invoke()
+        assertEquals(500L, timer.runNextActive())
+        assertEquals(LanStatus.SYNCED, coord.status)
+        assertTrue(passiveStopped)
+        assertEquals(0, timer.activeCount())
+    }
+
+    @Test
     fun directSyncWorksWithoutAnyCloudConfig() {
         // SyncCoordinator 构造和状态流转完全不依赖任何 syncEnabled / 令牌 / 云端游标
         val timer = FakeTimer()

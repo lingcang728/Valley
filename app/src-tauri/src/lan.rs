@@ -787,7 +787,8 @@ fn serve(app: &AppHandle, sock: TcpStream) -> Result<()> {
             }
             ANNOUNCE_REQ.store(true, Ordering::Release);
         } else if !verify(&s.id.peer, &hello.peer) {
-            // TLS 1.3 证书已由客户端校验通过；显式告知已解除配对，让手机停掉重试并提示重扫。
+            // TLS 1.3 证书已由客户端校验通过；当本机已替换配对或正处于新配对窗口时，告知旧凭据已解除配对。
+            // （单纯调用 lan_forget 后会直接关闭监听端口以保持零暴露面。）
             let _ = send(
                 &mut stream,
                 &serde_json::json!({"ok":false,"reason":"unpaired"}),

@@ -25,7 +25,7 @@ enum class LanStatus {
 /**
  * 纯调度状态机（不依赖 Android 框架，便于 JVM 单元测试完整覆盖 Wi-Fi 恢复、退避重试、去重合并）：
  * - 已配对时监听物理 Wi-Fi 接入（不要求外网，开 VPN 也能触发），接入后延迟 1.5s 去重触发；
- * - 手机先到家、电脑后开机时，在 Wi-Fi 下开启低功耗被动发现 + 指数退避（15s→30s→1m→2m→5m）；
+ * - 手机先到家、电脑后开机（或电脑已解除配对关闭端口）时，在 Wi-Fi 下开启低功耗被动发现 + 有限 5 阶指数退避（15s→30s→1m→2m→5m，耗尽后停止主动轮询）；
  * - 离开 Wi-Fi 立即停止退避与发现，绝不高频轮询；
  * - 电脑明确撤销配对（Unpaired）或指纹不匹配（PinMismatch）时停止自动重试。
  */
@@ -245,8 +245,9 @@ class SyncCoordinator(
 
     private fun scheduleBackoffLocked() {
         backoffCancel?.invoke()
-        val delay = backoffMs[backoffIndex.coerceAtMost(backoffMs.lastIndex)]
-        if (backoffIndex < backoffMs.lastIndex) backoffIndex++
+        backoffCancel = null
+        if (backoffIndex >= backoffMs.size) return
+        val delay = backoffMs[backoffIndex++]
         backoffCancel = scheduleDelayed(delay) {
             triggerNow(manual = false, onDone = null)
         }
