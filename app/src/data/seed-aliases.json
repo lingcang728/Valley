@@ -13,8 +13,7 @@
         "Type less",
         "Type List",
         "type lens",
-        "tablist",
-        "TypeS"
+        "tablist"
       ]
     },
     {
@@ -186,7 +185,7 @@
       "aliases": []
     },
     {
-      "canonical": "AntiGravity CLI",
+      "canonical": "Antigravity CLI",
       "aliases": []
     },
     {
@@ -389,7 +388,6 @@
     {
       "canonical": "人机交互",
       "aliases": [
-        "人际交互"
       ]
     },
     {
@@ -417,8 +415,7 @@
     {
       "canonical": "tidy-rag",
       "aliases": [
-        "Tidy Rack",
-        "TinyRAG"
+        "Tidy Rack"
       ]
     },
     {
