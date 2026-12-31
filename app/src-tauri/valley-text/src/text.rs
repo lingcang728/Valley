@@ -350,7 +350,14 @@ pub fn drop_overlap<'a>(prev: &str, next: &'a str) -> &'a str {
     const HEAD_START: usize = 6;
     const HEAD: usize = 40;
     const MIN_RUN: usize = 3;
-    let key = |c: char| c.is_alphanumeric().then(|| c.to_lowercase().next().unwrap_or(c));
+    // 同一个音两遍可能写成不同的字，「注册上他 / 注册上它」不认成一样就会剩下半个字。
+    let key = |c: char| {
+        c.is_alphanumeric().then(|| match c {
+            '她' | '它' => '他',
+            '地' | '得' => '的',
+            _ => c.to_lowercase().next().unwrap_or(c),
+        })
+    };
     let tail: Vec<char> = prev.chars().filter_map(key).collect();
     let tail = &tail[tail.len().saturating_sub(TAIL + HEAD)..];
     let head: Vec<(usize, char)> = next
@@ -383,6 +390,7 @@ mod overlap_tests {
         assert_eq!(drop_overlap("我们要用最快的思", "最快的思维，去说出来。"), "维，去说出来。");
         assert_eq!(drop_overlap("不是读。技术", "不是读出来，而是用最快的思维"), "出来，而是用最快的思维");
         assert_eq!(drop_overlap("然后打开 Typeless 看", "Typeless 看一下效果"), "一下效果");
+        assert_eq!(drop_overlap("我怎么可能注册上他?", "我们现在注册上它,然后这边"), "然后这边");
         // 没有公共片段：原样保留。
         assert_eq!(drop_overlap("今天天气很好。", "我们出去走走吧"), "我们出去走走吧");
         // 公共片段不在前一段末尾：不是重叠，保留。
