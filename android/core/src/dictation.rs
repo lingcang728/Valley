@@ -59,6 +59,18 @@ pub enum Job {
     },
 }
 
+/// 一次识别没跑完。`Cut` 带着停下之前已认出的文字：模型陷入重复或写满长度，后面的声音没有解码。
+pub enum Failure {
+    Cut(String),
+    Error(String),
+}
+
+impl From<String> for Failure {
+    fn from(e: String) -> Self {
+        Failure::Error(e)
+    }
+}
+
 /// 识别线程的主循环。`open` 装模型，返回的闭包识别一段；模型不在时 Decode 按记住的路径自己装。
 pub fn worker<R>(
     jobs: Receiver<Job>,
@@ -66,7 +78,7 @@ pub fn worker<R>(
     prefetch: impl Fn(&mut R, &AtomicBool),
     mut remote: impl FnMut(&[f32], bool) -> Result<Option<RemotePiece>, String>,
     local_kind: impl Fn(&R) -> &'static str,
-    mut run: impl FnMut(&mut R, &[f32]) -> Result<String, String>,
+    mut run: impl FnMut(&mut R, &[f32]) -> Result<String, Failure>,
 ) {
     let mut path = String::new();
     let mut engine: Option<R> = None;
@@ -135,13 +147,30 @@ pub fn worker<R>(
                     }
                     let engine = engine.as_mut().unwrap();
                     let backend = local_kind(engine).to_string();
-                    let piece = decode_piece(&pcm, |input| {
+                    // 半截文字不当成功交出去，那会悄悄丢话：先让 decode_piece 用原声重试，两遍都没跑完才用它。
+                    let mut cut = String::new();
+                    let started = Instant::now();
+                    let piece = match decode_piece(&pcm, |input| {
                         if cancelled.load(Ordering::Acquire) {
                             return Err("已取消".into());
                         }
                         let t = Instant::now();
-                        run(engine, input).map(|text| (text, t.elapsed().as_millis() as u64))
-                    })?;
+                        match run(engine, input) {
+                            Ok(text) => Ok((text, t.elapsed().as_millis() as u64)),
+                            Err(Failure::Error(e)) => Err(e),
+                            Err(Failure::Cut(text)) => {
+                                if text.chars().count() > cut.chars().count() {
+                                    cut = text;
+                                }
+                                Err("识别没跑完".into())
+                            }
+                        }
+                    }) {
+                        Err(_) if !cut.is_empty() && !cancelled.load(Ordering::Acquire) => {
+                            Some(Piece { text: cut, ms: started.elapsed().as_millis() as u64, gain_db: 0.0 })
+                        }
+                        other => other?,
+                    };
                     Ok(DecodedPiece { piece, load_ms, queue_ms, backend })
                 })();
                 let _ = reply.send(out);
@@ -510,7 +539,11 @@ impl Drop for Dictation {
 mod tests {
     use super::*;
 
-    fn start(run: impl FnMut(&mut (), &[f32]) -> Result<String, String> + Send + 'static) -> Sender<Job> {
+    fn start(mut run: impl FnMut(&mut (), &[f32]) -> Result<String, String> + Send + 'static) -> Sender<Job> {
+        start_cut(move |r, pcm| run(r, pcm).map_err(Failure::from))
+    }
+
+    fn start_cut(run: impl FnMut(&mut (), &[f32]) -> Result<String, Failure> + Send + 'static) -> Sender<Job> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || worker(rx, |_| Ok(()), |_, _| {}, |_, _| Ok(None), |_| "local", run));
         tx
@@ -597,6 +630,18 @@ mod tests {
         let mut d = Dictation::new(start(|_, _| Err("坏了".into())));
         d.push(&voice(2));
         assert_eq!(d.finish(&Dict::default(), &Finish::default()).unwrap_err(), "坏了");
+    }
+
+    #[test]
+    fn a_cut_short_decode_retries_then_keeps_what_it_heard() {
+        let once = |results: Vec<Result<String, Failure>>| {
+            let mut left = results.into_iter();
+            let mut d = Dictation::new(start_cut(move |_, _| left.next().unwrap()));
+            d.push(&voice(2));
+            d.finish(&Dict::default(), &Finish::default()).unwrap().pieces
+        };
+        assert_eq!(once(vec![Err(Failure::Cut("前半句".into())), Ok("前半句后半句".into())]), ["前半句后半句"]);
+        assert_eq!(once(vec![Err(Failure::Cut("前半句".into())), Err(Failure::Cut("前".into()))]), ["前半句"]);
     }
 
     #[test]

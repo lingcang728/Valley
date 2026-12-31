@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use std::sync::{Mutex, OnceLock};
 
+use crate::dictation::Failure;
 use valley_text::speech::collapse_asr_loops;
 use valley_text::vocab_bias;
 
@@ -51,6 +52,9 @@ const STYLE_CLEAN: c_int = 2;
 const FEATURE_VOCABULARY: c_int = 7;
 /// 4 线程对齐天玑 9500 的 1×C1-Ultra + 3×C1-Premium 大核簇，避免跨簇忙等屏障拖慢。
 const THREADS: c_int = 4;
+/// 写满长度、陷入重复：两种都没读完声音，但会话里留着已认出的文字。
+const OUTPUT_TRUNCATED: c_int = 18;
+const OUTPUT_REPETITION: c_int = 19;
 
 #[link(name = "transcribe")]
 extern "C" {
@@ -336,7 +340,7 @@ impl Asr {
 
     /// 单段识别。支持 vocabulary 的模型（如 Qwen3-ASR）会带上 Top-30 专名词表；
     /// 若末尾分句完全由词表词拼成（静音回声幻觉），立刻用空词表对同一段音频重验并裁掉回声。
-    pub fn transcribe(&mut self, pcm: &[f32], vocab: &[String]) -> Result<String, String> {
+    pub fn transcribe(&mut self, pcm: &[f32], vocab: &[String]) -> Result<String, Failure> {
         // 进程从后台回到前台后内核可能已把亲和性洗回小核，每次推理前把主线程重新绑回
         // 最高频大核（微秒级）；工作线程由其持久线程池的 cpumask 长期保持在大核上。
         #[cfg(target_os = "android")]
@@ -357,7 +361,7 @@ impl Asr {
         }
     }
 
-    fn run_once(&mut self, pcm: &[f32], vocab: Option<&[String]>) -> Result<String, String> {
+    fn run_once(&mut self, pcm: &[f32], vocab: Option<&[String]>) -> Result<String, Failure> {
         unsafe {
             let mut rp: RunParams = std::mem::zeroed();
             transcribe_run_params_init(&mut rp);
@@ -373,14 +377,17 @@ impl Asr {
                 rp.n_vocabulary = ptrs.len() as c_int;
             }
             let s = transcribe_run(self.session, pcm.as_ptr(), pcm.len() as c_int, &rp);
-            if s != 0 {
-                return Err(why(s));
+            let cut = s == OUTPUT_TRUNCATED || s == OUTPUT_REPETITION;
+            if s != 0 && !cut {
+                return Err(Failure::Error(why(s)));
             }
             let t = transcribe_full_text(self.session);
-            if t.is_null() {
-                return Ok(String::new());
-            }
-            Ok(collapse_asr_loops(CStr::from_ptr(t).to_string_lossy().trim()))
+            let text = if t.is_null() {
+                String::new()
+            } else {
+                collapse_asr_loops(CStr::from_ptr(t).to_string_lossy().trim())
+            };
+            if cut { Err(Failure::Cut(text)) } else { Ok(text) }
         }
     }
 }
