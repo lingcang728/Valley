@@ -204,6 +204,7 @@ class LearnWatcher(
             val receipts = ArrayList<JSONObject>()
             var saveFailed = false
             var anyPendingSync = false
+            var quiet = false // 默默记下的不弹提示，但要同步给电脑
             for (i in 0 until edits.length()) {
                 if (seq.get() != myId || !store.learnAuto) return@execute
                 val e = edits.getJSONObject(i)
@@ -221,18 +222,19 @@ class LearnWatcher(
                 }
                 if (!rec.optBoolean("saved", false)) continue
                 if (!rec.optBoolean("sync_queued", true)) anyPendingSync = true
+                quiet = true
                 val promoted = if (rec.isNull("word")) "" else rec.optString("word")
                 val receipt = rec.optJSONObject("receipt")
                 if (promoted.isNotEmpty()) {
                     if (receipt != null) receipts.add(receipt)
                     notes.add("已将 $wrong 改为 $promoted" to receipt)
-                } else {
-                    notes.add("已记下 $wrong → $right，整理时会参考" to null)
                 }
             }
             if (notes.isEmpty()) {
                 if (saveFailed) {
                     main.post { onToast("学词保存失败，请在词典中重试", null) }
+                } else if (quiet) {
+                    SyncManager.triggerAfter(context, 2000L)
                 }
                 return@execute
             }

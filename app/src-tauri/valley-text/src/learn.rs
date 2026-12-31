@@ -1,7 +1,7 @@
 //! 跨端共享的手动改词自动学词纯计算层（桌面端与安卓端共用同一套差分提取、防脏词护栏与稳定等待逻辑）：
 //! - 不依赖窗口句柄、UIA、Tauri、JNI 或全局状态；
 //! - 只分析内存里的字符串，不写盘、不打日志；
-//! - 明确的词条更正返回 `auto = true`（立即入词典并给原位撤销），拿不准或高误杀风险返回 `auto = false`（进待确认），虚词/纯增删/数字/接着往下写直接过滤。
+//! - 明确的词条更正返回 `auto = true`（立即入词典并给原位撤销），拿不准或高误杀风险返回 `auto = false`（默默记着，第二次才生效），虚词/纯增删/数字/接着往下写直接过滤。
 
 use std::time::Duration;
 
@@ -111,7 +111,7 @@ fn is_cn_stopword(s: &str) -> bool {
     )
 }
 
-/// 单个字母（「J → g」）换到哪句话里都会误伤，连待确认都不进。
+/// 单个字母（「J → g」）换到哪句话里都会误伤，直接不学。
 fn is_single_letter(s: &str) -> bool {
     s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
 }
@@ -234,6 +234,22 @@ fn expand_latin_boundary(span: &mut DiffSpan, p: &[char], r: &[char]) {
         }
         span.r1 += 1;
     }
+}
+
+/// 单字改动左右各补几个字，凑成一个完整的词：先看改后成词的，优先原词不成词、其次取长；
+/// 改后查不到的可能是地名人名（「平坦 → 平潭」），就按原词的边界取。
+fn whole_word(p: &[char], r: &[char], sp: &DiffSpan) -> Option<(usize, usize)> {
+    let is_word = |v: &[char]| crate::dict::is_common_zh_word(&v.iter().collect::<String>());
+    let same = |i: usize, j: usize| p[i] == r[j] && is_han(p[i]);
+    let back = (1..=3).take_while(|&n| sp.p0 >= n && sp.r0 >= n && same(sp.p0 - n, sp.r0 - n)).count();
+    let ahead = (0..3).take_while(|&n| sp.p1 + n < p.len() && sp.r1 + n < r.len() && same(sp.p1 + n, sp.r1 + n)).count();
+    (0..=back)
+        .flat_map(|b| (0..=ahead).map(move |a| (b, a)))
+        .filter(|&(b, a)| (1..=3).contains(&(a + b)))
+        .map(|(b, a)| (is_word(&r[sp.r0 - b..sp.r1 + a]), !is_word(&p[sp.p0 - b..sp.p1 + a]), a + b, (b, a)))
+        .filter(|&(right, wrong_odd, _, _)| right || !wrong_odd)
+        .max()
+        .map(|(.., span)| span)
 }
 
 fn word_added_or_removed(wrong: &str, right: &str) -> bool {
@@ -382,21 +398,12 @@ pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) ->
                 if SINGLE_FUNC_HAN.contains(x[0]) || SINGLE_FUNC_HAN.contains(y[0]) {
                     return None;
                 }
-                let word = |v: &[char]| crate::dict::is_common_zh_word(&v.iter().collect::<String>());
-                let before = sp.p0 > 0 && sp.r0 > 0 && p[sp.p0 - 1] == r[sp.r0 - 1] && is_han(p[sp.p0 - 1]);
-                let behind = sp.p1 < p.len() && sp.r1 < r.len() && p[sp.p1] == r[sp.r1] && is_han(p[sp.p1]);
-                // 往能凑成词的那边带一个字。改后成词、改前不成词，才敢直接记住。
-                let back = before && (word(&r[sp.r0 - 1..sp.r1]) || !behind || !word(&r[sp.r0..sp.r1 + 1]));
-                auto &= if back { word(&r[sp.r0 - 1..sp.r1]) } else { behind && word(&r[sp.r0..sp.r1 + 1]) };
-                if back {
-                    sp.p0 -= 1;
-                    sp.r0 -= 1;
-                } else if behind {
-                    sp.p1 += 1;
-                    sp.r1 += 1;
-                } else {
-                    return None;
-                }
+                // 只改了半个词：补成完整的词（最长 4 字），补不成就不学。
+                let (back, ahead) = whole_word(p, r, &sp)?;
+                sp.p0 -= back;
+                sp.r0 -= back;
+                sp.p1 += ahead;
+                sp.r1 += ahead;
             }
             let wrong = p[sp.p0..sp.p1].iter().collect::<String>().trim().to_owned();
             let right = r[sp.r0..sp.r1].iter().collect::<String>().trim().to_owned();
@@ -507,7 +514,7 @@ mod tests {
         assert!(!fid[0].auto);
         let pth = corrections("加载 PTH 权重", "", "", "加载 BTH 权重");
         assert!(!pth[0].auto);
-        // 序数词/数量词被听成代号：直接不学（既不自动也不进待确认）。
+        // 序数词/数量词被听成代号：直接不学（既不自动也不记）。
         assert!(corrections("就第一个没有问题", "", "", "就 D1 个没有问题").is_empty());
         assert!(corrections("就第一个没有问题", "", "", "就第1个没有问题").is_empty());
         let two = corrections("先等两个星期", "", "", "先等 D1 个星期");
@@ -535,13 +542,16 @@ mod tests {
         assert!(corrections("第一句话保留，第二句话不要了", "", "", "第一句话保留").is_empty());
         // 接着往下写不学
         assert!(corrections("今天测试一下", "", "", "今天测试一下，顺便补充一点内容").is_empty());
-        // 单个字母的改动直接丢弃，连待确认都不进
+        // 单个字母的改动直接丢弃，直接不学
         assert!(corrections("按 J 键", "", "", "按 g 键").is_empty());
         assert!(suggest_pairs("按 J 键", "按 g 键").is_empty());
-        // 单字改动带上旁边一个字：改后成词、改前不成词就直接记住，否则只提醒。
+        // 单字改动带上旁边一个字：改后成词、改前不成词就直接记住，补不成完整的词就不学。
         let single = corrections("用山股同步一下", "前面已有内容：", "（末尾）", "前面已有内容：用山谷同步一下（末尾）");
         assert_eq!(single, vec![Edit { wrong: "山股".into(), right: "山谷".into(), auto: true }]);
         assert!(!corrections("平坦的天气", "", "", "平潭的天气")[0].auto);
+        assert!(corrections("我看到的天了", "", "", "我看到的帖了").is_empty());
+        let long = corrections("人工治能的问题", "", "", "人工智能的问题");
+        assert_eq!(long, vec![Edit { wrong: "人工治能".into(), right: "人工智能".into(), auto: true }]);
         let multi = corrections("用三股同步一下", "前面已有内容：", "（末尾）", "前面已有内容：用山谷同步一下（末尾）");
         assert_eq!(multi, vec![Edit { wrong: "三股".into(), right: "山谷".into(), auto: true }]);
     }

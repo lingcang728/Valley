@@ -1297,7 +1297,7 @@ function SystemBody({
           onChange={(v) => void patch({ typeless_mode: v })}
         />
       </Row>
-      <Row label="手动改词自动记住" help="粘贴上屏后 60 秒内修改错词，胶囊会弹出「已将 X 改为 Y」并附「撤销」按钮，一键即可撤回，无需进词典操作。">
+      <Row label="手动改词自动记住" help="粘贴上屏后 60 秒内修改错词，胶囊会弹出「已将 X 改为 Y」并附「撤销」按钮，一键即可撤回，无需进词典操作。拿不准的改动先不提示，30 天内再改一次才生效。">
         <CardSwitch ariaLabel="手动改词自动记住" checked={config.learn} onChange={(v) => void patch({ learn: v })} />
       </Row>
       <Row label="保存听写历史" help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录，也不再上传新记录。">

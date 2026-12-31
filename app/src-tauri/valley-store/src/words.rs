@@ -1,4 +1,4 @@
-//! 统一词典 `words.json`：三源合一（词条 + 语境提示组 + 待确认建议），桌面与手机共用。
+//! 统一词典 `words.json`：三源合一（词条 + 语境提示组 + 学词记录），桌面与手机共用。
 //! - 词条 `id` 由 `norm_key(&canonical)` 确定性算出；改名 = 删旧加新。
 //! - 首次加载时若 `words.json` 不存在，从旧三文件 `dictionary-v2.json` / `learned.json` / `vocab.json` 自动转换（旧文件留作备份不删）。
 //! - 每次写入原子落盘（临时文件 + sync_all + rename），并返回需要同步到云端的 `(tbl, id, updated)` 列表。
@@ -295,7 +295,7 @@ pub(crate) fn convert_legacy(
         }
     }
 
-    // 7. 待确认建议（确定性 ID：`wrong_key->right_key`）
+    // 7. 学词记录（确定性 ID：`wrong_key->right_key`）
     let mut suggestions = Vec::with_capacity(learned.suggestions.len());
     let mut seen_sug = HashSet::new();
     for s in &learned.suggestions {
@@ -456,7 +456,7 @@ pub fn save_word(
     Ok(dirty)
 }
 
-/// 切换词条状态（启用 / 待确认 / 已忽略）。
+/// 切换词条状态（启用 / 已忽略）。
 pub fn set_word_state(
     file: &mut WordsFile,
     id_or_canonical: &str,
@@ -548,7 +548,7 @@ pub struct AcceptSuggestionOutcome {
     pub receipt: Option<UndoWordOp>,
 }
 
-/// 记录手动改词：明确词条直接入词库并生效，不确定的进待确认建议。
+/// 记录手动改词：明确词条直接入词库并生效，拿不准的只默默记着，第二次才生效。
 pub fn record_correction(
     file: &mut WordsFile,
     dict: &Dict,
@@ -561,6 +561,9 @@ pub fn record_correction(
     let out = record_correction_receipt(file, dict, wrong, right, app, auto, device);
     (out.changed, out.learned_word, out.dirty)
 }
+
+/// 只改过一次、拿不准的更正最多记 30 天。
+const QUIET_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 
 /// 记录手动改词并返回可精确撤销的凭据（保护已有词、忽略态与后续编辑）。
 pub fn record_correction_receipt(
@@ -611,8 +614,7 @@ pub fn record_correction_receipt(
     // 之前提醒过「右 → 左」，这次反着改，那条提醒也作废。
     let back = dismiss_suggestion(file, right, wrong, device);
     if !back.is_empty() || !valley_text::phonetic::sounds_like(wrong, right) {
-        let learned_word = (!back.is_empty()).then(|| right.to_owned());
-        return RecordCorrectionOutcome { changed: !back.is_empty(), learned_word, dirty: back, receipt: None };
+        return RecordCorrectionOutcome { changed: !back.is_empty(), learned_word: None, dirty: back, receipt: None };
     }
     if file.words.iter().any(|w| {
         !w.deleted
@@ -629,8 +631,10 @@ pub fn record_correction_receipt(
     }
 
     let sid = suggestion_id(wrong, right);
-    // 拿不准的同一处改过两次，就当真的。
-    let again = wrong.chars().count() >= 2 && file.suggestions.iter().any(|s| s.id == sid && !s.deleted);
+    // 拿不准的先默默记着，30 天内同一处再改一次才当真；过期的从头数。
+    let now = now_ms();
+    let live = |s: &SyncSuggestion| !s.deleted && (s.count >= 2 || now - s.updated <= QUIET_TTL_MS);
+    let again = wrong.chars().count() >= 2 && file.suggestions.iter().any(|s| s.id == sid && live(s));
     let eligible = (auto || again) && !dict.is_canonical(wrong) && !valley_text::dict::check_dangerous_hard_alias(wrong,right);
     let ts_iso = now_iso_cn();
     let mut dirty = Vec::new();
@@ -663,11 +667,11 @@ pub fn record_correction_receipt(
     }
 
     if let Some(s) = file.suggestions.iter_mut().find(|s| s.id == sid) {
-        let was_deleted = s.deleted;
+        let restart = !live(s);
         s.deleted = false;
         s.wrong = wrong.to_owned();
         s.right = right.to_owned();
-        s.count = if was_deleted { 1 } else { s.count.saturating_add(1) };
+        s.count = if restart { 1 } else { s.count.saturating_add(1) };
         s.last = ts_iso;
         s.app = app.to_owned();
         s.updated = bump_ts(s.updated);
@@ -1291,14 +1295,14 @@ mod tests {
         let mut f = WordsFile { version: 1, ..Default::default() };
         save_word(&mut f, "Alpha", vec!["贝它".into()], WordState::Active, None, "pc").unwrap();
         let dict = Dict::from_words(&f);
-        // 先记录一条待确认建议，再人工收词到 Beta（顺带从 Alpha 拆走「贝它」）
+        // 先默默记一条，再人工收词到 Beta（顺带从 Alpha 拆走「贝它」）
         record_correction(&mut f, &dict, "贝它", "Beta", "mm", false, "phone");
         let acc = accept_suggestion_receipt(&mut f, "贝它", "Beta", "phone").unwrap();
         let receipt = acc.receipt.unwrap();
         assert!(f.words.iter().find(|w| w.id == "alpha").unwrap().aliases.is_empty());
         assert!(f.suggestions[0].deleted);
 
-        // 撤销人工收词：Beta 软删、Alpha 拿回「贝它」、待确认建议恢复
+        // 撤销人工收词：Beta 软删、Alpha 拿回「贝它」、那条记录恢复
         let (status, dirty) = undo_with_receipts(&mut f, &[receipt], "phone");
         assert_eq!(status, UndoStatus::Reverted);
         assert!(dirty.len() >= 3);
@@ -1369,6 +1373,16 @@ fn corrections_learn_by_sound_and_unlearn_when_reverted() {
         assert!(fix(&mut f, "反应", "翻译", true).learned_word.is_none());
     }
     assert_eq!(Dict::from_words(&f).apply("没反应").0, "没反应");
+    // 常用词第一次不提醒，第二次起才提醒。
+    assert!(!fix(&mut f, "平坦", "平潭", true).dirty.is_empty());
+    assert!(Dict::from_words(&f).candidates_for("去平坦玩", 10).is_empty());
+    fix(&mut f, "平坦", "平潭", true);
+    assert_eq!(Dict::from_words(&f).candidates_for("去平坦玩", 10), vec!["平坦→平潭"]);
+    // 第一次记下后过了 30 天，再改算重新开始。
+    fix(&mut f, "边踢", "边听", false);
+    f.suggestions.iter_mut().find(|s| s.wrong == "边踢").unwrap().updated -= QUIET_TTL_MS + 1000;
+    assert!(fix(&mut f, "边踢", "边听", false).learned_word.is_none());
+    assert_eq!(fix(&mut f, "边踢", "边听", false).learned_word.as_deref(), Some("边听"));
     // 拿不准的第二次才当真。
     assert!(fix(&mut f, "个记", "个挤", false).learned_word.is_none());
     assert_eq!(fix(&mut f, "个记", "个挤", false).learned_word.as_deref(), Some("个挤"));

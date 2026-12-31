@@ -22,7 +22,7 @@ import org.json.JSONObject
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicLong
 
-/** 三个分区共用列表，待确认项只在词库顶部显示。 */
+/** 各分区共用一个列表。 */
 class DictionaryTab(
     private val activity: Activity,
     private val store: Store,
@@ -33,7 +33,6 @@ class DictionaryTab(
     private val reqSeq = AtomicLong(0)
     private var query = ""
     private var sectionIdx = 0
-    private var pendingExpanded = true
 
     private data class WordItem(
         val id: String,
@@ -48,30 +47,20 @@ class DictionaryTab(
         val terms: List<String>,
     )
 
-    private data class SuggestionItem(
-        val wrong: String,
-        val right: String,
-        val count: Int,
-        val app: String,
-    )
-
     private data class WordPage(
         val words: List<WordItem>,
         val contexts: List<ContextItem>,
         val snippets: List<ContextItem>,
-        val suggestions: List<SuggestionItem>,
     )
 
     private var allWords: List<WordItem> = emptyList()
     private var snippets: List<ContextItem> = emptyList()
     private var allContexts: List<ContextItem> = emptyList()
-    private var allSuggestions: List<SuggestionItem> = emptyList()
     private var filteredWords: List<WordItem> = emptyList()
     private var filteredContexts: List<ContextItem> = emptyList()
 
     private lateinit var searchBar: UiKit.SearchBar
     private lateinit var statusBanner: TextView
-    private lateinit var pendingBox: LinearLayout
     private lateinit var addWordBtn: TextView
     private lateinit var sections: Segment
     private lateinit var emptyLabel: TextView
@@ -153,7 +142,6 @@ class DictionaryTab(
         }
         topBar.addView(statusBanner)
 
-        pendingBox = UiKit.column(activity).apply { visibility = View.GONE }
         container.addView(topBar)
 
         emptyLabel = UiKit.label(activity, "", UiKit.FS_HINT, R.color.muted).apply {
@@ -197,8 +185,6 @@ class DictionaryTab(
                 allWords = data.words
                 allContexts = data.contexts
                 snippets = data.snippets
-                allSuggestions = data.suggestions
-                renderPending()
                 applyFilter()
             }
         }
@@ -241,20 +227,6 @@ class DictionaryTab(
             )
         }
 
-        val sArr = obj.optJSONArray("suggestions") ?: JSONArray()
-        val suggestions = ArrayList<SuggestionItem>(sArr.length())
-        for (i in 0 until sArr.length()) {
-            val s = sArr.getJSONObject(i)
-            if (s.optBoolean("deleted", false)) continue
-            suggestions.add(
-                SuggestionItem(
-                    wrong = s.optString("wrong"),
-                    right = s.optString("right"),
-                    count = s.optInt("count", 1),
-                    app = UiKit.appName(activity, s.optString("app")),
-                ),
-            )
-        }
         val items = obj.optJSONArray("snippets") ?: JSONArray()
         val snippets = (0 until items.length()).mapNotNull { i ->
             val item = items.getJSONObject(i)
@@ -262,73 +234,7 @@ class DictionaryTab(
             val tr = item.getJSONArray("triggers")
             ContextItem(item.getString("id"), List(tr.length()) { tr.getString(it) }, listOf(item.getString("expansion")))
         }
-        return WordPage(words, contexts, snippets, suggestions)
-    }
-
-    private fun renderPending() {
-        pendingBox.removeAllViews()
-        val reviewWords = allWords.filter { it.state == "review" }
-        val totalPending = allSuggestions.size + reviewWords.size
-        if (totalPending == 0) {
-            pendingBox.visibility = View.GONE
-            return
-        }
-        pendingBox.visibility = View.VISIBLE
-        val box = UiKit.card(activity)
-        val header = UiKit.row(activity).apply {
-            setPadding(activity.px(14), activity.px(10), activity.px(14), activity.px(10))
-            addView(UiKit.tag(activity, "待确认 $totalPending", R.color.amber_soft, R.color.amber_ink))
-            addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(UiKit.label(activity, if (pendingExpanded) "收起" else "展开", UiKit.FS_META, R.color.muted, bold = true))
-            setOnClickListener {
-                pendingExpanded = !pendingExpanded
-                renderPending()
-            }
-        }
-        box.addView(header)
-        if (pendingExpanded) {
-            allSuggestions.take(6).forEach { s ->
-                box.addView(UiKit.line(activity))
-                val row = UiKit.row(activity).apply {
-                    setPadding(activity.px(14), activity.px(8), activity.px(10), activity.px(8))
-                    val textCol = UiKit.column(activity).apply {
-                        addView(UiKit.label(activity, "${s.wrong} → ${s.right}", UiKit.FS_BODY, R.color.ink, bold = true))
-                    }
-                    addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-                    addView(UiKit.pill(activity, "收入", primary = true, heightDp = 32) {
-                        mutate({ Core.acceptSuggestion(s.wrong, s.right) }) { err -> showBannerError(err) }
-                    })
-                    addView(
-                        UiKit.pill(activity, "忽略", heightDp = 32) {
-                            mutate({ Core.dismissSuggestion(s.wrong, s.right) }) { err -> showBannerError(err) }
-                        },
-                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) },
-                    )
-                }
-                box.addView(row)
-            }
-            reviewWords.take(6).forEach { w ->
-                box.addView(UiKit.line(activity))
-                val row = UiKit.row(activity).apply {
-                    setPadding(activity.px(14), activity.px(8), activity.px(10), activity.px(8))
-                    val textCol = UiKit.column(activity).apply {
-                        addView(UiKit.label(activity, w.canonical, UiKit.FS_BODY, R.color.ink, bold = true))
-                    }
-                    addView(textCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = activity.px(8) })
-                    addView(UiKit.pill(activity, "启用", primary = true, heightDp = 32) {
-                        mutate({ Core.setWordState(w.id, "active") }) { err -> showBannerError(err) }
-                    })
-                    addView(
-                        UiKit.pill(activity, "忽略", heightDp = 32) {
-                            mutate({ Core.setWordState(w.id, "ignored") }) { err -> showBannerError(err) }
-                        },
-                        LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = activity.px(6) },
-                    )
-                }
-                box.addView(row)
-            }
-        }
-        pendingBox.addView(box, UiKit.wide(activity, top = 4, bottom = 10))
+        return WordPage(words, contexts, snippets)
     }
 
     private fun showBannerError(err: String) {
@@ -340,7 +246,7 @@ class DictionaryTab(
     private fun applyFilter() {
         val q = query.lowercase()
         val sourceWords = when (sectionIdx) {
-            2 -> allWords.filter { it.state == "ignored" }
+            2 -> allWords.filter { it.state != "active" }
             else -> allWords.filter { it.state == "active" }
         }
         filteredWords = sourceWords.filter { w ->
@@ -350,7 +256,6 @@ class DictionaryTab(
             q.isEmpty() || c.triggers.any { it.lowercase().contains(q) } || c.terms.any { it.lowercase().contains(q) }
         }
         val visibleCount = if (sectionIdx == 1 || sectionIdx == 3) filteredContexts.size else filteredWords.size
-        val hasPending = sectionIdx == 0 && pendingBox.visibility == View.VISIBLE
         searchBar.input.hint = when (sectionIdx) {
             3 -> "搜索快捷短语"
             1 -> "搜索场景或参考词"
@@ -364,8 +269,8 @@ class DictionaryTab(
             sectionIdx == 2 -> "没有已忽略的词条"
             else -> "还没有常用词，点右上角添加"
         }
-        emptyLabel.visibility = if (visibleCount == 0 && !hasPending) View.VISIBLE else View.GONE
-        recycler.visibility = if (visibleCount == 0 && !hasPending) View.GONE else View.VISIBLE
+        emptyLabel.visibility = if (visibleCount == 0) View.VISIBLE else View.GONE
+        recycler.visibility = if (visibleCount == 0) View.GONE else View.VISIBLE
         updateSectionTabs()
         adapter.notifyDataSetChanged()
         recycler.post { onContentScrolled() }
@@ -635,8 +540,6 @@ class DictionaryTab(
 
     // ------------------------------------------------------------------ M3 Inset-Grouped RecyclerView 适配器（100% 复用）
 
-    private class PendingVH(root: LinearLayout) : RecyclerView.ViewHolder(root)
-
     private class ContextVH(
         root: LinearLayout,
         val title: TextView,
@@ -655,22 +558,14 @@ class DictionaryTab(
     }
 
     private inner class DictAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-        private fun pendingOffset(): Int = if (sectionIdx == 0 && pendingBox.visibility == View.VISIBLE) 1 else 0
-        private fun contentCount(): Int = if (sectionIdx == 1 || sectionIdx == 3) filteredContexts.size else filteredWords.size
-
-        override fun getItemCount(): Int = pendingOffset() + contentCount()
+        override fun getItemCount(): Int = if (sectionIdx == 1 || sectionIdx == 3) filteredContexts.size else filteredWords.size
 
         override fun getItemViewType(position: Int): Int = when {
-            pendingOffset() == 1 && position == 0 -> 0
             sectionIdx == 1 || sectionIdx == 3 -> 2
             else -> 1
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder = when (viewType) {
-            0 -> {
-                pendingBox.layoutParams = RecyclerView.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
-                PendingVH(pendingBox)
-            }
             2 -> {
                 val title = UiKit.label(activity, "", UiKit.FS_BODY, R.color.ink, bold = true)
                 val terms = UiKit.label(activity, "", UiKit.FS_HINT, R.color.accent_ink_soft).apply {
@@ -712,17 +607,16 @@ class DictionaryTab(
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             when (val vh = holder) {
-                is PendingVH -> Unit
                 is ContextVH -> {
-                    val context = filteredContexts[position - pendingOffset()]
+                    val context = filteredContexts[position]
                     vh.title.text = if (sectionIdx == 3) context.triggers.joinToString("、") else "提到：${context.triggers.joinToString("、")}"
                     vh.terms.text = if (sectionIdx == 3) context.terms.firstOrNull() else "参考：${context.terms.joinToString("、")}"
                     vh.itemView.setOnClickListener { if (sectionIdx == 3) openSnippet(context) else openContextEditor(context) }
                 }
                 is WordVH -> {
-                    val w = filteredWords[position - pendingOffset()]
+                    val w = filteredWords[position]
                     val ignored = sectionIdx == 2
-                    val isFirst = position == pendingOffset()
+                    val isFirst = position == 0
                     val isLast = position == itemCount - 1
                     val key = (if (isFirst) 1 else 0) or (if (isLast) 2 else 0)
                     if (vh.shapeKey != key) {

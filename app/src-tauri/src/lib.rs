@@ -1742,13 +1742,6 @@ fn accept_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dic
 }
 
 #[tauri::command]
-fn dismiss_suggestion(app: AppHandle, wrong: String, right: String) -> Result<dict::WordsFile, String> {
-    let words = dict::dismiss_suggestion(&wrong, &right)?;
-    let _ = app.emit("words-updated", words.clone());
-    Ok(words)
-}
-
-#[tauri::command]
 fn save_snippet(
     app: AppHandle,
     id: Option<String>,
@@ -1900,7 +1893,6 @@ pub fn run() {
             set_word_state,
             delete_word,
             accept_suggestion,
-            dismiss_suggestion,
             undo_learned,
             save_snippet,
             save_context_group,

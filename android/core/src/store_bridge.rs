@@ -231,12 +231,6 @@ impl StoreHandle {
         self.commit_words(next, &dirty)
     }
 
-    pub fn dismiss_suggestion(&mut self, wrong: &str, right: &str) -> Result<WordsFile, String> {
-        let mut next = self.words.clone();
-        let dirty = words::dismiss_suggestion(&mut next, wrong, right, &self.device);
-        self.commit_words(next, &dirty)
-    }
-
     pub fn undo_correction(&mut self, wrong: &str, right: &str) -> Result<WordsFile, String> {
         let mut next = self.words.clone();
         let dirty = words::undo_correction(&mut next, wrong, right, &self.device);

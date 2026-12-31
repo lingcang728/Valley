@@ -46,7 +46,6 @@ object Core {
     external fun setWordState(id: String, state: String): String
     external fun deleteWord(id: String): String
     external fun acceptSuggestion(wrong: String, right: String): String
-    external fun dismissSuggestion(wrong: String, right: String): String
     external fun undoCorrection(wrong: String, right: String): String
     external fun undoReceipts(receiptsJson: String): String
     external fun saveSnippet(id: String, triggersJson: String, expansion: String): String

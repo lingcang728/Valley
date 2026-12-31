@@ -677,7 +677,7 @@ fn contains_trigger(text_low: &str, needle_low: &str) -> bool {
     false
 }
 
-/// 动态错音提示：学词待确认队列 `learned.suggestions` 里在原文命中的「错→对」
+/// 动态错音提示：改过两次以上的学词记录 `learned.suggestions` 里在原文命中的「错→对」
 /// （昨天在输入框手动改过一次，今天整理时就提醒模型）。
 fn mistake_hints_for(text: &str, suggestions: &[Suggestion], max_hints: usize) -> Vec<String> {
     if text.is_empty() || max_hints == 0 {
@@ -806,7 +806,7 @@ impl Dict {
         let mut suggestions: Vec<Suggestion> = file
             .suggestions
             .iter()
-            .filter(|s| !s.deleted)
+            .filter(|s| !s.deleted && s.count >= 2) // 只改过一次的不提醒
             .map(|s| Suggestion {
                 wrong: s.wrong.clone(),
                 right: s.right.clone(),
@@ -884,11 +884,6 @@ impl Dict {
         Ok(Self::build(&base, &learned, &vocab))
     }
 
-    /// 只换学词待确认建议，不重建匹配器。
-    pub fn set_suggestions(&mut self, suggestions: Vec<Suggestion>) {
-        self.suggestions = suggestions;
-    }
-
     pub fn matcher(&self) -> &Matcher {
         &self.matcher
     }
@@ -898,7 +893,7 @@ impl Dict {
         self.matcher.apply(text)
     }
 
-    /// 整理时放进 `<terms>` 的候选：学词待确认建议里命中的「错→对」、拉丁近音词、中文语境高频词。
+    /// 整理时放进 `<terms>` 的候选：改过两次的学词记录里命中的「错→对」、拉丁近音词、中文语境高频词。
     pub fn candidates_for(&self, text: &str, max_terms: usize) -> Vec<String> {
         if text.is_empty() || max_terms == 0 {
             return Vec::new();
@@ -1163,7 +1158,7 @@ mod tests {
             let (wrong, right) = pair.split_once('→').unwrap();
             Suggestion { wrong: wrong.into(), right: right.into(), count: 1, last: String::new(), app: "test".into() }
         });
-        // 学词待确认里的错→对在原文出现就提示；pizza 不该误触发 zap
+        // 学词记录里的错→对在原文出现就提示；pizza 不该误触发 zap
         let hints = super::mistake_hints_for("这个绘画里的白板样式像 pizza 一样乱", &live, 4);
         assert_eq!(hints, vec!["白板→排版", "绘画→会话"]);
         // 若原文已经出现正确词，则不重复提示

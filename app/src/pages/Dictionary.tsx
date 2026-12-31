@@ -40,31 +40,20 @@ interface SyncContextGroup {
   device: string
 }
 
-interface SyncSuggestion {
-  id: string
-  wrong: string
-  right: string
-  count: number
-  last: string
-  app: string
-  updated: number
-  deleted: boolean
-  device: string
-}
-
 interface WordsFile {
   version: number
   words: WordEntry[]
   snippets?: Snippet[]
   contexts: SyncContextGroup[]
-  suggestions: SyncSuggestion[]
 }
 
-const EMPTY_WORDS: WordsFile = { version: 1, words: [], contexts: [], suggestions: [] }
+const EMPTY_WORDS: WordsFile = { version: 1, words: [], contexts: [] }
 const VISIBLE_STEP = 48
 
 const DICT_HELP = `#### 我的词库（免重启热生效）
 所有生效专名与误听别名统一存在 \`words.json\` 中，支持行内增删别名、改名与删除，保存后立刻生效并同步到其他设备。
+
+改词自动记住的词直接进这里；拿不准的第二次改才生效，不用确认。
 
 #### 语境提示组
 当口述里出现左侧任意触发词（如「认测 / 转落」），自动把右侧目标词放入云端 \`<terms>\` 提示，补足中文同音误听。`
@@ -90,7 +79,6 @@ export function DictionaryPage() {
   const [tab, setTab] = useState<DictTab>('mine')
   const [query, setQuery] = useState('')
   const [visibleLimit, setVisibleLimit] = useState(VISIBLE_STEP)
-  const [pendingOpen, setPendingOpen] = useState(true)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [snippet, editSnippet] = useState<{item: Partial<Snippet>; origin: HTMLElement; triggerText: string} | null>(null)
@@ -122,27 +110,21 @@ export function DictionaryPage() {
 
   const file = data ?? EMPTY_WORDS
 
-  const { mineRows, reviewWords, ignoredRows, liveContexts, liveSnippets, liveSuggestions } = useMemo(() => {
+  const { mineRows, ignoredRows, liveContexts, liveSnippets } = useMemo(() => {
     const mine: WordEntry[] = []
-    const review: WordEntry[] = []
     const ignored: WordEntry[] = []
     for (const w of file.words) {
       if (w.deleted) continue
       if (w.state === 'active') mine.push(w)
-      else if (w.state === 'review') review.push(w)
       else ignored.push(w)
     }
     return {
       mineRows: mine,
-      reviewWords: review,
       ignoredRows: ignored,
       liveContexts: file.contexts.filter((c) => !c.deleted),
       liveSnippets: (file.snippets ?? []).filter((s) => !s.deleted),
-      liveSuggestions: file.suggestions.filter((s) => !s.deleted),
     }
   }, [file])
-
-  const pendingCount = liveSuggestions.length + reviewWords.length
 
   const tabItems = useMemo<SegmentItem<DictTab>[]>(
     () => [
@@ -200,14 +182,6 @@ export function DictionaryPage() {
     }
   }
 
-  const acceptTerm = (wrong: string, right: string) =>
-    callWords(
-      'accept_suggestion',
-      { wrong, right },
-      `已收入 ${right}`,
-      wrong ? () => void callWords('undo_learned', { wrong, right }) : undefined,
-    )
-
   const saveRow = async (row: WordEntry, canonical: string, aliases: string[]) => {
     const res = await callWords(
       'save_word',
@@ -225,13 +199,6 @@ export function DictionaryPage() {
       () => void callWords('save_word', { canonical: row.canonical, aliases: row.aliases, state: row.state }),
     )
     if (res && editingId === row.id) setEditingId(null)
-  }
-
-  const setReviewBatch = async (list: WordEntry[], state: WordState) => {
-    for (const w of list) {
-      await callWords('set_word_state', { id: w.id, state })
-    }
-    toast(`${state === 'active' ? '已收入' : '已忽略'} ${list.length} 条`)
   }
 
   if (data === null) {
@@ -286,65 +253,6 @@ export function DictionaryPage() {
         <div role="alert" className="card px-5 py-3.5 text-hint text-danger">
           {error}
         </div>
-      )}
-
-      {/* 待确认横幅：有待办时自动浮现，清空后完全收起 */}
-      {pendingCount > 0 && (
-        <section className="card stagger-in px-5 py-3.5 lg:px-6">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="text-label font-semibold text-ink">待确认</span>
-            <Tag tone="amber">{pendingCount} 条</Tag>
-            {reviewWords.length > 0 && pendingOpen && (
-              <div className="ml-1 flex items-center gap-2">
-                <ActionButton onClick={() => void setReviewBatch(reviewWords, 'ignored')}>全部忽略</ActionButton>
-                <ActionButton tone="primary" onClick={() => void setReviewBatch(reviewWords, 'active')}>全部收入</ActionButton>
-              </div>
-            )}
-            <ActionButton
-              tone="quiet"
-              className="ml-auto"
-              icon={<HugeiconsIcon icon={pendingOpen ? ArrowUp01Icon : ArrowDown01Icon} />}
-              onClick={() => setPendingOpen((v) => !v)}
-            >
-              {pendingOpen ? '收起' : '展开处理'}
-            </ActionButton>
-          </div>
-
-          {pendingOpen && (
-            <ul className="rise-in mt-3 max-h-60 space-y-2 overflow-y-auto py-0.5 pr-1">
-              {liveSuggestions.map((s) => (
-                <li key={s.id} className="item-card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
-                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-body">
-                    <span className="text-muted line-through">{s.wrong}</span>
-                    <span className="text-faint">→</span>
-                    <span className="font-semibold text-ink">{s.right}</span>
-                    <Tag tone="amber">改过 {s.count} 次</Tag>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <ActionButton onClick={() => void callWords('dismiss_suggestion', { wrong: s.wrong, right: s.right }, `已忽略 ${s.wrong} → ${s.right}`)}>
-                      忽略
-                    </ActionButton>
-                    <ActionButton tone="primary" onClick={() => void acceptTerm(s.wrong, s.right)}>
-                      收入
-                    </ActionButton>
-                  </div>
-                </li>
-              ))}
-              {reviewWords.map((w) => (
-                <li key={w.id} className="item-card flex items-center justify-between gap-3 px-4 py-2.5">
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                    <span className="truncate text-body font-semibold text-ink">{w.canonical}</span>
-                    {w.aliases.map((a) => <Tag key={a}>{a}</Tag>)}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <ActionButton onClick={() => void callWords('set_word_state', { id: w.id, state: 'ignored' }, `已忽略 ${w.canonical}`)}>忽略</ActionButton>
-                    <ActionButton tone="primary" onClick={() => void callWords('set_word_state', { id: w.id, state: 'active' }, `已收入 ${w.canonical}`)}>收入</ActionButton>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
       )}
 
       {/* 主导航分段 */}

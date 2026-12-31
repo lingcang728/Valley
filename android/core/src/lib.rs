@@ -613,22 +613,6 @@ mod bridge {
     }
 
     #[no_mangle]
-    extern "system" fn Java_local_valley_voice_Core_dismissSuggestion(
-        mut env: JNIEnv,
-        _: JClass,
-        wrong: JString,
-        right: JString,
-    ) -> jstring {
-        let wrong = string(&mut env, &wrong);
-        let right = string(&mut env, &right);
-        let res = with_store(|s| s.dismiss_suggestion(&wrong, &right));
-        if res.is_ok() {
-            sync_dict_from_store();
-        }
-        reply_res(&env, res)
-    }
-
-    #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_undoCorrection(
         mut env: JNIEnv,
         _: JClass,

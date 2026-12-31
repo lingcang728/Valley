@@ -1,5 +1,5 @@
 //! 个人词典与纠错学习存储（桌面端薄封装，核心数据模型与持久化复用 `valley-store::words`）：
-//! - 统一存储为数据目录下的 `words.json`（词条 + 语境提示组 + 待确认建议）。
+//! - 统一存储为数据目录下的 `words.json`（词条 + 语境提示组 + 学词记录）。
 //! - 首次启动若 `words.json` 不存在，自动从旧三文件 `dictionary-v2.json` / `learned.json` / `vocab.json` 迁移，旧文件原样留作备份。
 //! - 任何增删改均原子写盘并立即重建内存匹配器（免重启），局域网直连自动按版本同步。
 
@@ -192,15 +192,6 @@ pub fn accept_suggestion(wrong: &str, right: &str) -> Result<WordsFile, String> 
     if let Some(rec) = out.receipt {
         st.remember_receipt(wrong, right, rec);
     }
-    Ok(st.file.clone())
-}
-
-pub fn dismiss_suggestion(wrong: &str, right: &str) -> Result<WordsFile, String> {
-    let mut st = cell().write().unwrap();
-    st.ensure_loaded()?;
-    let mut next = st.file.clone();
-    let dirty = valley_store::words::dismiss_suggestion(&mut next, wrong, right, &device_id());
-    st.commit(next, &dirty)?;
     Ok(st.file.clone())
 }
 
