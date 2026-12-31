@@ -172,11 +172,12 @@ class Dictation(private val context: Context, private val store: Store, private 
             screen?.stopAndAwait(ScreenReader.STOP_WAIT_MS)
             val screenWaitMs = SystemClock.elapsedRealtime() - scr0
 
-            val how = how(app)
+            val how = how(app, if (store.keepAudio) Recordings.pending(context, seq).path else "")
             fun process(retry: Boolean, tap: Long) {
                 if (!current(seq)) return
                 val out = Outcome(if (retry) Core.retryFailed(how) else Core.finish(how, seq))
                 Core.logDebugOutcome(context, app, out)
+                if (out.error.isNotEmpty() || out.text.isBlank()) Recordings.pending(context, seq).delete()
                 // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞出字。
                 main.post {
                     if (!current(seq)) return@post
@@ -200,7 +201,7 @@ class Dictation(private val context: Context, private val store: Store, private 
                         }
                         else -> {
                             ui.deliver(out, at)
-                            thread(name = "valley-save-history") { save(out, at, started, app, deep) }
+                            thread(name = "valley-save-history") { save(out, at, started, app, deep, seq) }
                         }
                     }
                 }
@@ -218,7 +219,8 @@ class Dictation(private val context: Context, private val store: Store, private 
         return true
     }
 
-    private fun how(app: String?) = JSONObject()
+    private fun how(app: String?, audio: String = "") = JSONObject()
+        .put("audio", audio)
         .put("deep", store.deep)
         .put("base", Core.API)
         .put("model", Core.CLOUD_MODEL)
@@ -243,14 +245,17 @@ class Dictation(private val context: Context, private val store: Store, private 
         ui.phase(phase, false)
     }
 
-    private fun save(out: Outcome, at: Stamp, started: Long, app: String?, deep: Boolean) {
+    private fun save(out: Outcome, at: Stamp, started: Long, app: String?, deep: Boolean, seq: Long) {
         val t0 = SystemClock.elapsedRealtime()
         val saved = Core.saveOutcomeToHistory(
             context, started, app, deep, out,
             micStopMs = at.micStopMs, screenWaitMs = at.screenWaitMs, commitDispatchMs = at.dispatchMs,
         )
         Core.lastTiming = Core.lastTiming?.copy(dbSaveMs = SystemClock.elapsedRealtime() - t0)
-        if (saved) SyncManager.triggerAfter(context, 2000L)
+        if (saved != null) {
+            Recordings.keep(context, seq, saved)
+            SyncManager.triggerAfter(context, 2000L)
+        } else Recordings.pending(context, seq).delete()
     }
 
     companion object {

@@ -37,6 +37,7 @@ object Core {
     external fun listHistoryFiltered(scope: String, query: String, startMs: Long, endMs: Long, offset: Int, limit: Int): String
     external fun listHistoryDates(scope: String, query: String): String
     external fun deleteHistory(id: String): String
+    external fun pruneAudio(dir: String): String
     external fun insightsSummary(scope: String): String
 
     // 统一词典 words.json JNI
@@ -221,6 +222,7 @@ object Core {
         return pssMb to rssMb
     }
 
+    /** 返回这条记录的编号，没写成是 null。 */
     fun saveOutcomeToHistory(
         context: Context,
         startedMs: Long,
@@ -230,7 +232,7 @@ object Core {
         micStopMs: Long = 0L,
         screenWaitMs: Long = 0L,
         commitDispatchMs: Long = 0L,
-    ): Boolean {
+    ): String? {
         ensureStoreSync(context)
         val meta = JSONObject()
             .put("focus_app", app.orEmpty())
@@ -273,7 +275,7 @@ object Core {
         }.getOrNull()
         val ok = res != null && res.optString("error").isEmpty()
         if (ok) Store(context).bumpHistory()
-        return ok
+        return if (ok) res?.optString("id") else null
     }
 
     /** 调试包记录一次口述的过程指标（不含任何屏幕原文），供准确率排查。 */

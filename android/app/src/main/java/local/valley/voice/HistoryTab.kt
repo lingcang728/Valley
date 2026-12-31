@@ -917,6 +917,7 @@ class HistoryTab(
                 })
             }
             body.addView(info)
+            Recordings.of(activity, e.id)?.let { body.addView(audioRow(e, it), UiKit.wide(activity, top = 6)) }
             fun section(title: String, content: String) {
                 if (content.isBlank()) return
                 body.addView(UiKit.line(activity, startDp = 0), UiKit.wide(activity, top = 10).apply { height = activity.px(1) })
@@ -952,6 +953,45 @@ class HistoryTab(
         }.show()
     }
 
+    private fun audioRow(e: UiEntry, file: java.io.File): View = UiKit.row(activity).apply {
+        var player: android.media.MediaPlayer? = null
+        addView(UiKit.label(activity, "录音", UiKit.FS_HINT, R.color.muted, bold = true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        val play = UiKit.textAction(activity, "播放", R.color.accent_ink_soft)
+        fun stop() {
+            player?.release()
+            player = null
+            play.text = "播放"
+        }
+        play.setOnClickListener {
+            if (player != null) return@setOnClickListener stop()
+            runCatching {
+                player = android.media.MediaPlayer().apply {
+                    setDataSource(file.path)
+                    setOnCompletionListener { stop() }
+                    prepare()
+                    start()
+                }
+                play.text = "停止"
+            }.onFailure {
+                stop()
+                android.widget.Toast.makeText(activity, "这段录音放不出来", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+        addView(play)
+        addView(UiKit.textAction(activity, "导出", R.color.accent_ink_soft) {
+            io.execute {
+                val ok = Recordings.export(activity, file, "山谷-${e.id}.wav")
+                main.post {
+                    android.widget.Toast.makeText(activity, if (ok) "已存到 下载/山谷" else "导出失败，请重试", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+        addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) = stop()
+        })
+    }
+
     private fun confirmDelete(e: UiEntry, afterConfirm: () -> Unit = {}) {
         BottomSheet.showConfirm(
             activity,
@@ -964,6 +1004,7 @@ class HistoryTab(
             if (activeTranslation?.entryId == e.id) clearTranslation()
             io.execute {
                 Core.deleteHistory(e.id)
+                Recordings.drop(activity, e.id)
                 store.bumpHistory()
                 SyncManager.triggerAfter(activity, 2000L)
             }

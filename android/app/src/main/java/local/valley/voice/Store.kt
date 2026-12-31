@@ -133,6 +133,11 @@ class Store(context: Context) {
         get() = prefs.getBoolean("lan_asr", true)
         set(v) = prefs.edit().putBoolean("lan_asr", v).apply()
 
+    /** 手机上留最近 7 天的听写录音（默认开）。 */
+    var keepAudio: Boolean
+        get() = prefs.getBoolean("keep_audio", true)
+        set(v) = prefs.edit().putBoolean("keep_audio", v).apply()
+
     /** 旧版升级后清理已停用的云同步配置与令牌，完整保留已有配对凭据与全部本地数据。 */
     fun clearLegacyCloudPrefs() {
         val keys = listOf("sync_enabled", "sync_auto", "sync_url", "sync_token")

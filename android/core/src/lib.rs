@@ -430,6 +430,10 @@ mod bridge {
     fn finish_take(env:&mut JNIEnv,how:&JString,current:Option<Dictation>,epoch:u64)->jstring {
         let how: Finish = serde_json::from_str(&string(env,how)).unwrap_or_default();
         let Some(d)=current else {return reply_res(env,Err::<(),String>("录音已失效".into()))};
+        // 尾段这时已经在识别了，写盘和它并行，不多等。
+        if !how.audio.is_empty() {
+            let _=d.save_wav(Path::new(&how.audio));
+        }
         let backup=d.retry_copy();
         let out=d.finish(&current_dict(),&how);
         if EPOCH.load(Ordering::SeqCst)==epoch {crate::dictation::set_work_stage(0);}
@@ -518,6 +522,15 @@ mod bridge {
     extern "system" fn Java_local_valley_voice_Core_deleteHistory(mut env: JNIEnv, _: JClass, id: JString) -> jstring {
         let id = string(&mut env, &id);
         let res = with_store(|s| s.delete_history(&id)).map(|ok| serde_json::json!({ "deleted": ok }));
+        reply_res(&env, res)
+    }
+
+    /// 清掉过期、超量和历史里已经删除的录音。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_pruneAudio(mut env: JNIEnv, _: JClass, dir: JString) -> jstring {
+        let dir = string(&mut env, &dir);
+        let res = with_store(|s| s.prune_audio(Path::new(&dir), std::time::SystemTime::now()))
+            .map(|n| serde_json::json!({ "removed": n }));
         reply_res(&env, res)
     }
 

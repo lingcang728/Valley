@@ -468,7 +468,10 @@ object LanClient {
                 store.lanPeer = target.toString()
             }
             store.lanLast = System.currentTimeMillis()
-            if (outcome.historyChanged) store.bumpHistory()
+            if (outcome.historyChanged) {
+                store.bumpHistory()
+                Recordings.prune(ctx)
+            }
             if (outcome.wordsChanged) store.bumpWords()
             store.bumpSync()
         }

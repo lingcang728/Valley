@@ -159,6 +159,8 @@ pub struct Finish {
     pub key: String,
     pub model: String,
     pub style: PolishStyle,
+    /// 把这次的原始声音写成 WAV 的位置；空着就不留录音。
+    pub audio: String,
 }
 
 #[derive(Serialize, Default, Debug)]
@@ -344,6 +346,31 @@ impl Dictation {
         })
     }
 
+    /// 识别前的原始声音，没经过增益和高通，事后才能查清是录音不好还是识别不好。
+    pub fn save_wav(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let bytes = self.pcm.len() as u32 * 2;
+        let mut out = Vec::with_capacity(44 + bytes as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + bytes).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&RATE.to_le_bytes());
+        out.extend_from_slice(&(RATE * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&bytes.to_le_bytes());
+        for s in &self.pcm {
+            out.extend_from_slice(&((s * 32768.0) as i16).to_le_bytes());
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, out)
+    }
+
     pub fn flush_tail(&mut self) {
         self.stop_prefetch.store(true, Ordering::Release);
         if self.released_at.is_none() {
@@ -491,6 +518,20 @@ mod tests {
 
     fn voice(seconds: usize) -> Vec<i16> {
         (0..seconds * 16000).map(|i| ((i as f32 * 0.09).sin() * 6000.0) as i16).collect()
+    }
+
+    #[test]
+    fn saved_wav_keeps_the_raw_samples() {
+        let mut d = Dictation::new(start(|_, _| Ok(String::new())));
+        let samples = [0i16, 1, -1, 12345, i16::MAX, i16::MIN];
+        d.push(&samples);
+        let path = std::env::temp_dir().join(format!("valley-wav-{}.wav", std::process::id()));
+        d.save_wav(&path).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let back: Vec<i16> = b[44..].chunks_exact(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect();
+        assert_eq!(back, samples);
+        assert_eq!(u32::from_le_bytes([b[40], b[41], b[42], b[43]]), 12);
     }
 
     #[test]

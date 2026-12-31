@@ -226,6 +226,20 @@ class SettingsTab(
                 },
             ) { store.learnAuto = it }
             addView(learnRow)
+            addView(UiKit.line(activity))
+            val (audioRow, _) = switchRow(
+                activity,
+                "保留最近 7 天录音",
+                store.keepAudio,
+                help = {
+                    BottomSheet.showHelp(
+                        activity,
+                        "保留最近 7 天录音",
+                        "听写的原始声音只存在这台手机的山谷里，不同步也不上传。满 7 天或总共超过 200 MB 时，自动删掉最旧的；删除一条历史，它的录音也一起删。\n\n在历史里点开一条手机记录，可以播放或导出录音。关掉后不再留新的，已有的到期自动删除。",
+                    )
+                },
+            ) { store.keepAudio = it }
+            addView(audioRow)
         })
 
         // 4. 电脑直连

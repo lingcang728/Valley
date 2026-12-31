@@ -1,6 +1,7 @@
 //! 安卓端共享数据层桥接（不依赖 JNI，可在电脑上单测）。
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use valley_store::history::{self, HistoryDateBucket, HistoryPage, InsightsSummary, NewEntry};
@@ -22,6 +23,12 @@ pub fn parse_state(s: &str) -> WordState {
         _ => WordState::Active,
     }
 }
+
+/// 录音只留这么久、这么多，先到哪条算哪条。
+const AUDIO_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+const AUDIO_BYTES: u64 = 200 * 1024 * 1024;
+/// 还没对上历史记录的录音最多等这么久：识别失败、被取消的都会留下这种文件。
+const AUDIO_PENDING: Duration = Duration::from_secs(600);
 
 impl StoreHandle {
     pub fn open(
@@ -159,6 +166,36 @@ impl StoreHandle {
             .map_err(|e| format!("删除失败：{e}"))
     }
 
+    /// 历史里没有的（在电脑上删了也算）、过期的、超量时最旧的，都删掉。返回删了几个。
+    pub fn prune_audio(&self, dir: &Path, now: SystemTime) -> Result<usize, String> {
+        let Ok(files) = std::fs::read_dir(dir) else { return Ok(0) };
+        let db = self.db()?;
+        let mut removed = 0;
+        let mut kept = Vec::new();
+        for f in files.flatten() {
+            let path = f.path();
+            let (Ok(meta), Some(id)) = (f.metadata(), path.file_stem().and_then(|s| s.to_str())) else { continue };
+            let age = meta.modified().ok().and_then(|t| now.duration_since(t).ok()).unwrap_or_default();
+            let known: bool = db
+                .query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE id=?1)", [id], |r| r.get(0))
+                .map_err(|e| format!("历史读取失败：{e}"))?;
+            if age > AUDIO_KEEP || (!known && age > AUDIO_PENDING) || (!known && !id.starts_with("pending-")) {
+                removed += std::fs::remove_file(&path).is_ok() as usize;
+            } else {
+                kept.push((age, meta.len(), path));
+            }
+        }
+        kept.sort_by_key(|k| k.0);
+        let mut total = 0;
+        for (_, len, path) in kept {
+            total += len;
+            if total > AUDIO_BYTES {
+                removed += std::fs::remove_file(&path).is_ok() as usize;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn insights_summary(&self, scope: &str) -> Result<InsightsSummary, String> {
         let db = self.db()?;
         history::insights_summary(&db, scope).map_err(|e| format!("洞察统计失败：{e}"))
@@ -285,6 +322,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_follows_history_and_expires() {
+        let root = std::env::temp_dir().join(format!("valley-android-audio-{}", valley_store::new_id()));
+        let dir = root.join("audio");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (handle, _) = StoreHandle::open(&root.join("store"), &root, "owner".into(), "phone1".into()).unwrap();
+        let id = handle
+            .save_phone_entry(1_798_000_005_000, 3200, "deep".into(), "话".into(), "话".into(), "话".into(), "{}".into())
+            .unwrap();
+        let mine = dir.join(format!("{id}.wav"));
+        let gone = dir.join("p-1.wav");
+        let pending = dir.join("pending-3.wav");
+        for f in [&mine, &gone, &pending] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let now = SystemTime::now();
+        assert_eq!(handle.prune_audio(&dir, now).unwrap(), 1);
+        assert!(mine.exists() && pending.exists() && !gone.exists());
+        assert_eq!(handle.prune_audio(&dir, now + Duration::from_secs(3600)).unwrap(), 1);
+        assert!(mine.exists() && !pending.exists());
+        handle.delete_history(&id).unwrap();
+        assert_eq!(handle.prune_audio(&dir, now).unwrap(), 1);
+        std::fs::write(&mine, b"x").unwrap();
+        assert_eq!(handle.prune_audio(&dir, now + AUDIO_KEEP * 2).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn android_store_migrates_legacy_dict_and_records_phone_history() {
         let root = std::env::temp_dir().join(format!("valley-android-store-{}", valley_store::new_id()));
         let data = root.join("store");
@@ -326,7 +390,7 @@ mod tests {
         // 验证已有无别名词条学词后撤销绝不误删原词
         handle.save_word("NoAliasWord", vec![], WordState::Active, None).unwrap();
         let (changed2, _, receipt2, _) = handle
-            .record_correction("没别名错", "NoAliasWord", "com.tencent.mm", true)
+            .record_correction("no alice word", "NoAliasWord", "com.tencent.mm", true)
             .unwrap();
         assert!(changed2);
         let (st2, _, _) = handle.undo_receipts(&[receipt2.unwrap()]).unwrap();
