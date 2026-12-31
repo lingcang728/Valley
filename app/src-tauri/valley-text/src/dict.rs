@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::phonetic::{ascii_compact, fold_char, levenshtein_ascii, norm_key, phonetic_skeleton};
+use crate::phonetic::{ascii_compact, fold_char, fuzzy_syllable, levenshtein_ascii, norm_key, phonetic_skeleton, sounds_like, syllables};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AliasEntry {
@@ -377,10 +377,28 @@ pub fn is_common_english_word(word: &str) -> bool {
     COMMON_EN_WORDS.binary_search(&lower.as_str()).is_ok()
 }
 
+/// 雾凇拼音词库（GPL-3.0，2026.06.30）里 2–4 字词按词频取前 6 万，已排序。听错产生的词基本不在里面。
+fn common_zh() -> &'static [&'static str] {
+    static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| include_str!("common_zh.txt").lines().collect())
+}
+
+pub fn is_common_zh_word(word: &str) -> bool {
+    common_zh().binary_search(&word.trim()).is_ok()
+}
+
+/// 2–3 位大写或带数字的代号（ASR、D1）换到别处多半就是它自己。
+pub fn is_short_code(s: &str) -> bool {
+    (2..=3).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+/// 这个写法本身就是正常词，见到就替换会改坏别的话，只能在整理时提醒。
 pub fn check_dangerous_hard_alias(alias:&str, canonical:&str) -> bool {
     let a=alias.trim();
     if a.eq_ignore_ascii_case(canonical.trim()) {return false}
-    is_common_english_word(a) || ["精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的",
+    is_common_english_word(a) || is_common_zh_word(a) || is_short_code(a) || ["精神", "深度认证", "深度认识", "自然这里", "忽然退回", "内存", "国区", "包括", "改写", "汇总", "云端", "独占", "误杀", "你的",
     "第一", "第二", "现在", "可以", "没有", "沿着", "无视"
 ].contains(&a)
         || a.strip_prefix('第').and_then(|s|s.chars().next()).is_some_and(|c|c.is_ascii_digit() || "零一二三四五六七八九十百千万两".contains(c))
@@ -693,12 +711,56 @@ fn mistake_hints_for(text: &str, suggestions: &[Suggestion], max_hints: usize) -
     out
 }
 
+/// 只收学过的错音。整份词表都拿来做同音提示试过，没有净收益（docs/decisions.md）。
+fn sound_index(words: &[AliasEntry], suggestions: &[Suggestion]) -> Vec<(Vec<String>, String)> {
+    let mut out: Vec<(Vec<String>, String)> = Vec::new();
+    let mut add = |form: &str, right: &str| {
+        if let Some(key) = syllables(form).filter(|k| k.len() >= 2) {
+            if !out.iter().any(|(k, _)| *k == key) {
+                out.push((key, right.trim().to_string()));
+            }
+        }
+    };
+    for s in suggestions.iter().filter(|s| !is_common_zh_word(&s.wrong)) {
+        add(&s.wrong, &s.right);
+    }
+    for w in words {
+        w.aliases.iter().filter(|a| !is_common_zh_word(a)).for_each(|a| add(a, &w.canonical));
+    }
+    out
+}
+
+/// 原文里有一段和学过的错音同音、写法却不通的，提醒模型该写成什么。
+fn sound_hints_for(text: &str, sounds: &[(Vec<String>, String)], max_hints: usize) -> Vec<String> {
+    let chars: Vec<(char, String)> = text.chars().map(|c| (c, fuzzy_syllable(c).unwrap_or_default())).collect();
+    let low = text.to_lowercase();
+    let mut out = Vec::new();
+    for (key, right) in sounds {
+        if out.len() >= max_hints {
+            break;
+        }
+        if contains_trigger(&low, &right.to_lowercase()) {
+            continue;
+        }
+        let hit = chars.windows(key.len()).find(|w| w.iter().zip(key).all(|((_, s), k)| s == k));
+        if let Some(w) = hit {
+            let heard: String = w.iter().map(|(c, _)| c).collect();
+            if !is_common_zh_word(&heard) {
+                out.push(format!("{heard}→{right}"));
+            }
+        }
+    }
+    out
+}
+
 /// 一份可直接用的词典：分拣后的词条、学到的词和内置别名合在一起，外加学词待确认建议（给 `<terms>`）。
 #[derive(Default)]
 pub struct Dict {
     snippets:Vec<SyncSnippet>,
     matcher: Matcher,
     suggestions: Vec<Suggestion>,
+    /// 听错过的读音 → 该写成什么；同一个音每次写出来的字都不一样，按字面等不到。
+    sounds: Vec<(Vec<String>, String)>,
     context: Vec<ContextGroup>,
 }
 
@@ -727,7 +789,7 @@ impl Dict {
                 all.push(entry);
             }
         }
-        Self { snippets:vec![], matcher: Matcher::build(&all), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
+        Self { snippets:vec![], matcher: Matcher::build(&all), sounds: sound_index(&all, &learned.suggestions), suggestions: learned.suggestions.clone(), context: vocab.context.clone() }
     }
 
     /// 从统一词典 `WordsFile`（`words.json`）构建匹配器与召回索引。
@@ -741,7 +803,7 @@ impl Dict {
                 aliases: w.aliases.iter().filter(|a|!check_dangerous_hard_alias(a,&w.canonical)).cloned().collect(),
             })
             .collect();
-        let suggestions: Vec<Suggestion> = file
+        let mut suggestions: Vec<Suggestion> = file
             .suggestions
             .iter()
             .filter(|s| !s.deleted)
@@ -753,6 +815,12 @@ impl Dict {
                 app: s.app.clone(),
             })
             .collect();
+        // 别名本身是常用词的（「反应 → 翻译」）不硬替换，读音像的改成提醒，不像的是以前误学的改措辞。
+        for w in file.words.iter().filter(|w| !w.deleted && w.state == WordState::Active) {
+            for a in w.aliases.iter().filter(|a| is_common_zh_word(a) && sounds_like(a, &w.canonical)) {
+                suggestions.push(Suggestion { wrong: a.clone(), right: w.canonical.clone(), count: 1, last: String::new(), app: String::new() });
+            }
+        }
         let context: Vec<ContextGroup> = file
             .contexts
             .iter()
@@ -763,6 +831,7 @@ impl Dict {
             })
             .collect();
         Self {
+            sounds: sound_index(&active, &suggestions),
             matcher: Matcher::build(&active),
             snippets:file.snippets.clone(),
             suggestions,
@@ -834,7 +903,13 @@ impl Dict {
         if text.is_empty() || max_terms == 0 {
             return Vec::new();
         }
-        let rag = mistake_hints_for(text, &self.suggestions, 4);
+        let mut rag = mistake_hints_for(text, &self.suggestions, 6);
+        for hint in sound_hints_for(text, &self.sounds, 4) {
+            let wrong = hint.split('→').next();
+            if !rag.iter().any(|h| h.split('→').next() == wrong) {
+                rag.push(hint);
+            }
+        }
         let ctx = context_terms_for(text, &self.context);
         // 为命中的动态错音 RAG 提示和中文语境高频词预留名额，避免被低分拉丁近音候选挤出截断线。
         let reserved = (rag.len() + ctx.len()).min(max_terms.min(8));
@@ -1059,6 +1134,27 @@ mod tests {
         for want in ["山谷Valley", "深度润色", "护栏", "Qwen3.5-4B", "慢读", "ReadMaster"] {
             assert!(ctx.iter().any(|x| x == want), "missing {want} in {ctx:?}");
         }
+    }
+
+    /// 用户词典里真的学进过这些，「完全转录错了」因此被改成「完成转录」。
+    #[test]
+    fn learned_common_words_never_hard_replace() {
+        let word = |c: &str, a: &[&str]| WordEntry {
+            id: norm_key(c), canonical: c.into(), aliases: a.iter().map(|s| s.to_string()).collect(),
+            state: WordState::Active, updated: 1, deleted: false, device: String::new(),
+        };
+        let file = WordsFile {
+            words: vec![word("完成", &["完全"]), word("新增", &["信息"]), word("翻译", &["反应"]), word("SME2", &["ASR"]),
+                word("山谷", &["三股"]), word("腾讯出", &["真讯处"])],
+            ..Default::default()
+        };
+        let d = Dict::from_words(&file);
+        assert_eq!(d.apply("它完全转录错了，信息没反应，ASR 也是").0, "它完全转录错了，信息没反应，ASR 也是");
+        assert_eq!(d.apply("打开三股").0, "打开山谷");
+        assert_eq!(d.candidates_for("点一下没反应", 10), vec!["反应→翻译"]);
+        assert!(d.candidates_for("它完全错了", 10).is_empty());
+        // 同音的另一种写法也要提醒。
+        assert_eq!(d.candidates_for("这个诊讯处的报告", 10), vec!["诊讯处→腾讯出"]);
     }
 
     #[test]

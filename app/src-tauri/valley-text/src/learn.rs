@@ -116,14 +116,6 @@ fn is_single_letter(s: &str) -> bool {
     s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
 }
 
-/// 2–3 位大写代号/字母数字代号（如 FID、PTH、D1、M5、V3）改词风险极高，绝不自动写入全局硬替换。
-fn is_short_code_token(s: &str) -> bool {
-    let n = s.len();
-    (2..=3).contains(&n)
-        && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        && s.bytes().any(|b| b.is_ascii_uppercase())
-}
-
 /// 中文序数词（第一、第二、第1、第一年、第一次、第一个）与常见数词/数量短语（一两、两个、三个）。
 /// 这类词是日常高频表达，被听成任何别的东西都不能学成全局替换。
 fn is_cn_ordinal_or_quantifier(s: &str) -> bool {
@@ -390,15 +382,16 @@ pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) ->
                 if SINGLE_FUNC_HAN.contains(x[0]) || SINGLE_FUNC_HAN.contains(y[0]) {
                     return None;
                 }
-                auto = false;
-                if sp.p0 > 0 && sp.r0 > 0 && p[sp.p0 - 1] == r[sp.r0 - 1] && is_han(p[sp.p0 - 1]) {
+                let word = |v: &[char]| crate::dict::is_common_zh_word(&v.iter().collect::<String>());
+                let before = sp.p0 > 0 && sp.r0 > 0 && p[sp.p0 - 1] == r[sp.r0 - 1] && is_han(p[sp.p0 - 1]);
+                let behind = sp.p1 < p.len() && sp.r1 < r.len() && p[sp.p1] == r[sp.r1] && is_han(p[sp.p1]);
+                // 往能凑成词的那边带一个字。改后成词、改前不成词，才敢直接记住。
+                let back = before && (word(&r[sp.r0 - 1..sp.r1]) || !behind || !word(&r[sp.r0..sp.r1 + 1]));
+                auto &= if back { word(&r[sp.r0 - 1..sp.r1]) } else { behind && word(&r[sp.r0..sp.r1 + 1]) };
+                if back {
                     sp.p0 -= 1;
                     sp.r0 -= 1;
-                } else if sp.p1 < p.len()
-                    && sp.r1 < r.len()
-                    && p[sp.p1] == r[sp.r1]
-                    && is_han(p[sp.p1])
-                {
+                } else if behind {
                     sp.p1 += 1;
                     sp.r1 += 1;
                 } else {
@@ -431,8 +424,9 @@ pub fn corrections_why(pasted: &str, prefix: &str, suffix: &str, after: &str) ->
             }
             if is_num_or_time_only(&wrong)
                 || crate::dict::is_common_english_word(&wrong)
-                || is_short_code_token(&wrong)
-                || is_short_code_token(&right)
+                || crate::dict::is_common_zh_word(&wrong)
+                || crate::dict::is_short_code(&wrong)
+                || crate::dict::is_short_code(&right)
             {
                 auto = false;
             }
@@ -505,7 +499,7 @@ mod tests {
             Some(("cloud code".into(), "Claude Code".into()))
         );
         assert!(corrections("发给千问模型", "", "", "发给 Qwen 模型")[0].auto);
-        assert!(corrections("调一下精神测试", "", "", "调一下轻声测试")[0].auto);
+        assert!(!corrections("调一下精神测试", "", "", "调一下轻声测试")[0].auto);
         // 历史踩坑的脏词模式：长中文换英文意译直接丢弃，短大写/字母数字代号绝不自动写入全局词典。
         assert!(corrections("看下这个评测指标如何", "", "", "看下这个benchmark如何").is_empty());
         assert!(corrections("一代一代的演进", "", "", "Intelligent演进").is_empty());
@@ -544,9 +538,10 @@ mod tests {
         // 单个字母的改动直接丢弃，连待确认都不进
         assert!(corrections("按 J 键", "", "", "按 g 键").is_empty());
         assert!(suggest_pairs("按 J 键", "按 g 键").is_empty());
-        // 单字中文改动保守扩 1 字并进待确认（auto = false）；两字及以上改动直接自动记住（auto = true）
+        // 单字改动带上旁边一个字：改后成词、改前不成词就直接记住，否则只提醒。
         let single = corrections("用山股同步一下", "前面已有内容：", "（末尾）", "前面已有内容：用山谷同步一下（末尾）");
-        assert_eq!(single, vec![Edit { wrong: "山股".into(), right: "山谷".into(), auto: false }]);
+        assert_eq!(single, vec![Edit { wrong: "山股".into(), right: "山谷".into(), auto: true }]);
+        assert!(!corrections("平坦的天气", "", "", "平潭的天气")[0].auto);
         let multi = corrections("用三股同步一下", "前面已有内容：", "（末尾）", "前面已有内容：用山谷同步一下（末尾）");
         assert_eq!(multi, vec![Edit { wrong: "三股".into(), right: "山谷".into(), auto: true }]);
     }

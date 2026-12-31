@@ -2,7 +2,7 @@
 //! 粘贴成功且开启「手动改词自动记住」时观察输入框 60 秒（约 2.5 秒内读不到刚粘贴的文字就放弃）。
 //! 读到的输入框文字只在内存里，观察结束即丢弃。
 //! 明确的词条更正立刻入词典，并在胶囊处弹出「已将 X 改为 Y」+「撤销」按钮（一键撤回，无需进二级菜单）；
-//! 单字、虚词、常见英文词、长中文换英文意译、短全大写缩写等高误杀风险改动不自动硬替换（仅进词典待确认或跳过）。
+//! 读音不像的是改措辞，不学；原词本身是常用词的只在整理时提醒，不硬替换；把替换结果改回去就忘掉那条。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -122,11 +122,11 @@ pub fn start_watch(
                             }
                             notes.push(Note {
                                 text: format!("已将 {} 改为 {word}", edit.wrong),
-                                undo: Some((edit.wrong.clone(), word)),
+                                undo: receipt.is_some().then(|| (edit.wrong.clone(), word)),
                                 receipts: receipt.into_iter().collect(),
                             });
                         }
-                        Ok((true, None, _)) => notes.push(Note::plain(format!("已记下 {} → {}，词典可确认", edit.wrong, edit.right))),
+                        Ok((true, None, _)) => notes.push(Note::plain(format!("已记下 {} → {}，整理时会参考", edit.wrong, edit.right))),
                         Err(_) => { on_note(Note::plain("学词保存失败，请在词典中重试")); return; }
                         _ => {}
                     }

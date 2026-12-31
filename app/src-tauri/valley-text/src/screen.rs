@@ -101,23 +101,14 @@ pub fn pick_lines(visible: &str, dictation: &str, room: usize) -> String {
 /// 一段文字的「键」：小写英文词和 2 位以上数字，加上连续汉字里相邻两字的模糊拼音（不计声调，
 /// zh/ch/sh 当 z/c/s、后鼻音当前鼻音），所以「毒品」和「读屏」、「转路」和「转录」能对上。
 pub fn sound_keys(text: &str) -> std::collections::HashSet<String> {
-    use pinyin::ToPinyin;
     let mut keys = std::collections::HashSet::new();
     let lower = text.to_lowercase();
     for w in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
         if w.len() >= 2 { keys.insert(w.to_string()); }
     }
-    let fuzzy = |c: char| -> Option<String> {
-        let p = c.to_pinyin()?.plain();
-        let p = p.strip_prefix("zh").map(|r| format!("z{r}"))
-            .or_else(|| p.strip_prefix("ch").map(|r| format!("c{r}")))
-            .or_else(|| p.strip_prefix("sh").map(|r| format!("s{r}")))
-            .unwrap_or_else(|| p.to_string());
-        Some(p.strip_suffix('g').filter(|r| r.ends_with('n')).map(str::to_string).unwrap_or(p))
-    };
     let mut prev: Option<String> = None;
     for c in text.chars() {
-        let cur = if is_han(c) { fuzzy(c) } else { None };
+        let cur = if is_han(c) { crate::phonetic::fuzzy_syllable(c) } else { None };
         if let (Some(a), Some(b)) = (&prev, &cur) { keys.insert(format!("{a} {b}")); }
         prev = cur;
     }

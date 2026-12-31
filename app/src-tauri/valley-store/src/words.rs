@@ -584,6 +584,36 @@ pub fn record_correction_receipt(
             receipt: None,
         };
     }
+    // 把词典换出来的词又改回去：这条别名学错了，忘掉它。
+    if let Some(w) = file.words.iter_mut().find(|w| {
+        !w.deleted && w.state == WordState::Active && w.id == wk && w.id != rk && w.aliases.iter().any(|a| norm_key(a) == rk)
+    }) {
+        let prior = PriorWord { canonical: w.canonical.clone(), aliases: w.aliases.clone(), state: w.state, deleted: w.deleted };
+        w.aliases.retain(|a| norm_key(a) != rk);
+        w.updated = bump_ts(w.updated);
+        w.device = device.to_string();
+        let receipt = UndoWordOp {
+            word_id: w.id.clone(),
+            prior: Some(prior),
+            added_alias: None,
+            expected_updated: w.updated,
+            dismissed_suggestion_id: None,
+            dismissed_suggestion_updated: None,
+            stripped_from: Vec::new(),
+        };
+        return RecordCorrectionOutcome {
+            changed: true,
+            learned_word: Some(right.to_owned()),
+            dirty: vec![DirtyRow { tbl: "word", id: receipt.word_id.clone(), updated: receipt.expected_updated }],
+            receipt: Some(receipt),
+        };
+    }
+    // 之前提醒过「右 → 左」，这次反着改，那条提醒也作废。
+    let back = dismiss_suggestion(file, right, wrong, device);
+    if !back.is_empty() || !valley_text::phonetic::sounds_like(wrong, right) {
+        let learned_word = (!back.is_empty()).then(|| right.to_owned());
+        return RecordCorrectionOutcome { changed: !back.is_empty(), learned_word, dirty: back, receipt: None };
+    }
     if file.words.iter().any(|w| {
         !w.deleted
             && w.state == WordState::Active
@@ -598,9 +628,11 @@ pub fn record_correction_receipt(
         };
     }
 
-    let eligible = auto && !dict.is_canonical(wrong) && !valley_text::dict::check_dangerous_hard_alias(wrong,right);
-    let ts_iso = now_iso_cn();
     let sid = suggestion_id(wrong, right);
+    // 拿不准的同一处改过两次，就当真的。
+    let again = wrong.chars().count() >= 2 && file.suggestions.iter().any(|s| s.id == sid && !s.deleted);
+    let eligible = (auto || again) && !dict.is_canonical(wrong) && !valley_text::dict::check_dangerous_hard_alias(wrong,right);
+    let ts_iso = now_iso_cn();
     let mut dirty = Vec::new();
 
     if eligible {
@@ -1131,7 +1163,7 @@ mod tests {
         assert_eq!(d1.len(), 1);
         assert_eq!(d1[0].id, "typeless");
 
-        let d2 = save_word(&mut f, "ValleyVoice", vec!["山谷".into()], WordState::Active, Some("typeless"), "pc").unwrap();
+        let d2 = save_word(&mut f, "ValleyVoice", vec!["外立".into()], WordState::Active, Some("typeless"), "pc").unwrap();
         assert_eq!(d2.len(), 2);
         let old = f.words.iter().find(|w| w.id == "typeless").unwrap();
         assert!(old.deleted && old.aliases.is_empty());
@@ -1257,21 +1289,21 @@ mod tests {
     #[test]
     fn undo_batch_and_accept_suggestion_restore_prior_state() {
         let mut f = WordsFile { version: 1, ..Default::default() };
-        save_word(&mut f, "Alpha", vec!["错词".into()], WordState::Active, None, "pc").unwrap();
+        save_word(&mut f, "Alpha", vec!["贝它".into()], WordState::Active, None, "pc").unwrap();
         let dict = Dict::from_words(&f);
-        // 先记录一条待确认建议，再人工收词到 Beta（顺带从 Alpha 拆走「错词」）
-        record_correction(&mut f, &dict, "错词", "Beta", "mm", false, "phone");
-        let acc = accept_suggestion_receipt(&mut f, "错词", "Beta", "phone").unwrap();
+        // 先记录一条待确认建议，再人工收词到 Beta（顺带从 Alpha 拆走「贝它」）
+        record_correction(&mut f, &dict, "贝它", "Beta", "mm", false, "phone");
+        let acc = accept_suggestion_receipt(&mut f, "贝它", "Beta", "phone").unwrap();
         let receipt = acc.receipt.unwrap();
         assert!(f.words.iter().find(|w| w.id == "alpha").unwrap().aliases.is_empty());
         assert!(f.suggestions[0].deleted);
 
-        // 撤销人工收词：Beta 软删、Alpha 拿回「错词」、待确认建议恢复
+        // 撤销人工收词：Beta 软删、Alpha 拿回「贝它」、待确认建议恢复
         let (status, dirty) = undo_with_receipts(&mut f, &[receipt], "phone");
         assert_eq!(status, UndoStatus::Reverted);
         assert!(dirty.len() >= 3);
         assert!(f.words.iter().find(|w| w.id == "beta").unwrap().deleted);
-        assert_eq!(f.words.iter().find(|w| w.id == "alpha").unwrap().aliases, vec!["错词"]);
+        assert_eq!(f.words.iter().find(|w| w.id == "alpha").unwrap().aliases, vec!["贝它"]);
         assert!(!f.suggestions[0].deleted);
     }
 
@@ -1321,6 +1353,32 @@ mod tests {
         assert_eq!(apply_diffs, 0, "apply_diffs > 0");
         assert_eq!(cand_semantic_diffs, 0, "cand_semantic_diffs > 0");
     }
+}
+
+#[test]
+fn corrections_learn_by_sound_and_unlearn_when_reverted() {
+    use valley_text::dict::Dict;
+    let mut f = WordsFile::default();
+    let fix = |f: &mut WordsFile, a: &str, b: &str, auto: bool| {
+        let d = Dict::from_words(f);
+        record_correction_receipt(f, &d, a, b, "t", auto, "pc")
+    };
+    assert!(!fix(&mut f, "方案", "计划", true).changed);
+    // 常用词只提醒，改多少次都不硬替换。
+    for _ in 0..3 {
+        assert!(fix(&mut f, "反应", "翻译", true).learned_word.is_none());
+    }
+    assert_eq!(Dict::from_words(&f).apply("没反应").0, "没反应");
+    // 拿不准的第二次才当真。
+    assert!(fix(&mut f, "个记", "个挤", false).learned_word.is_none());
+    assert_eq!(fix(&mut f, "个记", "个挤", false).learned_word.as_deref(), Some("个挤"));
+    // 学会、改回去就忘、还能撤销。
+    fix(&mut f, "三股", "山谷", true);
+    assert_eq!(Dict::from_words(&f).apply("三股").0, "山谷");
+    let out = fix(&mut f, "山谷", "三股", true);
+    assert_eq!(Dict::from_words(&f).apply("三股").0, "三股");
+    undo_with_receipt(&mut f, &out.receipt.unwrap(), "pc");
+    assert_eq!(Dict::from_words(&f).apply("三股").0, "山谷");
 }
 
 #[test]

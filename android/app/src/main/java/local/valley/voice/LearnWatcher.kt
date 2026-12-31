@@ -227,7 +227,7 @@ class LearnWatcher(
                     if (receipt != null) receipts.add(receipt)
                     notes.add("已将 $wrong 改为 $promoted" to receipt)
                 } else {
-                    notes.add("已记下 $wrong → $right，词典可确认" to null)
+                    notes.add("已记下 $wrong → $right，整理时会参考" to null)
                 }
             }
             if (notes.isEmpty()) {

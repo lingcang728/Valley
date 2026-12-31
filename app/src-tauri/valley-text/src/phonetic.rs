@@ -86,3 +86,87 @@ pub fn norm_key(s: &str) -> String {
         .map(fold_char)
         .collect()
 }
+
+/// 一个汉字的模糊拼音：不计声调，zh/ch/sh 当 z/c/s，后鼻音当前鼻音。
+pub fn fuzzy_syllable(c: char) -> Option<String> {
+    use pinyin::ToPinyin;
+    let p = c.to_pinyin()?.plain();
+    let p = p.strip_prefix("zh").map(|r| format!("z{r}"))
+        .or_else(|| p.strip_prefix("ch").map(|r| format!("c{r}")))
+        .or_else(|| p.strip_prefix("sh").map(|r| format!("s{r}")))
+        .unwrap_or_else(|| p.to_string());
+    Some(p.strip_suffix('g').filter(|r| r.ends_with('n')).map(str::to_string).unwrap_or(p))
+}
+
+/// 全是汉字时逐字给出模糊拼音，夹了别的就是 `None`。
+pub fn syllables(s: &str) -> Option<Vec<String>> {
+    let v: Option<Vec<String>> = s.chars().filter(|c| !c.is_whitespace()).map(fuzzy_syllable).collect();
+    v.filter(|v| !v.is_empty())
+}
+
+fn split_syllable(s: &str) -> (&str, &str) {
+    let at = s.find(['a', 'e', 'i', 'o', 'u', 'v']).unwrap_or(0);
+    s.split_at(at)
+}
+
+/// 两个音节差多少：一样 0，声母或韵母有一样是 0.5，都不一样 1。
+fn syllable_cost(a: &str, b: &str) -> f32 {
+    if a == b {
+        return 0.0;
+    }
+    let ((ai, af), (bi, bf)) = (split_syllable(a), split_syllable(b));
+    if ai == bi || af == bf { 0.5 } else { 1.0 }
+}
+
+fn spelled(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| {
+            if c.is_ascii_alphanumeric() { Some(c.to_ascii_lowercase().to_string()) } else { fuzzy_syllable(c) }
+        })
+        .collect()
+}
+
+/// 听错的字读音总是像的，改措辞的不像。手动改词只在这里为真时才学。
+pub fn sounds_like(a: &str, b: &str) -> bool {
+    if let (Some(x), Some(y)) = (syllables(a), syllables(b)) {
+        let mut row: Vec<f32> = (0..=y.len()).map(|j| j as f32).collect();
+        for (i, p) in x.iter().enumerate() {
+            let mut diag = row[0];
+            row[0] = i as f32 + 1.0;
+            for (j, q) in y.iter().enumerate() {
+                let next = (diag + syllable_cost(p, q)).min(row[j] + 1.0).min(row[j + 1] + 1.0);
+                diag = row[j + 1];
+                row[j + 1] = next;
+            }
+        }
+        let n = x.len().max(y.len());
+        // 两个字的词只对上一半太容易碰巧（完全 / 完成），字多了才放宽。
+        return 1.0 - row[y.len()] / n as f32 >= if n >= 3 { 0.5 } else { 0.6 };
+    }
+    let (p, q) = (spelled(a), spelled(b));
+    if p.is_empty() || q.is_empty() {
+        return false;
+    }
+    let close = |x: &str, y: &str| 1.0 - levenshtein_ascii(x, y) as f32 / x.len().max(y.len()) as f32;
+    let (sp, sq) = (phonetic_skeleton(&p), phonetic_skeleton(&q));
+    // 汉字和英文之间只能靠辅音骨架比，拼写本来就对不上。
+    close(&p, &q) >= 0.6 || (sp.len().min(sq.len()) >= 2 && close(&sp, &sq) >= 0.5)
+}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::sounds_like;
+
+    /// 都取自用户词典里真实学过的改动。
+    #[test]
+    fn mishearing_sounds_alike_and_rewording_does_not() {
+        for (a, b) in [("平坦", "平潭"), ("三股", "山谷"), ("真讯处", "腾讯出"), ("二金码", "邀请码"), ("反应", "翻译"),
+            ("外立", "Valley"), ("千问", "Qwen"), ("奥斯托", "Astra"), ("cloud code", "Claude Code"), ("randomizer", "Readmaster")] {
+            assert!(sounds_like(a, b), "{a} {b}");
+        }
+        for (a, b) in [("完全", "完成"), ("信息", "新增"), ("才会", "为我"), ("桌面上", "移动端"), ("要想", "按照"),
+            ("ASR", "SME2"), ("方案", "计划"), ("ZeppBridge", "opencode"), ("一个长期工作", "vpn")] {
+            assert!(!sounds_like(a, b), "{a} {b}");
+        }
+    }
+}
