@@ -105,4 +105,4 @@ Android 版用 `scripts/build-android.ps1` 构建，另需 JDK 21、Android SDK 
 
 ## 许可证
 
-[GPL-3.0](LICENSE)。识别模型和第三方组件按各自的许可证使用。山谷键盘的词库由[白霜拼音](https://github.com/gaboolic/rime-frost)（GPL-3.0）、[万象拼音](https://github.com/amzxyz/rime-wanxiang)（CC BY 4.0）和[雾凇拼音](https://github.com/iDvel/rime-ice)（GPL-3.0）合并而成。
+[GPL-3.0](LICENSE)。识别模型和第三方组件按各自的许可证使用。山谷键盘的词库由[白霜拼音](https://github.com/gaboolic/rime-frost)（GPL-3.0）、[万象拼音](https://github.com/amzxyz/rime-wanxiang)（CC BY 4.0）和[雾凇拼音](https://github.com/iDvel/rime-ice)（GPL-3.0）合并而成，表情表来自 [Unicode](https://unicode.org/Public/emoji/)（[Unicode License](https://www.unicode.org/license.txt)），`flag_tw.png` 来自 [Noto Emoji](https://github.com/googlefonts/noto-emoji)（公有领域），桌面端的国旗字体取自 [Twemoji](https://github.com/twitter/twemoji)（CC BY 4.0，经 [country-flag-emoji-polyfill](https://github.com/talkjs/country-flag-emoji-polyfill) 裁剪）。

@@ -15,7 +15,7 @@ import local.valley.voice.R
 import local.valley.voice.UiKit
 import local.valley.voice.px
 
-/** 可以点的一格一格文字：候选、表情、符号都用它。[rowDp] 为 0 时横排、宽度随字。 */
+/** 可以点的一格一格文字，候选用它。[rowDp] 为 0 时横排、宽度随字。 */
 class Cells(private val context: Context, private val rowDp: Int, private val sp: Float = 19f, private val pick: (Int) -> Unit) : RecyclerView.Adapter<Cells.Cell>() {
     var items: List<String> = emptyList()
         private set

@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
+import local.valley.voice.Flag
 import local.valley.voice.R
 import local.valley.voice.UiKit
 import local.valley.voice.px
@@ -331,7 +332,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         text.textSize = scaled * sp
         // 单手模式键窄了，长的键名缩一点放下。
         if (room > 0) text.measureText(s).let { if (it > room) text.textSize *= room / it }
-        c.drawText(s, x, y - (text.ascent() + text.descent()) / 2, text)
+        Flag.text(context, c, s, x, y - (text.ascent() + text.descent()) / 2, text)
     }
 
     /** 空格上的声波。 */
@@ -660,6 +661,10 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         const val DELETE = "delete"
         const val SPACE = "space"
         const val RADIUS = 13
+
+        /** 键和键之间的缝。 */
+        const val GAP_X = 5
+        const val GAP_Y = 8
         private const val START = 18
         private const val FAR = 26
 
@@ -680,12 +685,12 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         private const val OPEN_MS = 190f
         private const val CLOSE_MS = 170f
         private val WAVE = intArrayOf(5, 11, 20, 14, 8, 12, 5)
-        private const val FADE_MS = 90f
+        const val FADE_MS = 90f
 
         fun place(context: Context, width: Int, height: Int, columns: Float, x: Float, y: Float, w: Float, h: Float): RectF {
             // 26 键一排十个，缝收窄，宽度让给键面。
-            val gx = context.px(if (columns == Layouts.QWERTY) 3 else 5).toFloat()
-            val gy = context.px(8).toFloat()
+            val gx = context.px(if (columns == Layouts.QWERTY) 3 else GAP_X).toFloat()
+            val gy = context.px(GAP_Y).toFloat()
             val cw = (width - gx) / columns
             val rh = (height - gy) / ROWS
             return RectF(x * cw + gx, y * rh + gy, (x + w) * cw, (y + h) * rh)

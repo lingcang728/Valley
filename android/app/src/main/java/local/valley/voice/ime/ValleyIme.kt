@@ -51,6 +51,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     override fun onCreate() {
         super.onCreate()
         Feel.open(this)
+        Picks.start(this)
         voice = VoiceLink(this, this).also { it.open() }
         // 省电之类会临时关掉系统虚化，底色得跟着换，不然后面的界面会硬生生露出来。
         getSystemService(android.view.WindowManager::class.java).addCrossWindowBlurEnabledListener(mainExecutor, blurWatch)

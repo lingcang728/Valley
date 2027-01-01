@@ -248,8 +248,22 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     private val nine = KeyPad(context, Layouts.GRID, this)
     private val qwerty = KeyPad(context, Layouts.QWERTY, this)
     private val tools = ToolBar(context, prefs, this)
-    private val emoji by lazy { PickPanel(context, "emoji", prefs, Picks.EMOJI, 7, 26f, { on.type(it) }, ::closeSheet, { on.delete() }) }
-    private val symbols by lazy { PickPanel(context, "symbols", prefs, Picks.SYMBOLS, 5, 20f, { on.type(it) }, ::closeSheet, { on.delete() }, "表情" to { openSheet(emoji) }) }
+    private val emoji by lazy { PickPanel(context, Picks.EMOJI.groups, { Layouts.common(faces(), prefs.often("emoji"), Picks.EMOJI.groups[0].items) }, { put("emoji", it) }, ::closeSheet, { on.delete() }, tones = Picks.EMOJI.tones) }
+    private val symbols by lazy { PickPanel(context, Picks.SYMBOLS, { Layouts.common(marks(), prefs.often("symbols"), listOf("@", "#")) }, { put("symbols", it) }, ::closeSheet, { on.delete() }, "表情" to { openSheet(emoji) }) }
+
+    /** 按住表情键、标点键展开的那十六格，「更多」的第一屏也照着它摆。 */
+    private fun faces() = Layouts.faces(prefs.often("emoji"))
+    private fun marks() = Layouts.marks(prefs.often("symbols", 1.5f)) { prefs.score("symbols", it) }
+
+    /** 打一个表情或符号，并记下用过它。 */
+    private fun put(kind: String, s: String) {
+        on.type(s)
+        prefs.used(kind, s)
+        if (s !in Layouts.PAIRS) return
+        // 光标留在一对中间，接着打就行。
+        if (on.moveCursor(0) != null) on.moveCursor(-1)
+        on.cursorDone()
+    }
 
     private val pads = FrameLayout(context).apply {
         clipChildren = false
@@ -339,6 +353,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         val all = h + context.px(BAR) + context.px(prefs.lift)
         moreView.layoutParams = LayoutParams(MATCH_PARENT, h + context.px(BAR - 26)).apply { setMargins(left + context.px(8), context.px(26), right + context.px(8), 0) }
         for (v in listOf(holder, capsule)) v.layoutParams = LayoutParams(MATCH_PARENT, all)
+        (holder.getChildAt(0) as? PickPanel)?.let { it.layoutParams = LayoutParams(MATCH_PARENT, MATCH_PARENT).apply(::seat) }
         sizer?.let {
             it.layoutParams = LayoutParams(MATCH_PARENT, all)
             it.invalidate()
@@ -489,24 +504,31 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         if (now.active) Pinyin.clear()
         holder.animate().cancel()
         holder.removeAllViews()
-        holder.addView(v, LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        if (v is PickPanel) v.open()
+        // 「更多」和按键占同一块地方：让出的边、单手模式都跟着走，格子才对得上。
+        val same = v as? PickPanel
+        holder.addView(v, LayoutParams(MATCH_PARENT, MATCH_PARENT).apply { if (same != null) seat(this) })
+        same?.open()
         // 按键淡出和面板淡入同时走，中间不会空一下。
         column.animate().alpha(0f).setDuration(80).start()
-        handy.alpha = 0f
+        handy.alpha = if (same != null) 1f else 0f
         if (holder.visibility == VISIBLE && holder.alpha == 1f) return
         holder.visibility = VISIBLE
         holder.alpha = 0f
-        holder.translationY = context.px(16).toFloat()
-        holder.animate().alpha(1f).translationY(0f).setDuration(170).setInterpolator(Parts.SPRING).withEndAction(null).start()
+        // 格子原地接上，不往上浮。
+        holder.translationY = if (same != null) 0f else context.px(16).toFloat()
+        holder.animate().alpha(1f).translationY(0f).setDuration(if (same != null) 110 else 170).setInterpolator(Parts.SPRING).withEndAction(null).start()
     }
+
+    private fun seat(p: LayoutParams) = p.setMargins(column.paddingLeft, 0, column.paddingRight, column.paddingBottom)
 
     /** 键盘闲下来先把表情面板摆好，第一次点开就不用现搭。 */
     fun warm() {
         if (emoji.isLaidOut || emoji.parent != null || width == 0) return
         emoji.open()
-        emoji.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(holder.layoutParams.height, MeasureSpec.EXACTLY))
-        emoji.layout(0, 0, width, holder.layoutParams.height)
+        val w = width - column.paddingLeft - column.paddingRight
+        val h = holder.layoutParams.height - column.paddingBottom
+        emoji.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
+        emoji.layout(0, 0, w, h)
     }
 
     /** 换一片玻璃底：页面颜色变了、系统虚化开关变了。新的盖着旧的淡入。 */
@@ -546,7 +568,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     private fun closeSheet() {
         if (holder.visibility != VISIBLE) return
         holder.animate().cancel()
-        holder.animate().alpha(0f).translationY(context.px(10).toFloat()).setDuration(100).setInterpolator(Parts.LEAVE).withEndAction {
+        holder.animate().alpha(0f).translationY(if (holder.getChildAt(0) is PickPanel) 0f else context.px(10).toFloat()).setDuration(100).setInterpolator(Parts.LEAVE).withEndAction {
             holder.visibility = GONE
             holder.removeAllViews()
         }.start()
@@ -724,9 +746,9 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     override fun fan(k: Key): List<String> = when {
         k.id == Layouts.DOT -> Layouts.OPERATORS
         k.id == "numbers" -> Layouts.boards(if (mode == ValleyIme.Mode.QWERTY) "九键" else "英文")
-        k.id == "emoji" -> Layouts.faces(prefs.often("emoji"))
+        k.id == "emoji" -> faces()
         mode != ValleyIme.Mode.NINE -> emptyList()
-        k.id == Layouts.SEP -> if (now.active) now.readings.take(Layouts.CELLS) else Layouts.marks(prefs.often("symbols", 1.5f)) { prefs.score("symbols", it) }
+        k.id == Layouts.SEP -> if (now.active) now.readings.take(Layouts.CELLS) else marks()
         else -> Layouts.around(k)
     }
 
@@ -742,17 +764,9 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
                 else -> flip()
             }
             k.id == Layouts.SEP && now.active -> Pinyin.read(s)
-            s in Layouts.PAIRS -> {
-                on.type(s)
-                prefs.used("symbols", s)
-                // 光标留在一对中间，接着打就行。
-                if (on.moveCursor(0) != null) on.moveCursor(-1)
-                on.cursorDone()
-            }
-            else -> {
-                on.type(s)
-                if (k.id == "emoji") prefs.used("emoji", s) else if (k.id == Layouts.SEP) prefs.used("symbols", s)
-            }
+            k.id == "emoji" -> put("emoji", s)
+            k.id == Layouts.SEP -> put("symbols", s)
+            else -> on.type(s)
         }
     }
 
@@ -866,7 +880,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         })
     }
 
-    private companion object {
+    companion object {
         const val BAR = 62
         const val ROW = 72
     }

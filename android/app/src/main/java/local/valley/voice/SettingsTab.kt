@@ -310,6 +310,7 @@ class SettingsTab(
         page.addView(sectionLabel("试说一句"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             val box = EditText(activity).apply {
+                Flag.watch(this)
                 hint = "点这里打开键盘，点悬浮球或语音键说话，说完再点一下"
                 background = null
                 textSize = UiKit.FS_BODY

@@ -127,7 +127,7 @@ object MessageView {
         setPadding(context.px(12), 0, context.px(12), 0)
     }
 
-    private fun text(context: Context, s: String, sp: Float, ink: Int) = TextView(context).apply {
+    private fun text(context: Context, s: String, sp: Float, ink: Int): TextView = Flag.Label(context).apply {
         text = s
         textSize = sp
         setTextColor(ink)

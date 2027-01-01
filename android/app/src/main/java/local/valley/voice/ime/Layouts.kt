@@ -103,6 +103,15 @@ object Layouts {
         return out
     }
 
+    /**
+     * 「更多」的第一屏：照搬展开那一层的位置 [fan]，只把「更多」那格让给下一个常用的。
+     * 常用的更多就接着往下排满行，不够一屏用 [rest] 补，总是满的。
+     */
+    fun common(fan: List<String>, often: List<String>, rest: List<String>): List<String> {
+        val own = (fan - MORE + often).distinct()
+        return (own + rest).distinct().take(maxOf(CELLS, own.size / SPAN * SPAN))
+    }
+
     val PAIRS = setOf("“”", "‘’", "（）", "《》")
     val OPERATORS = listOf("+", "-", "×", "÷", "(", ")", "=", ".", "%", "/", ":", ",", "<", ">", "~", "#")
 

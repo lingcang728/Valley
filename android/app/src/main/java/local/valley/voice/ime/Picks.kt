@@ -1,6 +1,10 @@
 package local.valley.voice.ime
 
-/** 表情和符号的内容，一行一类：类名，然后是用空格隔开的条目。 */
+import android.content.Context
+import android.graphics.Paint
+import kotlin.concurrent.thread
+
+/** 表情和符号的内容，一行一类：类名，然后是用空格隔开的条目。表情太多，放在 `assets/emoji.txt`。 */
 object Picks {
     class Group(val name: String, val items: List<String>)
 
@@ -19,15 +23,29 @@ object Picks {
         """,
     )
 
-    val EMOJI = groups(
-        """
-        笑脸 😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 🫠 😉 😊 😇 🥰 😍 🤩 😘 😗 ☺️ 😚 😙 🥲 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🫢 🫣 🤫 🤔 🫡 🤐 🤨 😐 😑 😶 🫥 😏 😒 🙄 😬 🤥 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 🫤 😟 🙁 😮 😯 😲 😳 🥺 🥹 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👹 👻 👽 🤖 😺 😸 😹 😻 🙈 🙉 🙊
-        手势 👍 👎 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 🫵 👋 🤚 🖐️ ✋ 🖖 ✊ 👊 🤛 🤜 👏 🙌 🫶 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🧠 👀 👁️ 👂 👃 👅 👄 🫦 🦷 🦴 👶 🧒 👦 👧 🧑 👨 👩 🧓 👴 👵 🙅 🙆 💁 🙋 🙇 🤦 🤷 👮 🕵️ 💂 👷 🤴 👸 🤵 👰 🎅 🧙 🧚 🧛 🧟 🚶 🏃 💃 🕺 🧘 🛀 🛌 👫 👭 👬 👪
-        心情 ❤️ 🩷 🧡 💛 💚 💙 🩵 💜 🤎 🖤 🩶 🤍 💔 ❤️‍🔥 ❤️‍🩹 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 💋 💌 💯 💢 💥 💫 💦 💨 🕳️ 💬 💭 💤 ✨ ⭐ 🌟 🔥 🎉 🎊 🎁 🎈 🏆 🥇 🥈 🥉 ✅ ❌ ⭕ ❗ ❓ ‼️ ⁉️ 🚫 ⚠️ 🔞 🆗 🆒 🆕 🆓 🔴 🟠 🟡 🟢 🔵 🟣 ⚫ ⚪
-        动物 🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🐤 🦆 🦅 🦉 🦇 🐺 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🕷️ 🐢 🐍 🦎 🐙 🦑 🦐 🦀 🐡 🐟 🐬 🐳 🦈 🐊 🦓 🐘 🦒 🐪 🦘 🐂 🐎 🐑 🐐 🦌 🐕 🐈 🐓 🦚 🦜 🐇 🦝 🦔 🐾 🐉 🌵 🎄 🌲 🌳 🌴 🌱 🌿 🍀 🍁 🍂 🍄 💐 🌷 🌹 🥀 🌺 🌸 🌼 🌻 🌞 🌝 🌚 🌙 🌍 ☀️ ⛅ ☁️ 🌧️ ⛈️ ❄️ ⛄ 🌈 🌊 ☔ ⚡
-        吃喝 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍈 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🥬 🥒 🌶️ 🌽 🥕 🧄 🧅 🥔 🍠 🥐 🍞 🥖 🧀 🥚 🍳 🥞 🥓 🥩 🍗 🍖 🌭 🍔 🍟 🍕 🥪 🌮 🥗 🍝 🍜 🍲 🍛 🍣 🍱 🥟 🍤 🍙 🍚 🍘 🍢 🍡 🍧 🍨 🍦 🥧 🧁 🍰 🎂 🍮 🍭 🍬 🍫 🍿 🍩 🍪 🥜 🍯 🥛 ☕ 🍵 🧃 🥤 🧋 🍶 🍺 🍻 🥂 🍷 🥃 🍸 🍹 🧊 🥢 🍽️
-        活动 ⚽ 🏀 🏈 ⚾ 🎾 🏐 🎱 🏓 🏸 🥅 ⛳ 🏹 🎣 🥊 🥋 🛹 ⛸️ 🎿 🏂 🏋️ 🤸 🏊 🏄 🚴 🧗 🎮 🕹️ 🎲 🧩 ♟️ 🎯 🎳 🎤 🎧 🎼 🎹 🥁 🎷 🎺 🎸 🎻 🎬 🎨 🎭 🎪 🎫 🚗 🚕 🚌 🚓 🚑 🚒 🚚 🚲 🛵 🏍️ 🚄 🚇 ✈️ 🚀 🛸 🚁 ⛵ 🚢 ⚓ 🚧 🚦 🗺️ 🗽 🗼 🏰 🎡 🎢 ⛺ 🏖️ 🏝️ 🏔️ 🌋 🏠 🏢 🏥 🏦 🏨 🏫 ⛩️ 🌃 🌅 🎆 🎇 🧨 🧧 🏮
-        东西 ⌚ 📱 💻 ⌨️ 🖥️ 🖨️ 🖱️ 💾 💿 📷 📹 🎥 📞 📺 📻 ⏰ ⏳ 🔋 🔌 💡 🔦 🕯️ 💸 💵 💰 💳 💎 ⚖️ 🔧 🔨 🛠️ ⚙️ 🧲 🔫 💣 🔪 🛡️ 🚬 🔮 💈 🔭 🔬 💊 💉 🧬 🦠 🧪 🌡️ 🧹 🧻 🚽 🚿 🛁 🧼 🔑 🚪 🛋️ 🛏️ 🧸 🛍️ 🛒 🎀 📩 📦 📄 📊 📈 📉 📅 📋 📁 📰 📚 📖 🔖 📎 📐 ✂️ 📌 📍 ✏️ 🖊️ 📝 🔍 🔒 🔓 👓 🕶️ 👔 👕 👖 👗 👟 👠 👜 🎒 🎩 🧢 👑 💍 💄 🔔 🔕 📢 🇨🇳
-        """,
-    )
+    /** 表情全集，来自 Unicode 官方的表，用 `scripts/make-emoji.py` 更新。 */
+    class Emoji(val groups: List<Group>, val tones: Map<String, List<String>>)
+
+    private lateinit var table: () -> String
+    val EMOJI: Emoji by lazy {
+        val tones = HashMap<String, List<String>>()
+        val glyphs = Paint()
+        // 手机字体还画不出来的新表情不摆，系统更新了自己就有了。
+        val groups = table().trim().lines().filter { it[0] != '#' }.map { line ->
+            val parts = line.split(' ')
+            Group(parts[0], parts.drop(1).mapNotNull { e ->
+                val all = e.split('|').filter(glyphs::hasGlyph)
+                if (all.size > 1) all.forEach { tones[it] = all.drop(1) }
+                all.firstOrNull()
+            })
+        }
+        Emoji(groups, tones)
+    }
+
+    /** 近四千个要逐个问字体，约 0.1 秒，先在后台读好，点开时不等。 */
+    fun start(context: Context) {
+        val app = context.applicationContext
+        table = { app.assets.open("emoji.txt").use { it.readBytes().decodeToString() } }
+        thread(name = "valley-emoji", priority = Thread.MIN_PRIORITY) { EMOJI }
+    }
 }

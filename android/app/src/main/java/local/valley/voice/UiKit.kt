@@ -287,7 +287,7 @@ object UiKit {
         letterSpacing = -0.02f
     }
 
-    fun label(context: Context, s: String, sp: Float, colorRes: Int, bold: Boolean = false) = TextView(context).apply {
+    fun label(context: Context, s: String, sp: Float, colorRes: Int, bold: Boolean = false): TextView = Flag.Label(context).apply {
         text = s
         textSize = sp
         setTextColor(context.getColor(colorRes))
@@ -357,6 +357,7 @@ object UiKit {
 
     /** 单行模式会重设 TextView 的行高约束，统一在最后设置触控高度。 */
     fun editorInput(context: Context, placeholder: String, value: String = "") = EditText(context).apply {
+        Flag.watch(this)
         isSingleLine = true
         textSize = FS_BODY
         typeface = weight(500)
@@ -392,6 +393,7 @@ object UiKit {
         }
         val icon = vectorIcon(context, R.drawable.ic_search, sizeDp = 18, colorRes = R.color.muted)
         val input = EditText(context).apply {
+            Flag.watch(this)
             hint = hintText
             textSize = FS_BODY
             typeface = weight(400)
