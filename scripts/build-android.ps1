@@ -54,7 +54,7 @@ if (-not (Test-Path "$out\build.ninja")) {
         '-DGGML_CPU_KLEIDIAI=ON',
         '-DGGML_CPU_ARM_ARCH=armv9.2-a+dotprod+i8mm+bf16+fp16+sve+sve2+sme+sme2') + $kleidiArgs)
 }
-Run cmake @('--build', $out, '-j', '2', '--target', 'transcribe-cli')
+Run cmake @('--build', $out, '--target', 'transcribe-cli')
 New-Item -ItemType Directory -Force $libs | Out-Null
 foreach ($n in $names) { Run "$llvm\llvm-strip.exe" @('-o', "$libs\$(Split-Path $n -Leaf)", "$out\$n") }
 

@@ -7,7 +7,6 @@
 识别、切段、去重叠、规范化、词典替换都走 Rust 生产函数（lib.rs 测试 golden_replay），这里不仿写。
 整理模式的云端输出不确定，所以只锁定发给云端的输入（忠实成品 + <terms>）。
 数据在 eval/corpus/golden/（不进 git）：wav/、dict/（词典快照）、list.txt、manifest.jsonl、expected.jsonl。
-重活：会编译 Rust 测试并启动识别模型，不要和别的重活同时跑。
 """
 from __future__ import annotations
 
@@ -53,13 +52,13 @@ def pick() -> list[dict]:
 
 
 def to_wav(src: Path, dst: Path) -> None:
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-threads", "2", "-i", str(src), "-ac", "1", "-ar", "16000",
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(src), "-ac", "1", "-ar", "16000",
                     "-sample_fmt", "s16", "-map_metadata", "-1", "-fflags", "+bitexact", str(dst)],
                    check=True, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def run_replay(out: Path, exe: Path) -> list[dict]:
-    env = dict(os.environ, CARGO_BUILD_JOBS="2", VALLEY_GOLDEN_LIST=str(GOLD / "list.txt"),
+    env = dict(os.environ, VALLEY_GOLDEN_LIST=str(GOLD / "list.txt"),
                VALLEY_GOLDEN_DICT=str(GOLD / "dict"), VALLEY_GOLDEN_OUT=str(out), VALLEY_REPLAY_EXE=str(exe))
     log = GOLD / "last-run.log"
     with log.open("w", encoding="utf-8") as f:

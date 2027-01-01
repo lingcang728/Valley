@@ -189,7 +189,6 @@ def main():
                 t0 = time.perf_counter()
                 out[style] = session.run(pcm, language="zh", timestamps="none", transcript_style=style).text.strip()
                 out[f"{style}_ms"] = round((time.perf_counter() - t0) * 1000)
-            time.sleep(0.05)  # 留一点喘息，不让显卡一直满载
             return out
 
         source = "speechio"

@@ -1,6 +1,6 @@
 """山谷 Valley 识别与整理评测（bench_ls200，200 条：长短各 100）。
 
-子命令（一次只跑一个重活，asr-bench 和 polish-bench 都是重活）：
+子命令：
   asr-bench    : 用正式版代码重跑 200 条识别（Rust 测试 golden_replay：切段、重叠、识别、文字处理都是生产函数）；
                  --model 换识别模型（写进临时数据目录的 config.json 的 asr_model）
   polish-bench : 把 asr-bench 记下的各段原文交给 `valley.exe --pipeline` 走整理（DeepSeek，生产 deep 档，
@@ -197,7 +197,7 @@ def cmd_asr_bench(
         (run / "config.json").write_text(json.dumps({"asr_model": str(model_path.resolve())}), encoding="utf-8")
     (run / "list.txt").write_text("\n".join(by_wav) + "\n", encoding="utf-8")
     out = run / "replay.jsonl"
-    env = dict(os.environ, CARGO_BUILD_JOBS="2", VALLEY_GOLDEN_LIST=str(run / "list.txt"), VALLEY_GOLDEN_DICT=str(run),
+    env = dict(os.environ, VALLEY_GOLDEN_LIST=str(run / "list.txt"), VALLEY_GOLDEN_DICT=str(run),
                VALLEY_GOLDEN_OUT=str(out), VALLEY_REPLAY_EXE=str(VALLEY_EXE))
     if cuts:
         env["VALLEY_GOLDEN_CUTS"] = cuts

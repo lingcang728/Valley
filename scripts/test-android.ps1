@@ -9,6 +9,6 @@ try {
         cargo test --manifest-path $c/Cargo.toml --lib
         if ($LASTEXITCODE) { throw "Android Rust tests failed" }
     }
-    & .\gradlew.bat testReleaseUnitTest --no-daemon --max-workers=2
+    & .\gradlew.bat testReleaseUnitTest --no-daemon
     if ($LASTEXITCODE) { throw "Android JVM tests failed" }
 } finally { Pop-Location }

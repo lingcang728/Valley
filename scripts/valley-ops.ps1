@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    山谷 Valley 运维与发版门禁脚本（PowerShell 5.1 兼容，严格串行，绝不并行重活）。
+    山谷 Valley 运维与发版门禁脚本（PowerShell 5.1 兼容）。
 .USAGE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\valley-ops.ps1 ship
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\valley-ops.ps1 audit-dict
@@ -23,14 +23,6 @@ $ReleaseDir = Join-Path $AppDir "release"
 $ReleaseExe = Join-Path $ReleaseDir "valley.exe"
 $DesktopLnk = Join-Path $env:USERPROFILE "Desktop\山谷 Valley.lnk"
 $PythonExe = "G:\python\python.exe"
-
-function Assert-NoHeavyJob {
-    $busy = Get-Process -Name "cargo","rustc","transcribe-cli" -ErrorAction SilentlyContinue
-    if ($busy) {
-        $names = ($busy | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ", "
-        throw "检测到重活进程仍在运行，禁止并行：$names"
-    }
-}
 
 function Invoke-Step {
     param([string]$Title, [scriptblock]$Body)
@@ -87,8 +79,6 @@ function Get-LnkTarget {
 }
 
 function Invoke-Ship {
-    Assert-NoHeavyJob
-
     Invoke-Step "1/6 Alight 组件库就绪与旧库清理校验" {
         if (Test-Path (Join-Path $AppDir "src\components\liquid-glass")) {
             throw "检测到已废弃的 liquid-glass 目录残留，请先清理。"
@@ -312,7 +302,6 @@ else:
 }
 
 function Invoke-Golden {
-    Assert-NoHeavyJob
     Invoke-Step "黄金回放验收 (eval/golden.py check)" {
         & $PythonExe -I (Join-Path $RepoRoot "eval\golden.py") check
     }

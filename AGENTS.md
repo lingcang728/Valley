@@ -32,7 +32,7 @@
 - 先读 `docs/decisions.md`（已定的决定）。里面的决定不许擅自推翻，要改先问用户。
 - 修 bug 追到让它发生的那一层，不在表面打补丁。例：快捷键改不了，根因是设置窗口在前台时键盘钩子收不到按键，修法是网页和钩子两路一起录（`app/src/lib/hotkey.ts`），而不是加长超时。
 - 删 > 改 > 加。新加的东西说清楚为什么不能删。
-- 验收要在用户真实入口上做：运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/valley-ops.ps1 ship` 串行过门禁、构建并拷贝到 `app/release/valley.exe`，核对 `cargo-target`、`app/release/valley.exe`、桌面快捷方式「山谷 Valley」三处 SHA-256 一致且实际进程已启动，不是只看 `pnpm dev`。浏览器预览里麦克风和全局热键都不可用，不能拿它证明录音或热键好了。
+- 验收要在用户真实入口上做：运行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/valley-ops.ps1 ship` 过门禁、构建并拷贝到 `app/release/valley.exe`，核对 `cargo-target`、`app/release/valley.exe`、桌面快捷方式「山谷 Valley」三处 SHA-256 一致且实际进程已启动，不是只看 `pnpm dev`。浏览器预览里麦克风和全局热键都不可用，不能拿它证明录音或热键好了。
 - 收尾分开写：已验证 / 推断 / 没验证。没测过的不要写成“已完成”。
 
 ## 4. 目录
@@ -53,10 +53,9 @@
 
 ## 5. 这台机器的限制
 
-- **一次只跑一件重活**：编译、模型推理、评测、视频处理不要并行。2026-12-10 叠加负载时机器直接断电过。
-- 不做视频全帧解码、不做硬字幕 OCR。看视频只抽单帧（CPU 软解，`-ss` 在 `-i` 前，`-frames:v 1`，`-threads 2`）。
 - 显存 8 GB：只常驻识别模型（约 1.7 GB），整理走云端。不要再往显卡上加本地润色模型。
 - 中文路径用 Python / Node 的文件接口读写，PowerShell 管道容易把中文弄乱。
+- （2027-01-01 已根治 8845H 高频 L3 ECC 断电并实测并发满载通过，旧的「一次只跑一件重活」与视频单帧/限核禁令已解除；唯一硬件铁律为保持关睿频、不切狂暴模式。）
 
 ## 6. 常用命令
 
@@ -66,10 +65,10 @@ pnpm dev                     # 网页预览 http://localhost:5178（没有麦克
 pnpm build                   # 类型检查 + 打包前端
 pnpm check                   # 词典分拣和别名替换的回归检查
 cd src-tauri && cargo test --release --lib -p valley -p valley-text -p valley-store   # Rust 单测（桌面核心、文字处理、共享存储三个包都要测）
-python -I ../../eval/golden.py check   # 黄金回放：18 条忠实成品逐字比对（重活，会加载识别模型）
-powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 ship   # 串行门禁 + 出正式版 + 三处 SHA-256 核对 + 重启验证
+python -I ../../eval/golden.py check   # 黄金回放：18 条忠实成品逐字比对
+powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 ship   # 门禁 + 出正式版 + 三处 SHA-256 核对 + 重启验证
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 audit-dict   # 词典脏词体检
 powershell -NoProfile -ExecutionPolicy Bypass -File ../scripts/valley-ops.ps1 brief   # 近期双录与交付健康摘要
 python -I ../eval/long_ab.py report v7 v8   # 长口述整理的新旧对照（run / judge / report / blind，用法见文件头）
-python -I ../eval/run_eval.py --per-set 150    # 识别评测（重活，单独跑）
+python -I ../eval/run_eval.py --per-set 150    # 识别评测
 ```

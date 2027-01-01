@@ -51,7 +51,7 @@ def main() -> None:
     pnpm = shutil.which("pnpm")
     if not pnpm:
         raise FileNotFoundError("未找到 pnpm")
-    env = dict(os.environ, CARGO_BUILD_JOBS="2", RAYON_NUM_THREADS="2")
+    env = dict(os.environ)
     for step in ("check", "build"):
         subprocess.run([pnpm, step], cwd=APP, env=env, check=True)
     with tempfile.TemporaryDirectory(prefix="valley-perf-") as temp:
