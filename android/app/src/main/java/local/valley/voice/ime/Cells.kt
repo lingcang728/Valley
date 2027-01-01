@@ -5,6 +5,7 @@ import android.content.Context
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -21,6 +22,27 @@ class Cells(private val context: Context, private val rowDp: Int, private val sp
     /** 首选用品牌色。 */
     var lead = false
     var ink = R.color.ink
+
+    /** 长按一格。返回假就当没长按，松手照常算点。 */
+    var hold: ((Int) -> Boolean)? = null
+
+    /** 每格垫个底、挨近一点，看得出是能单独点的。[chosen] 是点中的那个。 */
+    var tiled = false
+    var chosen = -1
+        @SuppressLint("NotifyDataSetChanged")
+        set(v) {
+            if (field == v) return
+            field = v
+            notifyDataSetChanged()
+        }
+    private val gap = context.px(2)
+    private fun tile(on: Boolean) = android.graphics.drawable.InsetDrawable(
+        android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = context.px(9).toFloat()
+            // 底色用字色兑淡，玻璃底深浅都看得清。
+            setColor(context.getColor(if (on) R.color.accent_ink_soft else R.color.ink) and 0xFFFFFF or ((if (on) 0x40 else 0x16) shl 24))
+        }, gap, context.px(3), gap, context.px(3),
+    )
 
     class Cell(val label: TextView) : RecyclerView.ViewHolder(label)
 
@@ -58,6 +80,14 @@ class Cells(private val context: Context, private val rowDp: Int, private val sp
                 pick(i)
             }
         }
+        if (hold != null) cell.label.setOnLongClickListener(object : View.OnLongClickListener {
+            override fun onLongClick(v: View): Boolean {
+                val i = cell.bindingAdapterPosition
+                return (i >= 0 && hold?.invoke(i) == true).also { if (it) Feel.mark(v) }
+            }
+
+            override fun onLongClickUseDefaultHapticFeedback(v: View) = false
+        })
         // 按下就缩一点，松手弹回来，不等系统判完是不是滚动。
         if (rowDp > 0) cell.label.setOnTouchListener { v, e ->
             when (e.actionMasked) {
@@ -72,6 +102,11 @@ class Cells(private val context: Context, private val rowDp: Int, private val sp
     override fun onBindViewHolder(holder: Cell, position: Int) {
         holder.label.text = items[position]
         if (rowDp > 0) Parts.centre(holder.label)
-        holder.label.setTextColor(context.getColor(if (lead && position == 0) R.color.accent_ink_soft else ink))
+        if (tiled) {
+            holder.label.background = tile(position == chosen)
+            // 换底图会把内边距一起冲掉，得重新给；一个字的词也要够手指点。
+            holder.label.setPadding(context.px(14), 0, context.px(14), 0)
+        }
+        holder.label.setTextColor(context.getColor(if (lead && position == 0 || position == chosen) R.color.accent_ink_soft else ink))
     }
 }

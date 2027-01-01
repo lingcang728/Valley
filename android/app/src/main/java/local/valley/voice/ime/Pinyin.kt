@@ -15,6 +15,8 @@ class Composition(
     val pinyin: String = "",
     val readings: List<String> = emptyList(),
     val candidates: List<String> = emptyList(),
+    /** 首选是好几个词拼成的句子时，它的每个词；只有一个词就是空的。 */
+    val words: List<String> = emptyList(),
 ) {
     val active: Boolean get() = input.isNotEmpty()
 }
@@ -34,6 +36,12 @@ object Pinyin {
     private external fun nativeSelect(index: Int, learn: Boolean)
     private external fun nativeState(count: Int): ByteArray
     private external fun nativeMore(from: Int, count: Int): ByteArray
+    private external fun nativeLearned(word: ByteArray, forget: Boolean): Boolean
+    private external fun nativeLine(): ByteArray
+    private external fun nativeSwaps(word: Int): ByteArray
+    private external fun nativeSwap(word: Int, to: Int)
+    private external fun nativeEnglish(table: ByteArray)
+    private external fun nativeComplete(typed: String, count: Int): ByteArray
 
     /** 输入框要求别记的时候为假，选过的词就不留。 */
     @Volatile var learning = true
@@ -82,7 +90,10 @@ object Pinyin {
                 System.loadLibrary("valley_ime")
                 val home = File(app.filesDir, "pinyin").apply { mkdirs() }
                 nativeOpen(unpack(app, home).path, File(home, "learned.tsv").path).also { ok ->
-                    if (ok) nativeEmoji(faces(app).toByteArray())
+                    if (ok) {
+                        nativeEmoji(faces(app).toByteArray())
+                        nativeEnglish(app.assets.open("pinyin/english.tsv").use { it.readBytes() })
+                    }
                 }
             }.onFailure { Log.e(TAG, "pinyin start failed", it) }.getOrDefault(false)
             ready = ok
@@ -142,6 +153,7 @@ object Pinyin {
             pinyin = (fixed + " " + (cands.getOrNull(1).orEmpty())).trim(),
             readings = if (likely == null) readings else listOf(likely) + (readings - likely),
             candidates = cands.filterIndexed { i, _ -> i % 2 == 0 },
+            words = split(nativeLine()).takeIf { it.size > 1 }.orEmpty(),
         )
         tell(at, commit, now)
     }
@@ -172,8 +184,6 @@ object Pinyin {
 
     fun space(idle: () -> Unit) = whenComposing(idle) { nativeSelect(0, learning) }
 
-    fun separator(idle: () -> Unit) = whenComposing(idle) { if (!it.endsWith('\'')) nativeSet("$it'") }
-
     /** 把正在拼的首选上屏，再做 [then]，用于拼到一半直接点标点。 */
     fun flush(then: () -> Unit) {
         if (!ready || idle) return then()
@@ -196,7 +206,46 @@ object Pinyin {
         }
     }
 
-    fun select(index: Int) = op { nativeSelect(index, learning) }
+    /** 选第 [index] 个。[shown] 是屏幕上这排候选对应的输入码：手指落下那一刻又蹭到别的键的话，按用户看见的那排来选。 */
+    fun select(index: Int, shown: String) = op {
+        if (input() != shown) nativeSet(shown)
+        nativeSelect(index, learning)
+    }
+
+    /** 候选 [word] 是不是用户选过才记住的。长按那一刻要马上知道，直接在主线程问。 */
+    fun knows(word: String) = ready && nativeLearned(word.toByteArray(), false)
+
+    /** 忘掉候选 [word]，候选重排以后回 [done]。 */
+    fun forget(word: String, done: () -> Unit) {
+        val at = epoch
+        later(at) {
+            val ok = nativeLearned(word.toByteArray(), true)
+            publish(at)
+            if (ok) main.post { if (at == epoch) done() }
+        }
+    }
+
+    /** 首选里第 [word] 个词能换成哪些。 */
+    fun swaps(word: Int, got: (List<String>) -> Unit) {
+        val at = epoch
+        worker.post {
+            val list = split(nativeSwaps(word))
+            main.post { if (at == epoch) got(list) }
+        }
+    }
+
+    /** 换成 [swaps] 的第 [to] 个。[shown] 同 [select]：期间又按了别的键，就不换了。 */
+    fun swap(word: Int, to: Int, shown: String) = op { if (input() == shown) nativeSwap(word, to) }
+
+    /** 光标前正打着 [typed]，猜整个英文词。 */
+    fun complete(typed: String, got: (List<String>) -> Unit) {
+        if (!ready) return
+        val at = epoch
+        worker.post {
+            val list = split(nativeComplete(typed, 12))
+            main.post { if (at == epoch) got(list) }
+        }
+    }
 
     fun read(reading: String) = op {
         val s = split(nativeState(0))

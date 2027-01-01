@@ -29,7 +29,7 @@ class ToolBar(context: Context, private val prefs: ImePrefs, private val on: Hos
     var voiceX = 0f
         private set
 
-    /** 中间空着的那段，撤回键摆在这里。 */
+    /** 中间空着的那段，「松手删几个字」的提示摆在这里。 */
     lateinit var gap: Space
         private set
 

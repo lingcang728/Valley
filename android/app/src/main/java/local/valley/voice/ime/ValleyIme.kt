@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
-import android.icu.text.BreakIterator
 import android.graphics.RectF
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
@@ -173,8 +172,10 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         picking = null
         moved()
         spacious = false
+        filled = null
         Pinyin.reset()
         board?.compose(Composition())
+        board?.suggest(emptyList())
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
@@ -190,6 +191,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             reshade(true)
         }
         board?.layout(mode, enterLabel())
+        suggestSoon()
         shownAt = SystemClock.uptimeMillis()
         voice.shown(true)
         pending?.let(::offer)
@@ -207,6 +209,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         main.removeCallbacks(warm)
         main.removeCallbacks(reshade)
         main.removeCallbacks(report)
+        main.removeCallbacks(suggest)
     }
 
     override fun onWindowHidden() {
@@ -251,9 +254,68 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     }
 
     /** 直接上屏的字；正拼着就先把首选打出去。 */
-    override fun type(text: String) = Pinyin.flush { put(text) }
+    override fun type(text: String) = Pinyin.flush {
+        // 选完英文候选自动带了空格，接着打标点就把它收回来。
+        if (text[0] in ",.?!:;)'" && justFilled()) currentInputConnection?.deleteSurroundingText(1, 0)
+        filled = null
+        put(text)
+        suggestSoon()
+    }
 
-    override fun space() = Pinyin.space { put(" ") }
+    override fun space() = Pinyin.space {
+        // 已经自动带过空格，这一下就不再加。
+        val spaced = justFilled()
+        filled = null
+        if (!spaced) put(" ")
+        suggestSoon()
+    }
+
+    // ------------------------------------------------------------------ 英文候选
+
+    /** 正打到一半的英文词，候选是照它猜的。 */
+    private var typing = ""
+
+    /** 刚从候选里选的词，后面自动带了空格。 */
+    private var filled: String? = null
+
+    private fun justFilled() = filled?.let { currentInputConnection?.getTextBeforeCursor(it.length + 1, 0)?.toString() == "$it " } == true
+
+    /** 打字、删字、挪光标之后都来看一眼；连着来的并成一次。 */
+    private fun suggestSoon() {
+        main.removeCallbacks(suggest)
+        if (mode == Mode.QWERTY) main.postDelayed(suggest, 16) else board?.suggest(emptyList())
+    }
+
+    private val suggest = Runnable {
+        val quiet = (currentInputEditorInfo?.inputType ?: 0) and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0
+        typing = if (mode != Mode.QWERTY || !spacious || quiet || !isInputViewShown) "" else halfWord()
+        val at = typing
+        if (at.length < 2) board?.suggest(emptyList()) else Pinyin.complete(at) { if (at == typing && mode == Mode.QWERTY) board?.suggest(it) }
+    }
+
+    /** 光标前没打完的英文词；光标在词中间，或者是网址、邮箱的一截，就不算。 */
+    private fun halfWord(): String {
+        val ic = currentInputConnection ?: return ""
+        val before = ic.getTextBeforeCursor(32, 0)?.toString().orEmpty()
+        val word = before.takeLastWhile { it in LETTERS || it == '\'' || it == '-' }.trimStart('\'', '-')
+        if (word.length < 2 || before.dropLast(word.length).lastOrNull()?.let { it in "@./_\\" || it.isDigit() } == true) return ""
+        return if (ic.getTextAfterCursor(1, 0)?.firstOrNull()?.let { it in LETTERS } == true || !ic.getSelectedText(0).isNullOrEmpty()) "" else word
+    }
+
+    override fun word(text: String) {
+        val ic = currentInputConnection ?: return
+        val half = halfWord()
+        // 候选是照刚才那个词猜的，光标前已经不是它就不换。
+        if (half.isEmpty() || half != typing) return suggestSoon()
+        moved()
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(half.length, 0)
+        put("$text ", raw = true)
+        ic.endBatchEdit()
+        filled = text
+        typing = ""
+        board?.suggest(emptyList())
+    }
 
     // ------------------------------------------------------------------ 中英文之间的空格
 
@@ -288,6 +350,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     private fun put(text: String, raw: Boolean = false) {
         val ic = currentInputConnection ?: return
         if (text.isEmpty()) return
+        // 记着上一个字，说明光标就在刚打的字后面，不用再看。
+        if (last == null) stepOut(ic)
         val need = !raw && !refused && spacious && prefs.spacing && Spacing.matters(text[0]) &&
             (last ?: ic.getTextBeforeCursor(1, 0)?.lastOrNull())?.let { Spacing.between(it, text[0]) } == true
         val out = if (need) " $text" else text
@@ -301,7 +365,17 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             if (expected.size > 32) expected.removeFirst()
         }
     }
-    override fun separator() = Pinyin.separator { board?.symbols() }
+
+    /** 光标卡在微信表情那串字的中间时，先挪到表情后面，别把它拆散。 */
+    private fun stepOut(ic: InputConnection) {
+        val before = ic.getTextBeforeCursor(Glyphs.LONGEST, 0)?.toString() ?: return
+        if ('[' !in before) return
+        val (_, ahead) = Glyphs.inside(before, ic.getTextAfterCursor(Glyphs.LONGEST, 0)?.toString().orEmpty()) ?: return
+        val at = ic.getExtractedText(ExtractedTextRequest(), 0)?.takeIf { it.selectionStart == it.selectionEnd }?.let { it.startOffset + it.selectionEnd } ?: return
+        moved()
+        ic.setSelection(at + ahead, at + ahead)
+    }
+
     override fun delete() = Pinyin.backspace(::deleteText)
 
     override fun enter() {
@@ -316,6 +390,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     private fun deleteText() {
         val ic = currentInputConnection ?: return
+        filled = null
+        suggestSoon()
         val pair = padded
         moved()
         if (!ic.getSelectedText(0).isNullOrEmpty()) {
@@ -328,9 +404,14 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
             return
         }
+        // 卡在微信表情中间就整个删掉，不留半截。
+        Glyphs.inside(before, if ('[' in before.takeLast(Glyphs.LONGEST)) ic.getTextAfterCursor(Glyphs.LONGEST, 0)?.toString().orEmpty() else "")?.let { (back, ahead) ->
+            keep(before.takeLast(back), ic.getTextAfterCursor(ahead, 0)?.toString().orEmpty())
+            ic.deleteSurroundingText(back, ahead)
+            return
+        }
         // 一次删一个看得见的字，表情和组合字符不会只删半个。
-        val it = BreakIterator.getCharacterInstance().apply { setText(before) }
-        val from = it.preceding(before.length).let { at -> if (pair && at > 0 && before[at - 1] == ' ') at - 1 else at }
+        val from = Glyphs.cuts(before).let { it[it.size - 2] }.let { at -> if (pair && at > 0 && before[at - 1] == ' ') at - 1 else at }
         refused = before.substring(from) == " "
         // 接着上次往前删的，拼到一起，下划时一次全回来。
         val more = gone?.takeIf { before.takeLast(TAIL) == goneTail }
@@ -353,7 +434,6 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         if (back) {
             val (before, after) = gone ?: return false
             gone = null
-            board?.hideChip()
             moved()
             ic.beginBatchEdit()
             if (before.isNotEmpty()) ic.commitText(before, 1)
@@ -362,24 +442,19 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             ic.endBatchEdit()
             return true
         }
+        // 和普通删除一个方向：只删光标前面的，后面的留着（用户 2027-01-01 定）。
         val before = ic.getTextBeforeCursor(MOST, 0)?.toString().orEmpty()
-        val after = ic.getTextAfterCursor(MOST, 0)?.toString().orEmpty()
         val picked = ic.getSelectedText(0)?.toString().orEmpty()
         // 手指按下时已经删了一个字，也算在这一次里。
         val more = gone?.takeIf { before.takeLast(TAIL) == goneTail }
-        if ((before + picked + after).isEmpty() && more == null) return false
+        if ((before + picked).isEmpty() && more == null) return false
         moved()
         ic.beginBatchEdit()
         if (picked.isNotEmpty()) ic.commitText("", 1)
-        ic.deleteSurroundingText(before.length, after.length)
+        ic.deleteSurroundingText(before.length, 0)
         ic.endBatchEdit()
-        keep(before + picked + more?.first.orEmpty(), more?.second.orEmpty() + after)
-        undoable()
+        keep(before + picked + more?.first.orEmpty(), more?.second.orEmpty())
         return true
-    }
-
-    private fun undoable() {
-        if (gone == null) board?.hideChip() else board?.chip("撤回") { wipe(true) }
     }
 
     /** 正在用删除键往左选：[text] 是光标前的字，[end] 是光标在全文里的位置（应用不报就是 -1），[cuts] 是从光标往前每个字的边界。 */
@@ -395,9 +470,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             // 只看光标前两千字，滑一次够不着更远的；要全删有上滑。
             val text = ic.getTextBeforeCursor(2000, 0)?.toString() ?: return -1
             val end = ic.getExtractedText(ExtractedTextRequest(), 0)?.let { it.startOffset + it.selectionEnd } ?: -1
-            val it = BreakIterator.getCharacterInstance().apply { setText(text) }
-            val cuts = generateSequence(it.last()) { _ -> it.previous().takeIf { at -> at != BreakIterator.DONE } }.toList().toIntArray()
-            Picking(text, end, cuts).also { picking = it }
+            Picking(text, end, Glyphs.cuts(text).reversed().toIntArray()).also { picking = it }
         }
         val n = count.coerceAtMost(p.cuts.size - 1)
         if (n == p.count) return n
@@ -426,7 +499,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         ic.endBatchEdit()
         keep(p.text.substring(from) + more?.first.orEmpty(), more?.second.orEmpty())
         goneTail = p.text.substring(0, from).takeLast(TAIL)
-        undoable()
+        board?.hideChip()
     }
 
     override fun switchMode(next: Mode?) {
@@ -435,6 +508,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         mode = next ?: letters()
         if (next == Mode.NINE || next == Mode.QWERTY) prefs.english = next == Mode.QWERTY
         board?.layout(mode, enterLabel())
+        suggestSoon()
     }
 
     /** 正在用手指挪光标：[at] 是起点在全文里的位置（应用不报就是 -1），[back]、[ahead] 是往前往后每个字的边界离起点多远。 */
@@ -451,12 +525,9 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             val after = ic.getTextAfterCursor(2000, 0)?.toString().orEmpty()
             if (before.isEmpty() && after.isEmpty()) return null
             val at = ic.getExtractedText(ExtractedTextRequest(), 0)?.let { it.startOffset + it.selectionStart } ?: -1
-            val chars = BreakIterator.getCharacterInstance()
-            chars.setText(before)
-            val back = generateSequence(chars.last()) { _ -> chars.previous().takeIf { it != BreakIterator.DONE } }.map { before.length - it }.toList().toIntArray()
-            chars.setText(after)
-            val ahead = generateSequence(chars.first()) { _ -> chars.next().takeIf { it != BreakIterator.DONE } }.toList().toIntArray()
-            Moving(at, back, ahead).also { moving = it }
+            // 前后连起来断，光标卡在一串表情中间时两边才都出得去。
+            val cuts = Glyphs.cuts(before + after).map { it - before.length }
+            Moving(at, (listOf(0) + cuts.filter { it < 0 }.map { -it }.reversed()).toIntArray(), (listOf(0) + cuts.filter { it > 0 }).toIntArray()).also { moving = it }
         }
         val to = steps.coerceIn(-(m.back.size - 1), m.ahead.size - 1)
         if (to == m.now) return to
@@ -675,6 +746,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             moved()
             refused = keep
             if (start == end) cursor = start
+            suggestSoon()
         }
         main.removeCallbacks(report)
         if (voicedAt != 0L && SystemClock.elapsedRealtime() - voicedAt < WATCH_MS && here() == spokeAt) main.postDelayed(report, 900)
@@ -721,6 +793,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         /** 说完后这么久之内改的字都算在纠错。键盘是自己的，不用像读屏那样只看一分钟。 */
         const val WATCH_MS = 5 * 60_000L
         const val MOST = 20_000
+        val LETTERS = ('a'..'z') + ('A'..'Z')
         val LATIN = setOf(
             InputType.TYPE_TEXT_VARIATION_URI,
             InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,

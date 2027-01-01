@@ -90,6 +90,40 @@ impl Learned {
         }
     }
 
+    /// 选过几次，个人词库借来的那一份不算。
+    fn taught(&self, text: &str, key: &[u16]) -> f32 {
+        let node = key.iter().try_fold(0, |at, &s| self.child(at, s));
+        let all = node.and_then(|n| self.words(n).iter().find(|w| w.0 == text)).map_or(0.0, |w| w.1);
+        all - self.lent.iter().filter(|(t, k)| t == text && k == key).count() as f32
+    }
+
+    pub fn knows(&self, text: &str, key: &[u16]) -> bool {
+        self.taught(text, key) > 0.0
+    }
+
+    /// 忘掉一个词：流水里的记录也真的删掉，不是压一压。没写成就当没忘，免得重启又冒出来。
+    pub fn forget(&mut self, text: &str, key: &[u16], syllables: &[String]) -> bool {
+        let n = self.taught(text, key);
+        if n <= 0.0 {
+            return false;
+        }
+        if let Some(path) = &self.file {
+            let reading: Vec<&str> = key.iter().map(|&s| syllables[s as usize].as_str()).collect();
+            let head = format!("{text}\t{}\t", reading.join(" "));
+            let tmp = path.with_extension("tmp");
+            let done = std::fs::read_to_string(path).and_then(|all| {
+                let left: String = all.split_inclusive('\n').filter(|l| !l.starts_with(&head)).collect();
+                std::fs::write(&tmp, left)?;
+                std::fs::rename(&tmp, path)
+            });
+            if done.is_err() {
+                return false;
+            }
+        }
+        self.add(text, key, -n);
+        true
+    }
+
     pub fn child(&self, node: u32, syllable: u16) -> Option<u32> {
         self.nodes[node as usize].children.get(&syllable).copied()
     }

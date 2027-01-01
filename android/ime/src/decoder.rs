@@ -11,6 +11,8 @@ const SPAN: usize = 12;
 /// 简拼一个键能代表上百个音节，每个起点只留最有希望的这么多。
 const KEEP_FIRST: usize = 200;
 const KEEP_REST: usize = 32;
+/// 只用掉开头几个键的词，每种长度最多给几个。更偏的单独打，或者在句子里点那个词换。
+const HEADS: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Key {
@@ -66,6 +68,8 @@ struct Step {
 pub struct Part {
     pub text: String,
     pub reading: Vec<u16>,
+    /// 占了几个键。
+    pub keys: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -92,7 +96,7 @@ struct Final {
 
 #[derive(Default)]
 pub struct Decoder {
-    tune: Tune,
+    pub(crate) tune: Tune,
     keys: Vec<Key>,
     acts: Vec<Vec<Act>>,
     best: Vec<Option<Step>>,
@@ -145,6 +149,10 @@ impl Decoder {
 
     pub fn len(&self) -> usize {
         self.keys.len()
+    }
+
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
     }
 
     pub fn is_empty(&self) -> bool {
@@ -312,7 +320,7 @@ impl Decoder {
         let mut at = start as usize;
         while at > 0 {
             let Some(s) = self.best[at] else { break };
-            out.push(Part { text: b.text(s.word).to_string(), reading: self.reading(s.trail, None) });
+            out.push(Part { text: b.text(s.word).to_string(), reading: self.reading(s.trail, None), keys: at - s.start as usize });
             at = s.start as usize;
         }
         out.reverse();
@@ -344,7 +352,7 @@ impl Decoder {
         let mut out: Vec<Candidate> = Vec::new();
         let mut lines = lines.into_iter().filter(|l| l.0.is_finite()).map(|(s, f, w)| {
             let mut parts = self.path(f.start, b);
-            parts.push(Part { text: b.text(w).to_string(), reading: self.reading(f.trail, f.last) });
+            parts.push(Part { text: b.text(w).to_string(), reading: self.reading(f.trail, f.last), keys: n - f.start as usize });
             (s, parts)
         });
         let mut put = |parts: Vec<Part>, keys: usize, out: &mut Vec<Candidate>| {
@@ -364,7 +372,7 @@ impl Decoder {
                 said += put(parts, n, &mut out) as usize;
                 line = lines.next();
             }
-            put(vec![Part { text: b.text(w).to_string(), reading: self.reading(f.trail, f.last) }], n, &mut out);
+            put(vec![Part { text: b.text(w).to_string(), reading: self.reading(f.trail, f.last), keys: n }], n, &mut out);
         }
         while let Some((_, parts)) = line.take_if(|_| said < many) {
             head.get_or_insert_with(|| parts[0].clone());
@@ -372,7 +380,7 @@ impl Decoder {
             line = lines.next();
         }
 
-        // 打的都是全拼就不掺简拼的前缀，免得冒出一堆不相干的词。
+        // 整句的头一个词就是简拼，才给简拼的前缀；不然“哦脱离……”也会冒出“曼陀罗花”。
         let loose = self.best[n].is_none_or(|s| self.clipped(&s));
         for at in (1..n).rev() {
             let mut list: Vec<(f32, &Act, Word)> = Vec::new();
@@ -380,8 +388,8 @@ impl Decoder {
                 self.all(a.node, a.user, b, |s, w| list.push((s + self.tune.initial * a.initials as f32, a, w)));
             }
             list.sort_by(|a, b| b.0.total_cmp(&a.0));
-            for (_, a, w) in list {
-                put(vec![Part { text: b.text(w).to_string(), reading: self.reading(a.trail, None) }], at, &mut out);
+            for (_, a, w) in list.into_iter().take(HEADS) {
+                put(vec![Part { text: b.text(w).to_string(), reading: self.reading(a.trail, None), keys: at }], at, &mut out);
             }
         }
         // 整句的头一个词提到前缀的最前面：整句不对时，多半先选它。
@@ -394,16 +402,13 @@ impl Decoder {
         out
     }
 
-    /// 最好的整句里有没有只打声母的。
+    /// 最好的整句里，头一个词是不是只打了声母。
     fn clipped(&self, s: &Step) -> bool {
-        let mut at = Some(*s);
-        while let Some(s) = at {
-            if self.acts.iter().flatten().any(|a| a.trail == s.trail && a.initials > 0) {
-                return true;
-            }
-            at = self.best[s.start as usize];
+        let mut s = *s;
+        while let Some(up) = (s.start > 0).then(|| self.best[s.start as usize]).flatten() {
+            s = up;
         }
-        false
+        self.acts.iter().flatten().any(|a| a.trail == s.trail && a.initials > 0)
     }
 
     fn all(&self, node: u32, user: u32, b: &Books, mut f: impl FnMut(f32, Word)) {

@@ -18,7 +18,7 @@ object Layouts {
 
     fun nine(enter: String, composing: Boolean) =
         listOf("ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ").mapIndexed { i, s -> pad("${i + 2}", i + 1, s, "${i + 2}", instant = true) } + listOf(
-            pad(SEP, 0, if (composing) "分词" else "，。？", if (composing) "选音" else ""),
+            pad(SEP, 0, "，。？", if (composing) "选音" else ""),
             delete(RIGHT, 0f, SIDE),
             if (composing) Key("clear", RIGHT, 1f, SIDE, label = "重输", tone = FN, instant = true) else Key("emoji", RIGHT, 1f, SIDE, icon = R.drawable.ic_smile, tone = FN),
             Key("numbers", 0f, 3f, SMALL, label = "123", tone = FN),
@@ -51,15 +51,24 @@ object Layouts {
         )
     }
 
-    fun numbers(enter: String) = (1..9).map { pad("$it", it - 1, "$it", instant = true) } + listOf(
+    /** 左边一列是跟数字一起用的运算符（用户 2027-01-01 要的），角上的 × ÷ 按住或上滑出。 */
+    fun numbers(enter: String) = (1..9).map { digit("$it", (it - 1) % 3, (it - 1) / 3) } + listOf(
+        sign("+", 0),
+        sign("-", 1),
+        sign("*", 2, "×"),
+        sign("/", 3, "÷"),
         delete(RIGHT, 0f, SIDE),
         Key(DOT, RIGHT, 1f, SIDE, label = ".", tone = FN),
         Key("symbols", RIGHT, 2f, SIDE, label = "符号", tone = FN, instant = true),
-        Key("back", 0f, 3f, COL, label = "返回", tone = FN, instant = true),
-        Key("0", COL, 3f, COL, label = "0", instant = true),
-        Key(KeyPad.SPACE, COL * 2, 3f, COL, label = "空格"),
+        Key("back", SMALL, 3f, DIGIT, label = "返回", tone = FN, instant = true),
+        digit("0", 1, 3),
+        Key(KeyPad.SPACE, SMALL + DIGIT * 2, 3f, DIGIT, label = "空格"),
         enter(RIGHT, 3f, SIDE, 1f, enter),
     )
+
+    private const val DIGIT = (RIGHT - SMALL) / 3
+    private fun digit(s: String, x: Int, y: Int) = Key(s, SMALL + DIGIT * x, y.toFloat(), DIGIT, label = s, instant = true)
+    private fun sign(s: String, y: Int, more: String = "") = Key(s, 0f, y.toFloat(), SMALL, label = s, sub = more, long = more, tone = FN, instant = true)
 
     private fun delete(x: Float, y: Float, w: Float) = Key(KeyPad.DELETE, x, y, w, icon = R.drawable.ic_backspace, tone = FN)
 

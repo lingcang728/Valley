@@ -59,7 +59,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         /** 按着的手指被系统收走了，不是用户松的手。 */
         fun lost(k: Key)
 
-        /** 在删除键上往上划是全删，往下划（[back]）是把刚删的放回来。返回有没有真动到字。 */
+        /** 在删除键上往上划是删光光标前面的，往下划（[back]）是把刚删的放回来。返回有没有真动到字。 */
         fun wipe(back: Boolean): Boolean
 
         /** 从删除键往左滑：选中光标前 [count] 个字，返回真正选中几个，-1 表示现在不能选。 */
@@ -70,6 +70,9 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
 
         /** 现在没在拼。只有这时按下的键才能滑光标，免得打乱正在打的词。 */
         fun resting(): Boolean
+
+        /** 拼着字停下来了，多半在看候选：这时键要抬手才算，袖子、手掌蹭一下不算。 */
+        fun choosing(): Boolean
 
         /** 按下时已经打出去的那一下收回来：手指是要滑，不是要打字。 */
         fun retract(k: Key)
@@ -170,6 +173,13 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
     private class Touch(var key: Key, val x: Float, val y: Float) {
         var done = false
         var held = false
+
+        /** 按下那一刻就已经打出去了。 */
+        var typed = false
+
+        /** 正在看候选时按的：抬手才算。[at] 是按下的时刻。 */
+        var careful = false
+        var at = 0L
         var slid = 0
         var sliding = false
 
@@ -362,7 +372,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         val items = on.fan(t.key)
         if (items.isEmpty()) return false
         timer.removeCallbacksAndMessages(null)
-        if (t.key.instant) on.retract(t.key)
+        if (t.typed) on.retract(t.key)
         val letters = if (t.key.id.length == 1 && t.key.id[0].isDigit()) t.key.label.length else 0
         t.done = true
         t.fan = Fan(t.key, items, letters, if (letters > 0) letters * 2 else if (t.key.id == Layouts.SEP) 0 else -1).also { fan = it }
@@ -439,8 +449,12 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                if (e.getToolType(i) == TOOL_PALM) return true
+                // 看候选时几乎同时碰到两处，是手掌或袖子，不是手指在打字。
+                val brushed = touches.values.filter { it.careful && !it.done && e.eventTime - it.at < TOGETHER_MS }
+                brushed.forEach { it.done = true }
                 touches.values.toList().forEach(::commit)
-                hit(e.getX(i), e.getY(i))?.let { press(e.getPointerId(i), Touch(it, e.getX(i), e.getY(i))) }
+                if (brushed.isEmpty()) hit(e.getX(i), e.getY(i))?.let { press(e.getPointerId(i), Touch(it, e.getX(i), e.getY(i))) }
             }
             MotionEvent.ACTION_MOVE -> for (p in 0 until e.pointerCount) {
                 touches[e.getPointerId(p)]?.let { move(it, e.getX(p), e.getY(p), e.eventTime) }
@@ -453,7 +467,9 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
                     fading[it.key.id] = it to SystemClock.uptimeMillis()
                     calm(it)
                     val f = it.fan
-                    if (f != null) {
+                    if (e.flags and MotionEvent.FLAG_CANCELED != 0) revoke(it)
+                    else if (it.careful && !it.done && e.eventTime - it.at < GRAZE_MS) it.done = true
+                    else if (f != null) {
                         // 手指没挪开原来的键就松了：留着这一层，改成点选。
                         if (f.pick < 0 && hit(e.getX(i), e.getY(i))?.id == it.key.id) f.stuck = true else settle(f)
                     }
@@ -465,7 +481,11 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
                     if (lone) Feel.release()
                 }
             }
-            MotionEvent.ACTION_CANCEL -> releaseAll()
+            MotionEvent.ACTION_CANCEL -> {
+                // 系统认出是手掌，或者手势被它收走了：按下时打出去的那个字也要收回来。
+                touches.values.toList().forEach(::revoke)
+                releaseAll()
+            }
         }
         if (e.actionMasked != MotionEvent.ACTION_MOVE) invalidate()
         return true
@@ -476,6 +496,14 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         val dx = x - t.x
         val dy = y - t.y
         t.fan?.let { return aim(it, x, y, dx, dy) }
+        if (t.careful) {
+            // 蹭着滑过去的不算；看候选时也没有上滑、左右滑要认。
+            if (!t.done && maxOf(abs(dx), abs(dy)) > context.px(STRAY)) {
+                t.done = true
+                timer.removeCallbacksAndMessages(null)
+            }
+            return
+        }
         if (t.key.id == DELETE) {
             if (t.picking) return pick(t, dx)
             if (!t.sliding && -dx > context.px(START) && -dx > abs(dy) && on.pick(0) == 0) {
@@ -520,7 +548,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             // 起步要滑过半个多键：太灵敏的话，快打时手一歪光标就跑了。
             if (!along || abs(dx) < context.px(FAR) * ease || !t.fresh || on.slide(0) == null) return
             timer.removeCallbacksAndMessages(null)
-            if (t.key.instant) on.retract(t.key)
+            if (t.typed) on.retract(t.key)
             t.sliding = true
             t.done = true
             t.lastX = x
@@ -559,6 +587,8 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         val k = t.key
         val now = SystemClock.uptimeMillis()
         t.hasty = now - pressedAt < 260
+        t.at = now
+        t.careful = k.id != DELETE && now - pressedAt > PAUSE_MS && on.choosing()
         pressedAt = now
         if (k.tone == Key.Tone.LETTER) Feel.letter(this) else Feel.function(this)
         touches[id] = t
@@ -580,8 +610,10 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             }, 380)
             return
         }
-        if (k.instant) {
+        if (k.instant && !t.careful) {
             t.done = true
+            t.typed = true
+            latest = t
             on.tap(k)
         }
         if (k.id == SPACE) timer.postDelayed({
@@ -591,7 +623,7 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
             }
         }, 80)
         timer.postDelayed({
-            if ((!t.done || k.instant && k.id != SPACE) && touches[id] === t && !open(t) && on.long(t.key)) {
+            if ((!t.done || t.typed && k.id != SPACE) && touches[id] === t && !open(t) && on.long(t.key)) {
                 t.done = true
                 t.held = true
                 t.primed = false
@@ -604,6 +636,16 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         if (!t.primed) return
         t.primed = false
         on.prime(false)
+    }
+
+    /** 最近一次按下就打出去的；只有它还能收回，再往前的后面已经接了别的字。 */
+    private var latest: Touch? = null
+
+    /** 这一下不算数。 */
+    private fun revoke(t: Touch) {
+        t.done = true
+        if (t.typed && t === latest && t.key.tone == Key.Tone.LETTER && !t.sliding && !t.held && t.fan == null) on.retract(t.key)
+        latest = null
     }
 
     private fun commit(t: Touch) {
@@ -620,6 +662,16 @@ class KeyPad(context: Context, private val columns: Float, private val on: Host)
         const val RADIUS = 13
         private const val START = 18
         private const val FAR = 26
+
+        /** 拼着字这么久没按键，就当在看候选。 */
+        private const val PAUSE_MS = 450L
+        /** 看候选时，比这还短的一碰、挪了这么多 dp 的一蹭都不算按键；这么近的两下算同一次碰到。 */
+        private const val GRAZE_MS = 25L
+        private const val STRAY = 20
+        private const val TOGETHER_MS = 40L
+
+        /** `MotionEvent.TOOL_TYPE_PALM`，没有公开的名字。 */
+        private const val TOOL_PALM = 5
 
         /** 滑光标：多少 dp 一个字，和慢、快两档的速度（dp/毫秒）。 */
         private const val CELL = 16f

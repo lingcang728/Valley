@@ -42,10 +42,46 @@ extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeSelect(_: JNIEnv, _:
     with((), |s| s.select(index as usize, learn != 0));
 }
 
+/// 候选里的这个词是不是学来的；[forget] 为真就顺手忘掉，返回忘成没有。
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeLearned(env: JNIEnv, _: JClass, word: jni::objects::JByteArray, forget: jboolean) -> jboolean {
+    let word = String::from_utf8_lossy(&env.convert_byte_array(&word).unwrap_or_default()).into_owned();
+    with(false, |s| if forget != 0 { s.forget(&word) } else { s.knows(&word) }) as jboolean
+}
+
 #[no_mangle]
 extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeEmoji(env: JNIEnv, _: JClass, table: jni::objects::JByteArray) {
     let table = env.convert_byte_array(&table).unwrap_or_default();
     with((), |s| s.set_emoji(&String::from_utf8_lossy(&table)));
+}
+
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeEnglish(env: JNIEnv, _: JClass, table: jni::objects::JByteArray) {
+    let table = env.convert_byte_array(&table).unwrap_or_default();
+    with((), |s| s.english.load(&String::from_utf8_lossy(&table)));
+}
+
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeComplete(mut env: JNIEnv, _: JClass, typed: JString, count: jint) -> jbyteArray {
+    let typed: String = env.get_string(&typed).map(Into::into).unwrap_or_default();
+    pack(&env, with(Vec::new(), |s| s.english.complete(&typed, count as usize)))
+}
+
+/// 首选那句由哪些词拼成。
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeLine(env: JNIEnv, _: JClass) -> jbyteArray {
+    pack(&env, with(Vec::new(), |s| s.line().iter().map(|p| p.text.clone()).collect()))
+}
+
+/// 首选里第 [i] 个词能换成什么。
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeSwaps(env: JNIEnv, _: JClass, i: jint) -> jbyteArray {
+    pack(&env, with(Vec::new(), |s| s.swaps(i as usize).iter().map(|w| w.text()).collect()))
+}
+
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeSwap(_: JNIEnv, _: JClass, i: jint, j: jint) {
+    with((), |s| s.swap(i as usize, j as usize));
 }
 
 /// 个人词库里的词，用换行隔开。

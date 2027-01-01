@@ -33,10 +33,9 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         fun digit(d: Char)
         fun type(text: String)
         fun space()
-        fun separator()
         fun delete()
 
-        /** 全部删掉；[back] 是把刚删的放回来。 */
+        /** 光标前面的全删掉；[back] 是把刚删的放回来。 */
         fun wipe(back: Boolean): Boolean
         fun pick(count: Int): Int
         fun picked(cut: Boolean)
@@ -53,12 +52,22 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         fun paste()
         fun hide()
         fun copy(text: String)
+
+        /** 选了一个英文候选，换掉光标前打到一半的词。 */
+        fun word(text: String)
         fun edit(e: Sheet.Edit, selecting: Boolean)
     }
 
     private var mode = ValleyIme.Mode.NINE
     private var enter = "换行"
     private var now = Composition()
+
+    /** 正在换首选里的第几个词，-1 是没在换；[swaps] 是能换成的。 */
+    private var fixing = -1
+    private var swaps: List<String> = emptyList()
+
+    /** 英文 26 键正打着的词能补成哪些；字已经在输入框里，不点就什么都不变。 */
+    private var hints: List<String> = emptyList()
 
     /** 0 小写，1 下一个字母大写，2 锁定大写。 */
     private var shift = 0
@@ -72,14 +81,22 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         isSingleLine = true
         ellipsize = TextUtils.TruncateAt.START
     }
-    private val strip = Cells(context, 0) { Pinyin.select(it) }.apply { lead = true }
+    private val strip = Cells(context, 0) { i -> if (now.active) Pinyin.select(i, now.input) else hints.getOrNull(i)?.let(on::word) }.apply {
+        lead = true
+        hold = ::forget
+    }
     private val stripView = RecyclerView(context).apply {
         layoutManager = LinearLayoutManager(context, RecyclerView.HORIZONTAL, false)
         adapter = strip
         itemAnimator = null
+        // 点的时候手指难免带一点横移，别当成要滑动，不然这一下就没选上。
+        setScrollingTouchSlop(RecyclerView.TOUCH_SLOP_PAGING)
         overScrollMode = OVER_SCROLL_NEVER
     }
-    private val grid = Cells(context, 48) { Pinyin.select(it) }.apply { lead = true }
+    private val grid = Cells(context, 48) { if (fixing >= 0) Pinyin.swap(fixing, it, now.input) else Pinyin.select(it, now.input) }.apply {
+        lead = true
+        hold = { i -> fixing < 0 && forget(i) }
+    }
     /** 每个词占几份（一行六份）：按长短分，排不满的那行由最后一个词撑满，棋盘线才是齐的。 */
     private var spans = IntArray(0)
     private fun spread(items: List<String>) {
@@ -107,6 +124,20 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         itemAnimator = null
         overScrollMode = OVER_SCROLL_NEVER
     }
+
+    /** 展开后最上面一行：首选那句拆成词，点哪个就只换哪个。候选条上不拆，点一下就是整句上屏。 */
+    private val words: Cells = Cells(context, 0) { i -> fix(if (fixing == i) -1 else i) }.apply { tiled = true }
+    private val wordView = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        addView(UiKit.label(context, "换词", UiKit.FS_META, R.color.muted).apply { setPadding(context.px(14), 0, context.px(6), 0) })
+        addView(RecyclerView(context).apply {
+            layoutManager = LinearLayoutManager(context, RecyclerView.HORIZONTAL, false)
+            adapter = words
+            itemAnimator = null
+            setScrollingTouchSlop(RecyclerView.TOUCH_SLOP_PAGING)
+            overScrollMode = OVER_SCROLL_NEVER
+        }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+    }
     private val sounds: Cells = Cells(context, 0, 17f) { i -> sounds().getOrNull(i)?.let(Pinyin::read) }.apply { ink = R.color.accent_ink_soft }
     private fun sounds() = now.readings
     private val soundView = RecyclerView(context).apply {
@@ -123,6 +154,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         addView(LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             foreground = Lines.frame(context)
+            addView(wordView, LinearLayout.LayoutParams(MATCH_PARENT, context.px(48)))
             addView(gridView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(soundView, LinearLayout.LayoutParams(MATCH_PARENT, context.px(46)))
         }, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
@@ -175,7 +207,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     }
     private val hideNotice = Runnable { hideNotice() }
 
-    /** 刚删完的「撤回」，和往左选字时的「松手删几个字」：一颗小按钮，摆在工具栏中间空着的地方，别的图标不动。 */
+    /** 往左选字时的「松手删几个字」：一小块提示，摆在工具栏中间空着的地方，别的图标不动。 */
     private val chip = UiKit.numLabel(context, "", 15f, R.color.ink).apply {
         gravity = Gravity.CENTER
         isSingleLine = true
@@ -183,19 +215,11 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         background = Parts.ground(context, 20)
         visibility = GONE
     }
-    private val hideChip = Runnable { hideChip() }
 
-    fun chip(text: String, run: (() -> Unit)? = null) {
-        removeCallbacks(hideChip)
+    fun chip(text: String) {
         hideNotice()
         val fresh = chip.visibility != VISIBLE
         chip.text = text
-        chip.isClickable = run != null
-        chip.setOnClickListener(if (run == null) null else OnClickListener {
-            Feel.function(it)
-            hideChip()
-            run()
-        })
         chip.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.makeMeasureSpec(context.px(38), MeasureSpec.EXACTLY))
         // 空的地方放得下就待在那儿；工具摆得多、放不下，就让工具先淡掉。
         val gap = tools.gap
@@ -210,13 +234,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             chip.scaleY = 0.8f
         }
         chip.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).setInterpolator(Parts.SPRING).withEndAction(null).start()
-        if (run != null) postDelayed(hideChip, 4000)
     }
 
     fun hideChip() {
-        removeCallbacks(hideChip)
         if (chip.visibility != VISIBLE) return
-        chip.isClickable = false
         tools.animate().alpha(1f).setDuration(160).start()
         chip.animate().cancel()
         chip.animate().alpha(0f).scaleX(0.85f).scaleY(0.85f).setDuration(130).setInterpolator(Parts.LEAVE).withEndAction { chip.visibility = GONE }.start()
@@ -340,22 +361,79 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     fun compose(next: Composition) {
         val turned = next.active != now.active
         now = next
-        pinyin.text = next.pinyin
-        strip.set(next.candidates)
-        stripView.scrollToPosition(0)
+        if (next.active) hints = emptyList()
+        val fixed = fixing >= 0
+        fixing = -1
+        swaps = emptyList()
+        fillStrip()
+        if (fixed) expand(false)
         if (moreView.visibility == VISIBLE) {
             if (next.active) fillGrid() else expand(false)
         }
-        candidates.visibility = if (next.active) VISIBLE else INVISIBLE
-        tools.visibility = if (next.active) INVISIBLE else VISIBLE
         if (next.active) {
             hideNotice()
             hideChip()
         }
+        showBar()
         if (mode == ValleyIme.Mode.NINE) {
             // 键面只在开始拼、拼完时变，打字途中不重建。
             if (turned || nine.keys.isEmpty()) render()
         }
+    }
+
+    fun suggest(words: List<String>) {
+        if (now.active || words == hints) return
+        hints = words
+        fillStrip()
+        if (words.isNotEmpty()) hideChip()
+        showBar()
+    }
+
+    /** 长按候选：选错过、记住了的词让它忘掉。没学过的词不管，松手照常上屏。 */
+    private fun forget(i: Int): Boolean {
+        val word = now.candidates.getOrNull(i) ?: return false
+        if (!now.active || !Pinyin.knows(word)) return false
+        Pinyin.forget(word) {
+            val told = "已忘掉「$word」"
+            pinyin.text = told
+            postDelayed({ if (pinyin.text == told) pinyin.text = now.pinyin }, 1600)
+        }
+        return true
+    }
+
+    /** 整句多半只错一个词：展开后点哪个，格子里就是它的替换词，别的词不动；换完收起，整句等着上屏。 */
+    private fun fix(word: Int) {
+        if (word < 0) {
+            fixing = -1
+            swaps = emptyList()
+            return fillGrid()
+        }
+        val at = now
+        Pinyin.swaps(word) { got ->
+            if (at !== now || got.isEmpty() || moreView.visibility != VISIBLE) return@swaps
+            fixing = word
+            swaps = got
+            fillGrid()
+        }
+    }
+
+    private fun fillStrip() {
+        pinyin.text = now.pinyin
+        // 英文没有拼音，这一行收掉，候选在整条里上下居中。
+        pinyin.visibility = if (now.active) VISIBLE else GONE
+        // 空格不会替用户选英文候选，所以也不把头一个标成首选。
+        strip.lead = now.active
+        strip.set(if (now.active) now.candidates else hints)
+        stripView.scrollToPosition(0)
+        expand.visibility = if (now.active) VISIBLE else GONE
+    }
+
+    /** 顶上那条：提示最先，其次候选，都没有才是工具栏。 */
+    private fun showBar() {
+        val words = now.active || hints.isNotEmpty()
+        val told = notice.visibility == VISIBLE
+        candidates.visibility = if (words && !told) VISIBLE else INVISIBLE
+        tools.visibility = if (words || told) INVISIBLE else VISIBLE
     }
 
     private fun render() {
@@ -377,6 +455,8 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     }
 
     private fun expand(on: Boolean) {
+        fixing = -1
+        swaps = emptyList()
         if (on) fillGrid()
         moreView.visibility = if (on) VISIBLE else GONE
         // 展开后首行就是这些词，上面那条不用再摆一遍。
@@ -386,6 +466,16 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     }
 
     private fun fillGrid() {
+        words.set(now.words)
+        words.chosen = fixing
+        wordView.visibility = if (now.words.isEmpty()) GONE else VISIBLE
+        if (fixing >= 0) {
+            spread(swaps)
+            grid.set(swaps)
+            gridView.scrollToPosition(0)
+            soundView.visibility = GONE
+            return
+        }
         spread(now.candidates)
         grid.set(now.candidates)
         gridView.scrollToPosition(0)
@@ -436,7 +526,21 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             Feel.function(this)
             return true
         }
-        return super.dispatchTouchEvent(e)
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) nudge = aimed(e.y)
+        if (nudge == 0f) return super.dispatchTouchEvent(e)
+        e.offsetLocation(0f, nudge)
+        return super.dispatchTouchEvent(e).also { e.offsetLocation(0f, -nudge) }
+    }
+
+    /** 这次触摸要挪多少才落在候选上。 */
+    private var nudge = 0f
+
+    /** 候选只有 38dp 高，点偏一点就成了按下面的 ABC，多出一个字母。上面的拼音行、下面和按键之间的缝都算点候选。 */
+    private fun aimed(y: Float): Float {
+        if (candidates.visibility != VISIBLE || strips.visibility != VISIBLE || holder.visibility == VISIBLE || capsule.visibility == VISIBLE || sizer != null) return 0f
+        val top = bar.top + strips.top
+        val end = bar.top + strips.bottom
+        return if (y >= bar.top && y < top || y >= end && y < end + context.px(12)) (top + end) / 2f - y else 0f
     }
 
     private fun closeSheet() {
@@ -521,8 +625,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             run?.invoke()
         }
         notice.visibility = VISIBLE
-        tools.visibility = INVISIBLE
-        candidates.visibility = INVISIBLE
+        showBar()
         if (!keep) postDelayed(hideNotice, 2600)
     }
 
@@ -530,8 +633,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         removeCallbacks(hideNotice)
         if (notice.visibility == GONE) return
         notice.visibility = GONE
-        candidates.visibility = if (now.active) VISIBLE else INVISIBLE
-        tools.visibility = if (now.active) INVISIBLE else VISIBLE
+        showBar()
     }
 
     // ------------------------------------------------------------------ 按键
@@ -546,7 +648,8 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             "numbers" -> on.switchMode(ValleyIme.Mode.NUMBERS)
             "back" -> on.switchMode(null)
             "language" -> flip()
-            Layouts.SEP -> if (now.active) on.separator() else on.type(Layouts.PUNCTUATION[0])
+            // 正拼着就先把首选打出去，再跟上逗号。
+            Layouts.SEP -> on.type(Layouts.PUNCTUATION[0])
             "clear" -> Pinyin.clear()
             "shift" -> {
                 val t = SystemClock.uptimeMillis()
@@ -573,7 +676,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         }
         if (k.long.isEmpty()) return false
         // 按下时已经当拼音记了一下，先撤掉。
-        if (k.instant && (Pinyin.ready || mode == ValleyIme.Mode.QWERTY)) on.delete()
+        if (k.instant && (Pinyin.ready || mode != ValleyIme.Mode.NINE)) on.delete()
         on.type(k.long)
         return true
     }
@@ -613,6 +716,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     }
 
     override fun resting() = !now.active
+    override fun choosing() = now.active
     override fun retract(k: Key) = if (mode != ValleyIme.Mode.NINE || Pinyin.ready) on.delete() else Unit
     override fun slide(steps: Int): Int? = on.moveCursor(steps)
     override fun slid() = on.cursorDone()
@@ -739,15 +843,14 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     override fun cancel() = on.cancelVoice()
     override fun mood(glow: Float, level: Float, color: Int, flood: Float) = ground.mood(glow, level, color, flood)
 
-    fun symbols() = openSheet(symbols)
-
     private var loading = false
     private fun moreIfNeeded(v: RecyclerView, words: Cells) {
         val last = (v.layoutManager as LinearLayoutManager).findLastVisibleItemPosition()
-        if (loading || !now.active || last < words.items.size - 12 || words.items.size % Pinyin.PAGE != 0) return
-        loading = true
+        if (loading || !now.active || fixing >= 0 && words === grid || last < words.items.size - 12) return
         val from = words.items.size
+        if (from % Pinyin.PAGE != 0) return
         val at = now
+        loading = true
         Pinyin.more(from) { got ->
             loading = false
             if (at === now && words.items.size == from) {

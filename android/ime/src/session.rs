@@ -1,6 +1,7 @@
 //! 一次正在进行的拼写：输入码、已经选定的前半截、候选。
 
 use crate::decoder::{Books, Candidate, Decoder, Key, Part, Tune};
+use crate::english::English;
 use crate::learned::Learned;
 use crate::lexicon::Lexicon;
 use std::collections::HashMap;
@@ -15,13 +16,33 @@ pub struct Session {
     /// 已经选了字的前半截，和各自占的输入码长度。
     fixed: Vec<(Vec<Part>, usize)>,
     candidates: Vec<Candidate>,
+    /// 用户在首选那句里换过词：换到第几个词为止是定了的。
+    pinned: usize,
     commit: String,
     /// 词 → 对应的表情。
     emoji: HashMap<String, Vec<String>>,
+    pub english: English,
 }
 
 /// 选过的词连起来不超过这么多音节，就当一个新词记住。
 const PHRASE: usize = 6;
+
+/// 首选里某一段词的换法：第 [from] 到 [to] 个词换成 [parts]。
+pub struct Swap {
+    pub from: usize,
+    pub to: usize,
+    pub parts: Vec<Part>,
+}
+
+impl Swap {
+    pub fn text(&self) -> String {
+        self.parts.iter().map(|p| p.text.as_str()).collect()
+    }
+}
+
+/// 换词时，左右各给几个连邻居一起重切的；前面先放几个不动邻居的。
+const NEAR: usize = 2;
+const SAME: usize = 5;
 
 /// 一次最多带出几个表情。
 const EMOJI: usize = 2;
@@ -37,8 +58,10 @@ impl Session {
             input: String::new(),
             fixed: Vec::new(),
             candidates: Vec::new(),
+            pinned: 0,
             commit: String::new(),
             emoji: HashMap::new(),
+            english: English::default(),
         }
     }
 
@@ -53,6 +76,7 @@ impl Session {
 
     /// 个人词库里的词：配上读音，打字时也能直接出来。正在拼的不受影响，下一键起生效。
     pub fn lend(&mut self, words: &[&str]) {
+        self.english.lend(words);
         let keys = self.lex.read(words);
         self.user.lend(words.iter().zip(keys).filter_map(|(w, k)| Some((w.to_string(), k?))).collect());
         let input = std::mem::take(&mut self.input);
@@ -89,10 +113,88 @@ impl Session {
         self.input.clear();
         self.fixed.clear();
         self.candidates.clear();
+        self.pinned = 0;
         self.dec.reset();
     }
 
+    /// 首选那一句由哪些词拼成。
+    pub fn line(&self) -> &[Part] {
+        self.candidates.first().filter(|c| c.keys == self.dec.len()).map_or(&[], |c| &c.parts)
+    }
+
+    /// 首选里第 [i] 个词能换成什么：先是同样这几个键的别的词，中间插几个和左右邻居连起来重切的（切错了位置时用）。
+    pub fn swaps(&self, i: usize) -> Vec<Swap> {
+        let line = self.line();
+        let mut out: Vec<Swap> = Vec::new();
+        if i >= line.len() {
+            return out;
+        }
+        let books = Books { lex: &self.lex, user: &self.user };
+        let part = |from: usize, to: usize, most: usize| -> Vec<Swap> {
+            let start: usize = line[..from].iter().map(|p| p.keys).sum();
+            let end = start + line[from..to].iter().map(|p| p.keys).sum::<usize>();
+            let mut keys = self.dec.keys()[start..end].to_vec();
+            keys[0].cut = false;
+            let mut dec = Decoder::new(self.dec.tune);
+            dec.set(&keys, &books);
+            let now: String = line[from..to].iter().map(|p| p.text.as_str()).collect();
+            // 打的是全拼，就不掺只对得上声母的（“就算”不会换成“监护权”）；这个词一个全拼的换法都没有才放进来。
+            let whole = self.spelled(&line[from..to]);
+            // 后面还有词，说明这一段的最后一个音节已经打完了。
+            let list = dec.candidates(&books, to < line.len());
+            let (full, rest): (Vec<_>, Vec<_>) = list.into_iter().filter(|c| c.keys == keys.len() && c.text() != now).partition(|c| !whole || self.spelled(&c.parts));
+            (if full.is_empty() && to - from == 1 { rest } else { full }).into_iter().take(most).map(|c| Swap { from, to, parts: c.parts }).collect()
+        };
+        out.extend(part(i, i + 1, usize::MAX));
+        let mut near = Vec::new();
+        if i + 1 < line.len() {
+            near.extend(part(i, i + 2, NEAR));
+        }
+        if i > 0 {
+            near.extend(part(i - 1, i + 1, NEAR));
+        }
+        let at = out.len().min(SAME);
+        out.splice(at..at, near);
+        out
+    }
+
+    /// 每个音节都打全了。
+    fn spelled(&self, parts: &[Part]) -> bool {
+        parts.iter().all(|p| p.keys == p.reading.iter().map(|&r| self.lex.syllables[r as usize].len()).sum::<usize>())
+    }
+
+    /// 把首选里第 [i] 个词换成 [`Self::swaps`] 的第 [j] 个，别的词不动。
+    pub fn swap(&mut self, i: usize, j: usize) {
+        let Some(s) = self.swaps(i).into_iter().nth(j) else { return };
+        let mut c = self.candidates.remove(0);
+        self.pinned = (self.pinned + s.parts.len()).saturating_sub(s.to - s.from).max(s.from + s.parts.len());
+        c.parts.splice(s.from..s.to, s.parts);
+        let text = c.text();
+        self.candidates.retain(|o| o.text() != text);
+        self.candidates.insert(0, c);
+    }
+
+    /// 接下来 [keys] 个键在输入码里占几个字符（分隔符也算）。
+    fn width(&self, mut keys: usize) -> usize {
+        let mut used = 0;
+        for b in self.input.bytes().skip(self.open_at()) {
+            if keys == 0 && b != b'\'' {
+                break;
+            }
+            keys -= (b != b'\'') as usize;
+            used += 1;
+        }
+        used
+    }
+
     pub fn set(&mut self, input: &str) {
+        // 换过词又接着打：换到的地方为止算选定，后面的照常重算。
+        if self.pinned > 0 && input != self.input {
+            let parts = self.line()[..self.pinned].to_vec();
+            let used = self.width(parts.iter().map(|p| p.keys).sum());
+            self.fixed.push((parts, used));
+            self.dec.reset();
+        }
         let same = self.input.bytes().zip(input.bytes()).take_while(|(a, b)| a == b).count();
         let has_keys = |from: usize| input.bytes().skip(from).any(|c| c != b'\'');
         // 改到已经选了字的地方，或者后面删空了，就把那一截退回来重选。
@@ -112,6 +214,7 @@ impl Session {
     }
 
     fn refresh(&mut self) {
+        self.pinned = 0;
         let mut keys = Vec::new();
         let mut cut = false;
         for c in self.input.bytes().skip(self.open_at()) {
@@ -136,7 +239,7 @@ impl Session {
             self.candidates.push(c);
             for e in faces.into_iter().flatten().take(left) {
                 left -= 1;
-                self.candidates.push(Candidate { parts: vec![Part { text: e.clone(), reading: reading.clone() }], keys });
+                self.candidates.push(Candidate { parts: vec![Part { text: e.clone(), reading: reading.clone(), keys }], keys });
             }
         }
     }
@@ -145,15 +248,7 @@ impl Session {
     pub fn select(&mut self, i: usize, learn: bool) {
         let Some(c) = self.candidates.get(i).cloned() else { return };
         let from = self.open_at();
-        let mut left = c.keys;
-        let mut used = 0;
-        for b in self.input.bytes().skip(from) {
-            if left == 0 && b != b'\'' {
-                break;
-            }
-            left -= (b != b'\'') as usize;
-            used += 1;
-        }
+        let used = self.width(c.keys);
         self.fixed.push((c.parts, used));
         self.dec.reset();
         if from + used < self.input.len() {
@@ -166,6 +261,27 @@ impl Session {
             self.learn(&parts);
         }
         self.clear();
+    }
+
+    fn key_of(&self, text: &str) -> Option<Vec<u16>> {
+        let c = self.candidates.iter().find(|c| c.text() == text)?;
+        Some(c.parts.iter().flat_map(|p| p.reading.iter().copied()).collect())
+    }
+
+    /// 候选里的 [text] 是不是用户选过才记住的。
+    pub fn knows(&self, text: &str) -> bool {
+        self.key_of(text).is_some_and(|k| self.user.knows(text, &k))
+    }
+
+    /// 忘掉候选里的 [text]，候选马上重排。词库里本来就有的词还在，只是不再靠前。
+    pub fn forget(&mut self, text: &str) -> bool {
+        let Some(key) = self.key_of(text) else { return false };
+        let done = self.user.forget(text, &key, &self.lex.syllables);
+        if done {
+            self.dec.reset();
+            self.refresh();
+        }
+        done
     }
 
     fn learn(&mut self, parts: &[Part]) {
@@ -256,6 +372,36 @@ mod tests {
         std::fs::remove_file(file).unwrap();
     }
 
+    /// 忘掉一个词，别的记录一条不少，重启也不回来；词库自带的词和个人词库的词不受影响。
+    #[test]
+    fn forgets_one_word_for_good() {
+        let file = std::env::temp_dir().join(format!("valley-ime-forget-{}.tsv", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let open = || Session::open(lexicon(), Some(file.clone()), Tune::default());
+        let mut s = open();
+        for (keys, want) in [("426", "号"), ("426", "号"), ("64", "米"), ("96426", "我号")] {
+            let i = typed(&mut s, keys).iter().position(|c| c == want).unwrap_or_else(|| panic!("{want}"));
+            s.select(i, true);
+        }
+        let before = std::fs::read_to_string(&file).unwrap();
+        typed(&mut s, "426");
+        assert!(s.knows("号") && !s.knows("好") && !s.forget("好"));
+        assert!(s.forget("号"));
+        assert_eq!((s.candidates()[0].text().as_str(), s.knows("号")), ("好", false));
+        let want: String = before.split_inclusive('\n').filter(|l| !l.starts_with("号\t")).collect();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        assert_eq!(typed(&mut open(), "426")[0], "好");
+        assert!(typed(&mut open(), "96426").contains(&"我号".to_string()));
+
+        s.lend(&["好天气"]);
+        let i = typed(&mut s, "426842674").iter().position(|c| c == "好天气").unwrap();
+        assert!(!s.knows("好天气"));
+        s.select(i, true);
+        typed(&mut s, "426842674");
+        assert!(s.forget("好天气") && s.candidates().iter().any(|c| c.text() == "好天气"));
+        std::fs::remove_file(file).unwrap();
+    }
+
     #[test]
     fn lent_words_can_be_typed_and_taken_back() {
         let mut s = new();
@@ -274,6 +420,35 @@ mod tests {
         s.select(1, true);
         assert_eq!(s.take_commit(), "🇨🇳");
         assert_eq!(typed(&mut s, "94664486")[0], "中国");
+    }
+
+    /// 整句只错一个词时只换它，前后不动；换完接着打，换过的不会变回去。
+    #[test]
+    fn swapping_one_word_keeps_the_rest() {
+        let mut s = new();
+        let line = |s: &Session| s.line().iter().map(|p| p.text.clone()).collect::<Vec<_>>();
+        typed(&mut s, "96426");
+        assert_eq!(line(&s), ["我", "好"]);
+        let j = s.swaps(1).iter().position(|w| w.text() == "号").unwrap();
+        s.swap(1, j);
+        assert_eq!(line(&s), ["我", "号"]);
+        s.set("9642696636");
+        assert_eq!((s.fixed_text().as_str(), line(&s)), ("我号", vec!["我们".to_string()]));
+        s.select(0, false);
+        assert_eq!(s.take_commit(), "我号我们");
+
+        // 同样几个键切法不同也能换；换完退格回到那一段就重新算。
+        typed(&mut s, "789426");
+        assert_eq!(line(&s), ["去", "先"]);
+        let j = s.swaps(1).iter().position(|w| w.text() == "西安").unwrap();
+        s.swap(1, j);
+        assert_eq!(s.candidates()[0].text(), "去西安");
+        s.set("78942");
+        assert_eq!(s.fixed_text(), "");
+        assert!(s.swaps(9).is_empty());
+        // 打的是全拼，替换词里就没有只对得上声母的。
+        typed(&mut s, "96426");
+        assert_eq!(s.swaps(1).iter().map(Swap::text).collect::<Vec<_>>(), ["号"]);
     }
 
     #[test]

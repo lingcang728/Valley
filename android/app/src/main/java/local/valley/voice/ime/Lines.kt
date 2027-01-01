@@ -22,7 +22,8 @@ class Lines(private val context: Context, private val board: Boolean) : Recycler
     }
 
     override fun onDrawOver(c: Canvas, parent: RecyclerView, state: RecyclerView.State) {
-        if (!board) c.drawLine(0f, 0f, parent.width.toFloat(), 0f, line)
+        // 上面还有一行（换词、读音那一行之上的格子）就隔开；贴着外框时不画，免得压住圆角。
+        if (!board || parent.top > 0) c.drawLine(0f, 0f, parent.width.toFloat(), 0f, line)
         for (i in 0 until parent.childCount) {
             val v = parent.getChildAt(i)
             val l = v.left.toFloat()
