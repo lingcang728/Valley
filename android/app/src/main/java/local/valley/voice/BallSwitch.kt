@@ -47,6 +47,8 @@ object BallSwitch {
         return Notification.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle(if (paused) "悬浮球已收起" else "悬浮球运行中")
+            // 不写正文的话，系统展开时仍留着那一行，中间空一块。
+            .setContentText("点一下打开山谷")
             .setContentIntent(open)
             .setOngoing(true)
             .setShowWhen(false)
