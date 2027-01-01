@@ -30,7 +30,8 @@ if (-not (Test-Path $src)) {
 $patches = @(
     @{ File = 'transcribe-cpu-repack.patch'; Symbol = 'allocate_repacked_weights'; Source = 'src\transcribe-load-common.cpp' },
     @{ File = 'transcribe-prefetch.patch'; Symbol = 'valley_repacked_buffer'; Source = 'src\arch\cohere_v2\model.cpp' },
-    @{ File = 'transcribe-threadpool.patch'; Symbol = 'valley_bind_cpu_threadpool'; Source = 'src\transcribe.cpp' }
+    @{ File = 'transcribe-threadpool.patch'; Symbol = 'valley_bind_cpu_threadpool'; Source = 'src\transcribe.cpp' },
+    @{ File = 'transcribe-android-perf.patch'; Symbol = 'valley_prepare_cpu_threadpool'; Source = 'src\transcribe.cpp' }
 )
 foreach ($p in $patches) {
     $text = Get-Content -Raw "$src\$($p.Source)"

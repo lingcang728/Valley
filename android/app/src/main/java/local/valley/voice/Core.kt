@@ -17,6 +17,7 @@ object Core {
     external fun initStore(dataDir: String, legacyDictDir: String, owner: String, device: String): String
     external fun load(model: String): String
     external fun unload()
+    external fun prefetch()
     external fun modelRuntimeState(): String
     external fun start(modelPath: String, seq: Long)
     external fun polishAhead(how: String, seq: Long)
@@ -79,6 +80,7 @@ object Core {
     private val storeLock = Any()
     @Volatile private var storeReady = false
     @Volatile private var lastPreloadMs = 0L
+    @Volatile private var lastPrefetchMs = 0L
 
     @Volatile var dictError: String = ""
         private set
@@ -142,20 +144,28 @@ object Core {
         }
     }
 
-    /** 键盘弹出或服务启动时提前预装模型；同时取消待执行的释放倒计时。 */
+    /** 键盘弹出或服务启动时提前预装模型；模型已在内存但被系统压进 ZRAM 时也提前并行预读回内存。 */
     fun preloadIfIdle(context: Context) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastPrefetchMs < 4_000L) return
         main.removeCallbacks(release)
         releaseAt = 0L
-        val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastPreloadMs < 15_000L) return
-        lastPreloadMs = now
+        lastPrefetchMs = now
+        val appCtx = context.applicationContext
         background.execute {
-            val model = model(context) ?: return@execute
-            ensureStoreSync(context)
-            val st = runCatching { JSONObject(modelRuntimeState()).optString("state") }.getOrDefault("")
-            if (st == "unloaded") {
-                load(model.path)
-                main.post { if (lastPreloadMs == now) rest(context.applicationContext) }
+            val model = model(appCtx) ?: return@execute
+            ensureStoreSync(appCtx)
+            when (runCatching { JSONObject(modelRuntimeState()).optString("state") }.getOrDefault("")) {
+                "unloaded" -> {
+                    if (now - lastPreloadMs < 15_000L) return@execute
+                    lastPreloadMs = now
+                    load(model.path)
+                    main.post { if (Dictation.active == null) rest(appCtx) }
+                }
+                "loaded" -> {
+                    prefetch()
+                    main.post { if (Dictation.active == null) ensureRest(appCtx) }
+                }
             }
         }
     }

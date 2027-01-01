@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "android")]
 mod asr;
+pub mod cpu;
 pub mod dictation;
 pub mod store_bridge;
 
@@ -38,7 +39,14 @@ mod bridge {
     extern "system" fn Java_local_valley_voice_Core_clearFailed(_:JNIEnv,_:JClass){clear_failed()}
 
     static CURRENT: Mutex<Option<Dictation>> = Mutex::new(None);
+    static PREFETCH_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
     static STORE: Mutex<Option<StoreHandle>> = Mutex::new(None);
+
+    fn stop_idle_prefetch() {
+        if let Some(flag) = PREFETCH_STOP.lock().unwrap().take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
     /// 0 = 未装载, 1 = 装载中, 2 = 已就绪
     static MODEL_STATE: AtomicU8 = AtomicU8::new(0);
     static LAST_LOAD_MS: AtomicU64 = AtomicU64::new(0);
@@ -273,8 +281,25 @@ mod bridge {
 
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_unload(_: JNIEnv, _: JClass) {
+        stop_idle_prefetch();
         MODEL_STATE.store(0, Ordering::Release);
         let _ = jobs().send(Job::Unload);
+    }
+
+    /// 键盘弹出且模型已在内存中时，若权重已被系统压入 ZRAM，提前在后台并行预读回内存。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_prefetch(_: JNIEnv, _: JClass) {
+        if MODEL_STATE.load(Ordering::Acquire) != 2 {
+            return;
+        }
+        if CURRENT.lock().unwrap().is_some() {
+            return;
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = PREFETCH_STOP.lock().unwrap().replace(flag.clone()) {
+            prev.store(true, Ordering::Release);
+        }
+        let _ = jobs().send(Job::Prefetch(flag));
     }
 
     /// 返回当前识别模型内存装载状态（unloaded / loading / loaded）、加速后端与最近一次装载耗时。
@@ -294,6 +319,7 @@ mod bridge {
 
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_start(mut env: JNIEnv, _: JClass, model: JString, seq:jlong) {
+        stop_idle_prefetch();
         clear_failed();
         cache_jvm(&mut env);
         crate::dictation::set_work_stage(0);
@@ -333,6 +359,7 @@ mod bridge {
     /// 停麦后立刻提交尾段识别，与读屏收尾并行。
     #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_flushTail(_: JNIEnv, _: JClass,seq:jlong) {
+        stop_idle_prefetch();
         let mut current=CURRENT.lock().unwrap();
         if SESSION.load(Ordering::Acquire)!=seq as u64 {return}
         if let Some(d) = current.as_mut() {
