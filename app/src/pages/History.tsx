@@ -90,6 +90,8 @@ interface EntryMeta {
   esc_raw?: boolean
   total_ms?: number
   asr_ms?: number
+  /** 用了云端识别时才有：为什么用、花了多久、松键后多久启动的。 */
+  cloud?: { why: 'manual' | 'slow' | 'failed'; ms: number; after_ms: number }
   polish_ms?: number
   typeless_paste_ms?: number
   proc_ms?: number
@@ -439,6 +441,15 @@ function EntryRow({
                     {vTotal !== null && vTimingTitle}
                     {vTotal !== null && tMs !== null && ' · '}
                     {tMs !== null && tTimingTitle}
+                  </div>
+                )}
+                {meta?.cloud && (
+                  <div className="select-text">
+                    <span className="font-medium text-ink-2">云端识别</span>
+                    <span className="mx-1.5 text-faint">·</span>
+                    千问 {sec(meta.cloud.ms)}
+                    {meta.cloud.why === 'slow' && `，松手 ${sec(meta.cloud.after_ms)} 还没出字，由云端接手`}
+                    {meta.cloud.why === 'failed' && '，本地识别失败，由云端接手'}
                   </div>
                 )}
                 {usage && (

@@ -538,7 +538,7 @@ class HistoryTab(
                 if (appName.isNotEmpty()) add("用于 $appName")
                 val asrMs = meta?.optLong("asr_ms", 0L) ?: 0L
                 val polishMs = meta?.optLong("polish_ms", 0L) ?: 0L
-                if (asrMs > 0) add("识别 ${String.format(Locale.US, "%.1fs", asrMs / 1000.0)}")
+                if (asrMs > 0) add("${if (meta?.optString("asr_backend") == "cloud_qwen") "云端识别" else "识别"} ${String.format(Locale.US, "%.1fs", asrMs / 1000.0)}")
                 if (polishMs > 0) add("整理 ${String.format(Locale.US, "%.1fs", polishMs / 1000.0)}")
                 val sc = meta?.optInt("screen_chars", 0) ?: 0
                 if (sc > 0) add("参考屏幕 $sc 字")

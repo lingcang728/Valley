@@ -66,9 +66,16 @@ class VoiceService : Service() {
     private var turn = 0
 
     private val ui = object : Dictation.Ui {
-        override fun phase(phase: Dictation.Phase, polishing: Boolean) {
+        override fun phase(phase: Dictation.Phase, work: Dictation.Work) {
             if (phase == Dictation.Phase.IDLE && job != TYPE) held = true
-            else send(PHASE, if (phase == Dictation.Phase.WORKING && polishing) POLISHING else phase.ordinal)
+            else send(
+                PHASE,
+                when {
+                    phase != Dictation.Phase.WORKING || work == Dictation.Work.ASR -> phase.ordinal
+                    work == Dictation.Work.POLISH -> POLISHING
+                    else -> CLOUD
+                },
+            )
             main.removeCallbacks(level)
             if (phase == Dictation.Phase.RECORDING) main.post(level)
             BallService.current?.settleSoon()
@@ -349,6 +356,7 @@ class VoiceService : Service() {
         const val POLISHING = 3
         const val TRANSLATING = 4
         const val THINKING = 5
+        const val CLOUD = 6
 
         /** FINISH 带的去向。 */
         const val TYPE = 0

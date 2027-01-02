@@ -40,6 +40,7 @@ use decode::{Decoder, Pending};
 use engine::Style;
 use config::{Mode, Trigger};
 use win::{Focus, Key};
+use valley_text::cloud_asr::{self, CloudAsr};
 use valley_text::rolling::{Ask, Rolling};
 #[cfg(test)]
 use valley_text::speech::decode_piece;
@@ -503,6 +504,10 @@ struct Recording {
     last_raw: String,
     /// 边说边整理好的前文（见 `valley_text::rolling`）。
     rolling: Mutex<Rolling>,
+    /// 正在并进来的这一段是不是云端识别的。
+    cloud_piece: bool,
+    /// 有一段是云端识别的：整段不再交给 DeepSeek 整理。
+    by_cloud: bool,
 }
 
 impl Recording {
@@ -536,12 +541,14 @@ impl Recording {
             lead: 0,
             last_raw: String::new(),
             rolling: Default::default(),
+            cloud_piece: false,
+            by_cloud: false,
         }
     }
 
     /// 又定稿了一段：说话的时候就把前文整理掉，松键后只剩最后几句。
     fn polish_ahead(&self) {
-        if self.cfg.mode != Mode::Deep || !self.cfg.api_ready() { return; }
+        if self.cfg.mode != Mode::Deep || !self.cfg.api_ready() || self.cfg.cloud().always() { return; }
         let style = self.cfg.style_for_app(&self.focus_app);
         if style == polish::PolishStyle::Faithful || !self.rolling.lock().unwrap().idle() { return; }
         let faithful = text::join_parts(&self.committed_aliased);
@@ -562,6 +569,34 @@ impl Recording {
         }
     }
 
+    /// 一段识别原文做词典替换；云端识别的只换词典词，其余原样保留。
+    fn aliased(&self, raw: &str, overlapped: bool) -> pipeline::Segment {
+        let each = if self.cloud_piece { pipeline::cloud_segment } else { pipeline::segment };
+        dict::with(|d| each(d, &self.last_raw, raw, overlapped))
+    }
+
+    /// 记下刚收到的这一段是哪边识别的，要在并进来之前调。
+    fn mark_source(&mut self, by_cloud: bool) {
+        self.cloud_piece = by_cloud;
+        self.by_cloud |= by_cloud;
+    }
+
+    /// 提交一段去识别：手动选了云端就走云端，否则走本地。
+    fn submit(&self, decoder: &Decoder, samples: Vec<f32>, rate: u32, live: bool) -> Pending {
+        let request = [self.id, self.seg_start as u64];
+        let cloud = self.cfg.cloud();
+        if cloud.always() {
+            decoder.submit_cloud(cloud, samples, rate, ASR_STYLE, request, live)
+        } else {
+            decoder.submit(samples, rate, ASR_STYLE, request, live)
+        }
+    }
+
+    /// 本地太慢时要不要让云端接手。忠实听写不联网，不算。
+    fn can_rescue(&self) -> bool {
+        self.cfg.mode == Mode::Deep && self.cfg.cloud().fallback()
+    }
+
     fn commit_segment(&mut self, result: decode::Outcome, consumed: usize) {
         // 开头重叠的部分上一段已经算过，游标只前进新的样本。
         let lead = std::mem::take(&mut self.lead).min(consumed);
@@ -569,7 +604,7 @@ impl Recording {
         match result {
             Ok(Decoded::Piece(mut piece)) => {
                 self.max_gain_db = self.max_gain_db.max(piece.gain_db);
-                let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, lead > 0));
+                let seg = self.aliased(&piece.text, lead > 0);
                 self.last_raw = std::mem::replace(&mut piece.text, seg.raw);
                 self.add_hits(seg.hits);
                 if !seg.aliased.is_empty() {
@@ -601,7 +636,7 @@ impl Recording {
     /// 尾段识别结果并进来：和分段一样去重叠、规范化、词典替换；空白结果不算一段。
     fn commit_tail(&mut self, mut piece: Piece, overlapped: bool, end_s: f64) {
         self.max_gain_db = self.max_gain_db.max(piece.gain_db);
-        let seg = dict::with(|d| pipeline::segment(d, &self.last_raw, &piece.text, overlapped));
+        let seg = self.aliased(&piece.text, overlapped);
         // 历史和诊断里的识别原文和前面各段一样记去掉重叠后的。
         piece.text = seg.raw;
         self.raw_parts.push(piece.text.clone());
@@ -616,6 +651,20 @@ impl Recording {
         for h in hits {
             if !self.committed_hits.contains(&h) { self.committed_hits.push(h); }
         }
+    }
+
+    /// 云端先认出来了：丢掉本地认到一半的，整段换成云端的。返回忠实成品、识别耗时和要交付的文字。
+    fn adopt(&mut self, got: &Rescued, total_s: f64) -> (String, u64, Polished) {
+        let done = dict::with(|d| pipeline::cloud(d, &got.segments));
+        self.raw_parts = got.segments.iter().map(|s| s.0.clone()).collect();
+        self.committed_aliased = done.parts;
+        self.committed_hits = done.hits;
+        self.diag_segs.clear();
+        self.seg_start = 0;
+        let piece = Piece { text: self.raw_parts.join(" "), ms: got.ms, gain_db: 0.0 };
+        self.trace("cloud", total_s, &piece, &done.text);
+        let text = dict::with(|d| d.snippet(&self.raw_parts.join(""))).unwrap_or_else(|| done.text.clone());
+        (done.text, got.ms, Polished { text, style: polish::PolishStyle::Faithful, ..Default::default() })
     }
 
     /// 诊断和历史里记一段识别。
@@ -636,14 +685,14 @@ impl Recording {
     fn tick(&mut self, rec: &audio::Recorder, decoder: &Decoder) {
         if self.pending.is_some() { return; }
         let now = Instant::now();
-        if self.defer_tail || now < self.next_cut || !decoder.ready() { return; }
+        if self.defer_tail || now < self.next_cut || !(decoder.ready() || self.cfg.cloud().always()) { return; }
         self.next_cut = now + Duration::from_millis(200);
-        match rec.take_segment_if_ready(self.seg_start, self.diag) {
+        match rec.take_segment_if_ready(self.seg_start, self.diag || self.can_rescue()) {
             Cut::Wait => {}
             Cut::Audio { samples, rate, lead } => {
                 self.diag_rate = rate;
                 self.lead = lead;
-                self.pending = Some(decoder.submit(samples, rate, ASR_STYLE, [self.id, self.seg_start as u64], true));
+                self.pending = Some(self.submit(decoder, samples, rate, true));
             }
         }
     }
@@ -654,13 +703,82 @@ struct Finishing<'a> {
     events: &'a mpsc::Receiver<Ev>,
     esc_raw: bool,
     raw: bool,
+    /// 云端兜底：设了才会在本地太慢时启动。
+    rescue: Option<Rescue>,
+    /// 云端先认出来的结果。
+    rescued: Option<Rescued>,
+}
+
+/// 等待提前结束的原因。
+#[derive(Debug)]
+enum Halt {
+    Cancelled,
+    /// 云端先好了，结果在 `Finishing::rescued`。
+    Rescued,
+}
+
+use Halt::Cancelled;
+
+/// 整段录音：已经归档的前半截（16 kHz）和还在缓冲里的后半截（原采样率）。
+struct Take {
+    prefix: Vec<f32>,
+    rest: Vec<f32>,
+    rate: u32,
+}
+
+type CloudReply = (Result<Vec<(String, bool)>, String>, u64);
+
+struct Rescue {
+    /// 胶囊上提示「转云端」用；测试里没有。
+    notify: Option<(AppHandle, isize)>,
+    cloud: CloudAsr,
+    take: Arc<Take>,
+    released: Instant,
+    due: Instant,
+    /// 已经启动：原因、松键后多久启动的、结果从哪收。
+    flight: Option<(&'static str, u64, mpsc::Receiver<CloudReply>)>,
 }
 
 #[derive(Debug)]
-struct Cancelled;
+struct Rescued {
+    segments: Vec<(String, bool)>,
+    ms: u64,
+    why: &'static str,
+    after_ms: u64,
+}
+
+impl Rescue {
+    fn new(cloud: CloudAsr, take: Arc<Take>, released: Instant, audio_s: f64, notify: Option<(AppHandle, isize)>) -> Self {
+        let due = released + cloud.patience(Duration::from_secs_f64(audio_s.max(0.0)));
+        Self { notify, cloud, take, released, due, flight: None }
+    }
+
+    /// 把整段录音发给云端。已经发过就不再发。
+    fn launch(&mut self, why: &'static str) {
+        if self.flight.is_some() { return; }
+        if let Some((app, target)) = &self.notify {
+            show(app, *target, Capsule { state: CapsuleState::Working, note: "转云端".into(), ..Default::default() });
+        }
+        let (tx, rx) = mpsc::bounded(1);
+        self.flight = Some((why, self.released.elapsed().as_millis() as u64, rx));
+        let (cloud, take) = (self.cloud.clone(), self.take.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut pcm = take.prefix.clone();
+            pcm.extend(audio::resample(&take.rest, take.rate));
+            let cloud = CloudAsr { vocab: dict::hot_words(), ..cloud };
+            let got = cloud.whole(&pcm);
+            let _ = tx.send((got, started.elapsed().as_millis() as u64));
+        });
+    }
+}
 
 impl Finishing<'_> {
-    fn handle(&mut self, event: Ev) -> Result<(), Cancelled> {
+    fn new(events: &mpsc::Receiver<Ev>, esc_raw: bool) -> Finishing<'_> {
+        Finishing { events, esc_raw, raw: false, rescue: None, rescued: None }
+    }
+
+    fn handle(&mut self, event: Ev) -> Result<(), Halt> {
         match event {
             Ev::Key(Key::Esc, _) if self.esc_raw => self.raw = true,
             Ev::Key(Key::Esc, _) | Ev::CapsuleCancel => return Err(Cancelled),
@@ -669,7 +787,7 @@ impl Finishing<'_> {
         Ok(())
     }
 
-    fn capture_tail(&mut self, duration: Duration) -> Result<(), Cancelled> {
+    fn capture_tail(&mut self, duration: Duration) -> Result<(), Halt> {
         let until = Instant::now() + duration;
         while let Ok(event) = self.events.recv_deadline(until) {
             self.handle(event)?;
@@ -677,17 +795,53 @@ impl Finishing<'_> {
         Ok(())
     }
 
-    fn wait<T>(&mut self, reply: &mpsc::Receiver<T>, polishing: bool) -> Result<Option<T>, Cancelled> {
+    fn wait<T>(&mut self, reply: &mpsc::Receiver<T>, polishing: bool) -> Result<Option<T>, Halt> {
         loop {
             if polishing && self.raw { return Ok(None); }
+            let (due, cloud) = match &self.rescue {
+                Some(Rescue { flight: Some((_, _, rx)), .. }) => (mpsc::never(), rx.clone()),
+                Some(r) => (mpsc::at(r.due), mpsc::never()),
+                None => (mpsc::never(), mpsc::never()),
+            };
             mpsc::select_biased! {
                 recv(self.events) -> event => self.handle(event.map_err(|_| Cancelled)?)?,
                 recv(reply) -> result => return Ok(result.ok()),
+                recv(cloud) -> got => if self.landed(got.ok()) { return Err(Halt::Rescued) },
+                recv(due) -> _ => if let Some(r) = &mut self.rescue { r.launch("slow") },
             }
         }
     }
 
-    fn decode(&mut self, pending: &Pending) -> Result<decode::Outcome, Cancelled> {
+    /// 云端回来了。失败或没听到人声时撤掉兜底，继续等本地。
+    fn landed(&mut self, got: Option<CloudReply>) -> bool {
+        let Some(Rescue { flight: Some((why, after_ms, _)), .. }) = self.rescue.take() else { return false };
+        match got {
+            Some((Ok(segments), ms)) if !segments.is_empty() => {
+                self.rescued = Some(Rescued { segments, ms, why, after_ms });
+                true
+            }
+            Some((Err(e), _)) => {
+                eprintln!("云端兜底失败：{e}");
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// 本地识别报错了，改等云端。返回云端有没有认出来。
+    fn fall_back(&mut self) -> Result<bool, Halt> {
+        let Some(r) = &mut self.rescue else { return Ok(false) };
+        r.launch("failed");
+        let rx = r.flight.as_ref().unwrap().2.clone();
+        loop {
+            mpsc::select_biased! {
+                recv(self.events) -> event => self.handle(event.map_err(|_| Cancelled)?)?,
+                recv(rx) -> got => return Ok(self.landed(got.ok())),
+            }
+        }
+    }
+
+    fn decode(&mut self, pending: &Pending) -> Result<decode::Outcome, Halt> {
         Ok(self.wait(&pending.rx, false)?.unwrap_or_else(|| Err("识别线程已退出".into())))
     }
 }
@@ -912,12 +1066,15 @@ struct Stopped {
     /// 诊断要留的整段原音（原采样率）和开录前的预录（16 kHz）。
     saved_audio: Option<Vec<f32>>,
     prefix: Vec<f32>,
+    /// 云端兜底要发的整段录音，重试时还用得上。
+    take: Option<Arc<Take>>,
     capture_ms: u128,
     segment_wait_ms: u128,
     stop_ms: u128,
 }
 
 /// 整理这一步的结果；忠实模式或 Esc 用原文时就是识别结果本身。
+#[derive(Default)]
 struct Polished {
     text: String,
     toast: String,
@@ -1014,8 +1171,9 @@ impl Controller {
             mpsc::select_biased! {
                 recv(self.rx) -> event => return event.map_err(|_| RecvTimeoutError::Disconnected),
                 recv(pending.rx) -> out => {
-                    let consumed = pending.consumed;
+                    let (consumed, by_cloud) = (pending.consumed, pending.by_cloud());
                     st.pending = None;
+                    st.mark_source(by_cloud);
                     st.commit_segment(out.unwrap_or_else(|_| Err("识别线程已退出".into())), consumed);
                     st.polish_ahead();
                 },
@@ -1031,7 +1189,13 @@ impl Controller {
                     let mut f=self.failed_take.take().unwrap();
                     f.recording.busy=Some(win::Busy::hold());
                     show(&self.app,f.recording.target,Capsule { state:CapsuleState::Working,note:"识别中".into(),..Default::default()});
-                    self.complete(f.recording,f.stopped,Instant::now(),false);
+                    let rx=self.rx.clone();
+                    let mut control=Finishing::new(&rx,f.recording.cfg.esc_raw);
+                    let released=Instant::now();
+                    if let Some(take)=f.stopped.take.clone() {
+                        control.rescue=Some(Rescue::new(f.recording.cfg.cloud(),take,released,f.stopped.total_audio_s,Some((self.app.clone(),f.recording.target))));
+                    }
+                    self.complete(f.recording,f.stopped,released,control);
                 }
             }
             Ev::Hide(g) => {
@@ -1188,7 +1352,7 @@ impl Controller {
         }
         let focus_app = win::exe_name(near);
         let style = st.cfg.style_for_app(&focus_app);
-        if st.cfg.mode == Mode::Deep && st.cfg.api_ready() && style != polish::PolishStyle::Faithful {
+        if st.cfg.mode == Mode::Deep && st.cfg.api_ready() && !st.cfg.cloud().always() && style != polish::PolishStyle::Faithful {
             st.screen = context::capture(near);
         }
         typeless::session_started(st.id, !from_ball);
@@ -1224,15 +1388,16 @@ impl Controller {
     /// 每个出口丢掉 `st` 时都会放下 `BUSY`。
     fn finish(&mut self, released: Instant, ended_by: typeless::EndedBy) {
         let Some(mut st) = self.recording.take() else { return };
-        let mut control = Finishing { events: &self.rx, esc_raw: st.cfg.esc_raw, raw: false };
+        let rx = self.rx.clone();
+        let mut control = Finishing::new(&rx, st.cfg.esc_raw);
         let Some(stopped) = self.stop(&mut st, released, ended_by, &mut control) else { return };
-        self.complete(st,stopped,released,control.raw);
+        self.complete(st,stopped,released,control);
     }
 
-    fn complete(&mut self,mut st:Recording,mut stopped:Stopped,released:Instant,raw:bool) {
-        let mut control=Finishing{events:&self.rx,esc_raw:st.cfg.esc_raw,raw};
+    fn complete(&mut self,mut st:Recording,mut stopped:Stopped,released:Instant,mut control:Finishing) {
         stopped.retry=None;
-        let Some((faithful, asr_ms)) = self.transcribe_tail(&mut st, &mut stopped, &mut control) else {
+        let local = if control.rescued.is_none() { self.transcribe_tail(&mut st, &mut stopped, &mut control) } else { None };
+        if local.is_none() && control.rescued.is_none() {
             if let Some(generation)=stopped.retry {
                 st.busy=None;
                 st.diag=false;
@@ -1243,9 +1408,20 @@ impl Controller {
                 hide_later(&self.app,generation,ttl);
             }
             return
-        };
+        }
         stopped.tail_16k=Vec::new();
-        let Ok(mut polished) = self.polish(&st, &stopped, &faithful, &mut control) else { return hide(&self.app) };
+        let mut done = None;
+        if let Some((faithful, asr_ms)) = local {
+            match self.polish(&st, &stopped, &faithful, &mut control) {
+                Ok(polished) => done = Some((faithful, asr_ms, polished)),
+                Err(Halt::Rescued) => {}
+                Err(Cancelled) => return hide(&self.app),
+            }
+        }
+        let cloud = control.rescued.take();
+        let Some((faithful, asr_ms, mut polished)) = done.or_else(|| cloud.as_ref().map(|c| st.adopt(c, stopped.total_audio_s))) else {
+            return hide(&self.app);
+        };
         // 交付前最后看一眼：整理期间按的 Esc、取消也算。
         for event in self.rx.try_iter() {
             if control.handle(event).is_err() { return hide(&self.app); }
@@ -1265,7 +1441,7 @@ impl Controller {
         if how == "blocked:password" { return; }
         *self.app.state::<Arc<Shared>>().last.lock().unwrap() = polished.text.clone();
         let done = Delivered { how, focus, delivered_hwnd, asr_ms, esc_raw: control.raw, released, t_deliver };
-        self.record(st, stopped, faithful, polished, done);
+        self.record(st, stopped, faithful, polished, done, cloud);
     }
 
     /// 松键以后：先切处理态，多录 200ms 尾音，关麦克风，等还在识别的那一段，切出尾段。
@@ -1300,7 +1476,7 @@ impl Controller {
         }
 
         // 先切处理态给用户即时反馈，同时多留 200ms 尾音防止最后一个字被截断。
-        let note = if self.decoder.ready() { "" } else { "识别模型装载中" };
+        let note = if self.decoder.ready() || st.cfg.cloud().always() { "" } else { "识别模型装载中" };
         show(app, st.target, Capsule { state: CapsuleState::Working, note: note.into(), ..Default::default() });
         if control.capture_tail(Duration::from_millis(TAIL_CAPTURE_MS)).is_err() {
             let _ = self.rec.stop_raw();
@@ -1312,9 +1488,18 @@ impl Controller {
         let (all_raw, rate, base, prefix) = self.rec.stop_buffer();
         let capture_ms = released.elapsed().as_millis();
         let t_pending = Instant::now();
+        let total_audio_s = (base + all_raw.len()) as f64 / rate.max(1) as f64;
+        let take = st.can_rescue().then(|| Arc::new(Take { prefix: prefix.clone(), rest: all_raw.clone(), rate }));
+        if let Some(take) = take.clone() {
+            control.rescue = Some(Rescue::new(st.cfg.cloud(), take, released, total_audio_s, Some((app.clone(), st.target))));
+        }
         if let Some(pending) = st.pending.take() {
             match control.decode(&pending) {
-                Ok(result) => st.commit_segment(result, pending.consumed),
+                Ok(result) => {
+                    st.mark_source(pending.by_cloud());
+                    st.commit_segment(result, pending.consumed);
+                }
+                Err(Halt::Rescued) => {}
                 Err(Cancelled) => {
                     hide(app);
                     return None;
@@ -1325,7 +1510,6 @@ impl Controller {
 
         let (from, tail_lead) = st.tail_start(base, all_raw.len(), rate);
         let tail_16k = audio::resample(&all_raw[from..], rate);
-        let total_audio_s = (base + all_raw.len()) as f64 / rate.max(1) as f64;
         let saved_audio = st.diag.then_some(all_raw);
         if st.committed_aliased.is_empty() && st.seg_start == 0 && tail_16k.len() < 4800 {
             typeless::allow_paste_for(st.id);
@@ -1334,7 +1518,7 @@ impl Controller {
         }
         Some(Stopped {
             retry:None,
-            release_target, tail_16k, tail_lead, rate, total_audio_s, saved_audio, prefix,
+            release_target, tail_16k, tail_lead, rate, total_audio_s, saved_audio, prefix, take,
             capture_ms, segment_wait_ms, stop_ms: released.elapsed().as_millis(),
         })
     }
@@ -1346,9 +1530,13 @@ impl Controller {
             Ok(Decoded::Empty)
         } else {
             let samples = if stopped.tail_16k.len() <= 120*16000 {stopped.tail_16k.clone()} else {std::mem::take(&mut stopped.tail_16k)};
-            let pending = self.decoder.submit(samples, 16000, ASR_STYLE, [st.id, st.seg_start as u64], false);
+            let pending = st.submit(&self.decoder, samples, 16000, false);
             match control.decode(&pending) {
-                Ok(result) => result,
+                Ok(result) => {
+                    st.mark_source(pending.by_cloud());
+                    result
+                }
+                Err(Halt::Rescued) => return None,
                 Err(Cancelled) => {
                     hide(app);
                     return None;
@@ -1364,6 +1552,14 @@ impl Controller {
             }
             Ok(Decoded::Empty) | Ok(Decoded::Deferred) => {}
             Err(error) => {
+                match control.fall_back() {
+                    Ok(true) => return None,
+                    Ok(false) => {}
+                    Err(_) => {
+                        hide(app);
+                        return None;
+                    }
+                }
                 if !stopped.tail_16k.is_empty() {
                     typeless::allow_paste_for(st.id);
                     stopped.retry=Some(show(app,st.target,Capsule{state:CapsuleState::Error,text:"识别失败".into(),note:"retry".into(),..Default::default()}));
@@ -1415,7 +1611,7 @@ impl Controller {
 
     /// 整理模式：整段加音近候选词和屏幕文字一次发给云端。没配 API 或请求失败时退回原话并提示。
     /// 忠实模式、按应用规则切到忠实、或处理中按过 Esc 用原文时原样返回。被取消返回 Err。
-    fn polish(&self, st: &Recording, stopped: &Stopped, faithful: &str, control: &mut Finishing) -> Result<Polished, Cancelled> {
+    fn polish(&self, st: &Recording, stopped: &Stopped, faithful: &str, control: &mut Finishing) -> Result<Polished, Halt> {
         let started = Instant::now();
         let target_app = if stopped.release_target != 0 {
             let name = win::exe_name(stopped.release_target);
@@ -1442,7 +1638,7 @@ impl Controller {
             out.text=expansion;
             return Ok(out);
         }
-        if !control.raw && st.cfg.mode == Mode::Deep && style != polish::PolishStyle::Faithful {
+        if !control.raw && !st.by_cloud && st.cfg.mode == Mode::Deep && style != polish::PolishStyle::Faithful {
             show(&self.app, st.target, Capsule { state: CapsuleState::Working, note: "整理中".into(), ..Default::default() });
             let (ptx, prx) = mpsc::bounded(1);
             let api = st.cfg.deep_api();
@@ -1479,7 +1675,7 @@ impl Controller {
     }
 
     /// 交付以后：写历史、诊断原音、延迟日志，不再碰胶囊。
-    fn record(&self, st: Recording, mut stopped: Stopped, faithful: String, p: Polished, d: Delivered) {
+    fn record(&self, st: Recording, mut stopped: Stopped, faithful: String, p: Polished, d: Delivered, cloud: Option<Rescued>) {
         let app = &self.app;
         let cfg = &st.cfg;
         let audio_s = (stopped.total_audio_s * 100.0).round() / 100.0;
@@ -1544,6 +1740,13 @@ impl Controller {
                 "guard_reasons": p.guard_reasons,
                 "deep_usage": p.usage,
             });
+            if let Some(c) = &cloud {
+                meta["asr_backend"] = cloud_asr::BACKEND.into();
+                meta["cloud"] = serde_json::json!({ "why": c.why, "ms": c.ms, "after_ms": c.after_ms });
+            } else if st.by_cloud {
+                meta["asr_backend"] = cloud_asr::BACKEND.into();
+                meta["cloud"] = serde_json::json!({ "why": "manual", "ms": d.asr_ms, "after_ms": 0 });
+            }
             if let Some(from) = switched_from {
                 meta["switched_from"] = serde_json::json!(from);
             }
@@ -1593,6 +1796,7 @@ impl Controller {
                 "focus": d.focus,
                 "how": d.how,
                 "guard": p.guard_reasons,
+                "cloud": cloud.as_ref().map(|c| c.why).or(st.by_cloud.then_some("manual")),
             }),
         );
     }
@@ -1684,6 +1888,13 @@ async fn capture_hotkey() -> Vec<u32> {
 #[tauri::command]
 fn cancel_capture() {
     win::cancel_capture();
+}
+
+#[tauri::command]
+async fn test_cloud_asr(key: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || CloudAsr { key, ..Default::default() }.probe().map(|ms| format!("连通正常（{ms} ms）")))
+        .await
+        .map_err(|e| format!("测试任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -1884,6 +2095,7 @@ pub fn run() {
             capture_hotkey,
             cancel_capture,
             test_polish_api,
+            test_cloud_asr,
             models::model_status,
             models::download_model,
             models::cancel_model_download,
@@ -2080,7 +2292,7 @@ mod pipeline_tests {
     fn cancel_has_priority_over_ready_results_and_esc_can_keep_only_asr() {
         let (tx, events) = mpsc::unbounded();
         let (model, reply) = mpsc::unbounded();
-        let mut control = Finishing { events: &events, esc_raw: true, raw: false };
+        let mut control = Finishing::new(&events, true);
         model.send("识别").unwrap();
         tx.send(Ev::CapsuleCancel).unwrap();
         assert!(control.wait(&reply, false).is_err());
@@ -2097,6 +2309,46 @@ mod pipeline_tests {
         assert!(control.wait(&reply, true).is_err());
         drop(model);
         assert!(control.wait(&reply, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn cloud_takes_over_when_local_is_slow_or_broken() {
+        let (ok, seen) = cloud_asr::fake_server(200, r#"{"text":"嗯，云端认的"}"#, Duration::ZERO);
+        let (bad, _) = cloud_asr::fake_server(500, "{}", Duration::ZERO);
+        let (tx, events) = mpsc::unbounded();
+        let (model, reply) = mpsc::unbounded::<&str>();
+        let arm = |url: &str| {
+            let rest = (0..32000).map(|i| (i as f32 * 0.09).sin() * 0.2).collect();
+            let cloud = CloudAsr { key: "k".into(), after_ms: 50, url: Some(url.into()), ..Default::default() };
+            let take = Arc::new(Take { prefix: Vec::new(), rest, rate: 16000 });
+            let mut c = Finishing::new(&events, true);
+            c.rescue = Some(Rescue::new(cloud, take, Instant::now(), 2.0, None));
+            c
+        };
+        // 本地一直没回来：云端接手，只换词典词，不经过整理。
+        let mut c = arm(&ok);
+        assert!(matches!(c.wait(&reply, false), Err(Halt::Rescued)));
+        let got = c.rescued.take().unwrap();
+        assert_eq!(got.why, "slow");
+        let mut st = empty_recording();
+        st.committed_aliased.push("本地认到一半".into());
+        let (faithful, _, p) = st.adopt(&got, 2.0);
+        assert_eq!((faithful.as_str(), p.text.as_str()), ("嗯，云端认的", "嗯，云端认的"));
+        // 本地报错时立刻换云端；云端也失败就照旧报本地的错。
+        assert!(arm(&ok).fall_back().unwrap());
+        assert!(!arm(&bad).fall_back().unwrap());
+        // 云端失败不影响继续等本地。
+        let mut c = arm(&bad);
+        let late = model.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = late.send("本地"); });
+        assert_eq!(c.wait(&reply, false).unwrap(), Some("本地"));
+        // 本地够快就不联网，取消也不联网。
+        let before = seen.lock().unwrap().len();
+        model.send("本地").unwrap();
+        assert_eq!(arm(&ok).wait(&reply, false).unwrap(), Some("本地"));
+        tx.send(Ev::CapsuleCancel).unwrap();
+        assert!(matches!(arm(&ok).wait(&reply, false), Err(Cancelled)));
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 
     fn empty_recording() -> Recording {

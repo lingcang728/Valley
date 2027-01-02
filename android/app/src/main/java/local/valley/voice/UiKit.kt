@@ -198,7 +198,7 @@ object UiKit {
         }
     }
 
-    fun item(context: Context, title: String, end: View, subtitle: String? = null, showChevron: Boolean = false) = row(context).apply {
+    fun item(context: Context, title: String, end: View?, subtitle: String? = null, showChevron: Boolean = false) = row(context).apply {
         minimumHeight = context.px(56)
         setPadding(context.px(16), context.px(10), context.px(14), context.px(10))
         val left = column(context).apply {
@@ -210,7 +210,7 @@ object UiKit {
             }
         }
         addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = context.px(10) })
-        addView(end)
+        end?.let(::addView)
         if (showChevron) {
             addView(vectorIcon(context, R.drawable.ic_chevron_right, 14, R.color.faint), LinearLayout.LayoutParams(context.px(14), context.px(14)).apply {
                 marginStart = context.px(5)

@@ -132,6 +132,11 @@ pub struct Config {
     pub api_base: String,
     pub api_key: String,
     pub api_model: String,
+    /// 云端识别（千问）：平时不用 / 本地太慢才用 / 一直用。没填 Key 时等于不用。
+    pub cloud_when: valley_text::cloud_asr::When,
+    pub cloud_key: String,
+    /// 短话松键后等这么久还没出字就启动云端，长话自动放宽。
+    pub cloud_after_ms: u64,
     /// 识别运行库目录和模型文件，空着就用 runtime 里的默认值（见 engine::default_paths）。换模型或挪了运行库时填绝对路径，不用重新编译。
     pub asr_runtime: String,
     pub asr_model: String,
@@ -161,6 +166,9 @@ impl Default for Config {
             api_base: "https://api.deepseek.com".into(),
             api_key: String::new(),
             api_model: "deepseek-flash".into(),
+            cloud_when: Default::default(),
+            cloud_key: String::new(),
+            cloud_after_ms: valley_text::cloud_asr::AFTER_MS,
             asr_runtime: String::new(),
             asr_model: String::new(),
             owner_id: String::new(),
@@ -173,6 +181,16 @@ impl Config {
     /// 整理用的接口配置。
     pub fn deep_api(&self) -> valley_text::polish::DeepApi {
         valley_text::polish::DeepApi { base: self.api_base.clone(), key: self.api_key.clone(), model: self.api_model.clone() }
+    }
+
+    /// 云端识别的设置，不带热词；热词发送前再从词典取。
+    pub fn cloud(&self) -> valley_text::cloud_asr::CloudAsr {
+        valley_text::cloud_asr::CloudAsr {
+            when: self.cloud_when,
+            key: self.cloud_key.clone(),
+            after_ms: self.cloud_after_ms,
+            ..Default::default()
+        }
     }
 
     pub fn api_ready(&self) -> bool {

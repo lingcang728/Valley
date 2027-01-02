@@ -3,6 +3,7 @@ use super::{
     audio,
     engine::{Engine, Style},
 };
+use valley_text::cloud_asr::CloudAsr;
 use valley_text::speech::{decode_piece_mode, Decoded};
 use crossbeam_channel as mpsc;
 use std::sync::{
@@ -27,6 +28,14 @@ pub(super) struct Pending {
     pub rx: mpsc::Receiver<Outcome>,
     pub consumed: usize,
     cancelled: Arc<AtomicBool>,
+    by_cloud: Arc<AtomicBool>,
+}
+
+impl Pending {
+    /// 收到的结果是不是云端识别的。
+    pub fn by_cloud(&self) -> bool {
+        self.by_cloud.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for Pending {
@@ -88,6 +97,7 @@ impl Decoder {
             rx,
             consumed: samples.len(),
             cancelled: cancelled.clone(),
+            by_cloud: Arc::default(),
         };
         // 工人意外退出时 reply 随任务释放，接收方按识别失败处理。
         let _ = self.tx.send(Job {
@@ -98,6 +108,30 @@ impl Decoder {
             live,
             reply,
             cancelled,
+        });
+        pending
+    }
+
+    /// 手动选了云端时用：这一段发给云端，连不上就转给本地识别，回信通道不变。
+    pub fn submit_cloud(&self, cloud: CloudAsr, samples: Vec<f32>, rate: u32, style: Style, request: [u64; 2], live: bool) -> Pending {
+        let (reply, rx) = mpsc::bounded(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let by_cloud = Arc::new(AtomicBool::new(false));
+        let pending = Pending { rx, consumed: samples.len(), cancelled: cancelled.clone(), by_cloud: by_cloud.clone() };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let pcm = if rate == 16000 { samples } else { audio::resample(&samples, rate) };
+            let cloud = CloudAsr { vocab: super::dict::hot_words(), ..cloud };
+            match cloud.piece(&pcm, live) {
+                Ok(piece) => {
+                    by_cloud.store(true, Ordering::Release);
+                    let _ = reply.send(Ok(piece));
+                }
+                Err(e) => {
+                    eprintln!("云端识别失败，改用本地：{e}");
+                    let _ = tx.send(Job { request, style, samples: pcm, rate: 16000, live, reply, cancelled });
+                }
+            }
         });
         pending
     }

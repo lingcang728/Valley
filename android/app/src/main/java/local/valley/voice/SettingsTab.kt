@@ -44,6 +44,7 @@ class SettingsTab(
     private lateinit var setupBox: LinearLayout
     private lateinit var readyTag: TextView
     private lateinit var keyState: TextView
+    private lateinit var cloudBox: LinearLayout
     private lateinit var lanStatus: TextView
     private lateinit var lanStatusDot: View
     private lateinit var pairButton: TextView
@@ -196,7 +197,7 @@ class SettingsTab(
             keyState = UiKit.label(activity, "", UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
             addView(UiKit.item(activity, "DeepSeek 接口与测速", keyState, showChevron = true).apply {
                 background = UiKit.ripple(activity)
-                setOnClickListener { openApiPanel() }
+                setOnClickListener { openApiPanel(deepSeek) }
             })
             addView(UiKit.line(activity))
             val (screenRow, _) = switchRow(
@@ -301,12 +302,17 @@ class SettingsTab(
             renderLanStatus(pending = 0L)
         })
 
-        // 5. 识别模型
+        // 5. 云端识别
+        page.addView(sectionLabel("云端识别"), UiKit.wide(activity, top = 16, bottom = 6))
+        cloudBox = UiKit.card(activity)
+        page.addView(cloudBox)
+
+        // 6. 识别模型
         page.addView(sectionLabel("识别模型"), UiKit.wide(activity, top = 16, bottom = 6))
         modelBox = UiKit.card(activity)
         page.addView(modelBox)
 
-        // 6. 试说一句
+        // 7. 试说一句
         page.addView(sectionLabel("试说一句"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             val box = EditText(activity).apply {
@@ -334,7 +340,7 @@ class SettingsTab(
             box.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) updateTrialHint() }
         })
 
-        // 7. 外观与版本
+        // 8. 外观与版本
         page.addView(sectionLabel("外观与版本"), UiKit.wide(activity, top = 16, bottom = 6))
         page.addView(UiKit.card(activity).apply {
             val themeIdx = when (store.themeMode) {
@@ -386,6 +392,7 @@ class SettingsTab(
         }
         imeState.setTextColor(activity.getColor(if (imeStatus() == 2) R.color.accent_ink_soft else R.color.muted))
 
+        refreshCloud()
         modelBox.removeAllViews()
         val tier = store.modelTier
         modelBox.addView(UiKit.item(
@@ -414,6 +421,7 @@ class SettingsTab(
                 append("\n识别 ").append(fmtSec(t.asrMs))
                 when (t.asrBackend) {
                     "lan_pc" -> append("（电脑显卡协同）")
+                    "cloud_qwen" -> append("（千问云端）")
                     "local_fast", "local_qwen3" -> append("（本机极速模型）")
                 }
                 if (t.loadMs > 0) append("（冷装载 ").append(fmtSec(t.loadMs)).append("）")
@@ -443,6 +451,53 @@ class SettingsTab(
         modelBox.post { onContentScrolled() }
     }
 
+    private fun refreshCloud() {
+        cloudBox.removeAllViews()
+        val modes = listOf("off", "auto", "always")
+        cloudBox.addView(UiKit.item(
+            activity,
+            "什么时候用",
+            Segment(activity, listOf("不用", "太慢时", "一直用"), modes.indexOf(store.cloudWhen).coerceAtLeast(0), compact = true) { idx ->
+                if (store.cloudWhen != modes[idx]) {
+                    store.cloudWhen = modes[idx]
+                    cloudBox.postDelayed({ refreshCloud() }, 240)
+                    if (idx > 0 && !store.hasAsrKey) openApiPanel(qwen)
+                }
+            },
+        ))
+        cloudBox.addView(UiKit.line(activity))
+        val state = UiKit.label(activity, if (store.hasAsrKey) "已保存" else "未填", UiKit.FS_BODY, R.color.muted).apply {
+            setPadding(0, 0, activity.px(4), 0)
+        }
+        cloudBox.addView(UiKit.item(activity, "千问接口与测速", state, showChevron = true).apply {
+            background = UiKit.ripple(activity)
+            setOnClickListener { openApiPanel(qwen) }
+        })
+        if (store.cloudWhen == "auto") {
+            cloudBox.addView(UiKit.line(activity))
+            val waits = listOf(1500, 1800, 2500)
+            val near = waits.indices.minBy { kotlin.math.abs(waits[it] - store.cloudAfterMs) }
+            cloudBox.addView(UiKit.item(
+                activity,
+                "等多久转云端",
+                Segment(activity, listOf("1.5 秒", "1.8 秒", "2.5 秒"), near, compact = true) { store.cloudAfterMs = waits[it] },
+            ))
+        }
+        cloudBox.addView(UiKit.line(activity))
+        cloudBox.addView(UiKit.item(activity, "云端识别怎么工作", null, showChevron = true).apply {
+            background = UiKit.ripple(activity)
+            setOnClickListener {
+                BottomSheet.showHelp(
+                    activity,
+                    "云端识别",
+                    "「太慢时」平时仍用本机或电脑识别。松手后超过设定时间还没出字，就把这段录音发给阿里千问，两边谁先好用谁，球上会写「转云端」。话说得越长，等得越久，30 秒的话会多等约 2 秒。「说完后」选了「原话」时不会自动联网。\n\n" +
+                        "「一直用」每段都发给千问，连不上时退回本机模型。\n\n" +
+                        "云端的字不经过 DeepSeek 整理，只按你的词典替换，快捷短语照常能用。Key 加密保存在这台手机上。",
+                )
+            }
+        })
+    }
+
     private fun updateTrialHint() {
         val hint = trialHint ?: return
         hint.visibility = if (BallAlert.checkA11yState(activity) == A11yState.RUNNING) View.GONE else View.VISIBLE
@@ -450,6 +505,7 @@ class SettingsTab(
 
     private fun backendName(t: Core.StageTiming?) = when (t?.asrBackend) {
         "lan_pc" -> "电脑显卡"
+        "cloud_qwen" -> "千问云端"
         "local_sme2" -> "手机满血模型"
         "local_fast", "local_qwen3" -> "手机极速模型"
         else -> ""
@@ -659,18 +715,51 @@ class SettingsTab(
         }
     }
 
-    private fun openApiPanel() {
-        BottomSheet(activity, "DeepSeek 接口与测速") { _, body ->
+    /** 一个要填 Key 的云端接口：DeepSeek 整理，或者千问识别。 */
+    private class Api(
+        val name: String,
+        val model: String,
+        val site: String,
+        val get: () -> String,
+        val set: (String) -> Unit,
+        val test: (String) -> String,
+    )
+
+    private val deepSeek = Api("DeepSeek", Core.CLOUD_MODEL, "", { store.apiKey }, {
+        store.apiKey = it
+        keyState.text = if (store.hasApiKey) "已保存" else "未填"
+    }) { Core.testApi(Core.API, it, Core.CLOUD_MODEL) }
+
+    private val qwen = Api("千问", "qwen-audio-4-asr", "https://platform.qianwenai.com/home/api-keys", { store.asrKey }, {
+        store.asrKey = it
+        refreshCloud()
+    }) {
+        val o = JSONObject(Core.testCloud(it))
+        val error = o.optString("error")
+        o.put("ok", error.isEmpty()).put("message", error).toString()
+    }
+
+    private fun openApiPanel(api: Api) {
+        BottomSheet(activity, "${api.name}接口与测速") { _, body ->
             val infoCard = UiKit.well(activity, radiusDp = 14)
-            infoCard.addView(UiKit.item(activity, "模型", UiKit.label(activity, Core.CLOUD_MODEL, UiKit.FS_HINT, R.color.muted)))
+            infoCard.addView(UiKit.item(activity, "模型", UiKit.label(activity, api.model, UiKit.FS_HINT, R.color.muted)))
             infoCard.addView(UiKit.line(activity))
-            val curKeyLabel = UiKit.numLabel(activity, maskKey(store.apiKey), UiKit.FS_HINT, R.color.muted)
+            val curKeyLabel = UiKit.numLabel(activity, maskKey(api.get()), UiKit.FS_HINT, R.color.muted)
             infoCard.addView(UiKit.item(activity, "当前密钥", curKeyLabel))
+            if (api.site.isNotEmpty()) {
+                infoCard.addView(UiKit.line(activity))
+                infoCard.addView(UiKit.item(activity, "去官网创建密钥", null, showChevron = true).apply {
+                    background = UiKit.ripple(activity)
+                    setOnClickListener {
+                        activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(api.site)))
+                    }
+                })
+            }
             body.addView(infoCard, UiKit.wide(activity, bottom = 12))
 
             val keyInput = EditText(activity).apply {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                hint = if (!store.hasApiKey) "输入 sk-… 密钥" else "输入新密钥以替换"
+                hint = if (api.get().isEmpty()) "输入 sk-… 密钥" else "输入新密钥以替换"
                 textSize = UiKit.FS_BODY
                 setTextColor(activity.getColor(R.color.ink))
                 setHintTextColor(activity.getColor(R.color.muted))
@@ -689,7 +778,7 @@ class SettingsTab(
             val testBtn = UiKit.pill(activity, "测试连通", primary = true) {}
             val saveBtn = UiKit.pill(activity, "保存密钥") {}
             val delBtn = UiKit.pill(activity, "删除", danger = true) {}
-            delBtn.visibility = if (store.hasApiKey) View.VISIBLE else View.GONE
+            delBtn.visibility = if (api.get().isNotEmpty()) View.VISIBLE else View.GONE
 
             keyInput.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -709,20 +798,18 @@ class SettingsTab(
                     statusView.setTextColor(activity.getColor(R.color.danger))
                     return@setOnClickListener
                 }
-                store.apiKey = entered
+                api.set(entered)
                 keyInput.setText("")
-                curKeyLabel.text = maskKey(store.apiKey)
-                keyState.text = "已保存"
+                curKeyLabel.text = maskKey(entered)
                 delBtn.visibility = View.VISIBLE
                 statusView.text = "密钥已加密保存，可点击「测试连通」验证"
                 statusView.setTextColor(activity.getColor(R.color.accent_ink_soft))
             }
 
             delBtn.setOnClickListener {
-                store.apiKey = ""
+                api.set("")
                 keyInput.setText("")
                 curKeyLabel.text = maskKey("")
-                keyState.text = "未填"
                 delBtn.visibility = View.GONE
                 statusView.text = "已删除保存的密钥"
                 statusView.setTextColor(activity.getColor(R.color.muted))
@@ -730,20 +817,20 @@ class SettingsTab(
 
             testBtn.setOnClickListener {
                 if (testing) return@setOnClickListener
-                val keyToTest = keyInput.text.toString().trim().ifEmpty { store.apiKey }
+                val keyToTest = keyInput.text.toString().trim().ifEmpty { api.get() }
                 if (keyToTest.isEmpty()) {
-                    statusView.text = "请先填写 DeepSeek Key"
+                    statusView.text = "请先填写${api.name} Key"
                     statusView.setTextColor(activity.getColor(R.color.danger))
                     return@setOnClickListener
                 }
                 testing = true
                 testBtn.isEnabled = false
                 testBtn.text = "测试中…"
-                statusView.text = "正在测试与 DeepSeek 的连通性…"
+                statusView.text = "正在测试与${api.name}的连通性…"
                 statusView.setTextColor(activity.getColor(R.color.muted))
                 io.execute {
                     val raw = runCatching {
-                        Core.testApi(Core.API, keyToTest, Core.CLOUD_MODEL)
+                        api.test(keyToTest)
                     }.getOrDefault("""{"ok":false,"message":"测试异常"}""")
                     val o = runCatching { JSONObject(raw) }.getOrNull() ?: JSONObject()
                     val ok = o.optBoolean("ok", false)

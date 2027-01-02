@@ -36,10 +36,17 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         fun dragEnd()
     }
 
-    enum class State { IDLE, LISTENING, WORKING, POLISHING }
+    enum class State { IDLE, LISTENING, WORKING, POLISHING, CLOUD }
+
+    private val busyText: String
+        get() = when (state) {
+            State.POLISHING -> "整理中"
+            State.CLOUD -> "转云端"
+            else -> "识别中"
+        }
 
     private val State.busy: Boolean
-        get() = this == State.WORKING || this == State.POLISHING
+        get() = this == State.WORKING || this == State.POLISHING || this == State.CLOUD
 
     var right = true
         set(v) {
@@ -160,6 +167,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
             State.LISTENING -> "正在录音，点一下结束"
             State.WORKING -> "识别中"
             State.POLISHING -> "整理中"
+            State.CLOUD -> "转云端"
         }
         if (s == State.LISTENING) bars.fill(0f)
         wake()
@@ -338,7 +346,7 @@ class BallView(context: Context, private val on: Callbacks) : FrameLayout(contex
         if (listen > 0f) drawBars(c, listen)
         if (work > 0f) {
             label.alpha = (255 * work).toInt()
-            c.drawText(if (state == State.POLISHING) "整理中" else "识别中", 0f, 4.3f * d, label)
+            c.drawText(busyText, 0f, 4.3f * d, label)
         }
         if (tick > 0f && state == State.IDLE) {
             line.color = MINT

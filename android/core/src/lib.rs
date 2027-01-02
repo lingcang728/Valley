@@ -17,7 +17,9 @@ mod bridge {
     use jni::sys::{jboolean, jint, jlong, jstring};
     use jni::{JNIEnv, JavaVM};
     use valley_store::words::{UndoStatus, UndoWordOp};
+    use valley_text::cloud_asr::CloudAsr;
     use valley_text::dict::{Dict, WordState};
+    use valley_text::speech::Decoded;
 
     use crate::asr::{self, Asr};
     use crate::dictation::{worker, Dictation, Finish, Job};
@@ -116,6 +118,7 @@ mod bridge {
         let v: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
         if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
             Ok(crate::dictation::RemotePiece {
+                backend: "lan_pc",
                 text: v.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
                 ms: v.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
                 gain_db: v.get("gain_db").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
@@ -124,6 +127,35 @@ mod bridge {
         } else {
             Err(v.get("reason").and_then(|x| x.as_str()).unwrap_or("电脑识别失败").to_string())
         }
+    }
+
+    /// 这次口述的云端识别设置，开始录音时由 Kotlin 给。
+    static CLOUD: Mutex<Option<CloudAsr>> = Mutex::new(None);
+
+    fn cloud() -> CloudAsr {
+        let mut c = CLOUD.lock().unwrap().clone().unwrap_or_default();
+        c.vocab = VOCAB.lock().map(|v| v.clone()).unwrap_or_default();
+        c
+    }
+
+    fn cloud_recognize(cloud: &CloudAsr, pcm: &[f32], live: bool) -> Result<crate::dictation::RemotePiece, String> {
+        let (text, ms, gain_db) = match cloud.piece(pcm, live)? {
+            Decoded::Piece(p) => (p.text, p.ms, p.gain_db),
+            _ => Default::default(),
+        };
+        Ok(crate::dictation::RemotePiece { backend: valley_text::cloud_asr::BACKEND, empty: text.is_empty(), text, ms, gain_db })
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_setCloud(mut env: JNIEnv, _: JClass, cloud: JString) {
+        let next = serde_json::from_str(&string(&mut env, &cloud)).ok();
+        *CLOUD.lock().unwrap() = next;
+    }
+
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_testCloud(mut env: JNIEnv, _: JClass, key: JString) -> jstring {
+        let key = string(&mut env, &key);
+        reply_res(&env, CloudAsr { key, ..Default::default() }.probe().map(|ms| serde_json::json!({ "ms": ms })))
     }
 
     fn refresh_vocab(words: &[valley_text::dict::WordEntry]) {
@@ -155,6 +187,11 @@ mod bridge {
                         },
                         Asr::prefetch,
                         |pcm: &[f32], live: bool| -> Result<Option<crate::dictation::RemotePiece>, String> {
+                            // 手动选了云端就每段都走云端；连不上时由识别线程退回本地模型。
+                            let cloud = cloud();
+                            if cloud.always() {
+                                return cloud_recognize(&cloud, pcm, live).map(Some);
+                            }
                             if !LAN_ASR.load(Ordering::Acquire) {
                                 return Ok(None);
                             }
@@ -455,14 +492,15 @@ mod bridge {
     }
 
     fn finish_take(env:&mut JNIEnv,how:&JString,current:Option<Dictation>,epoch:u64)->jstring {
-        let how: Finish = serde_json::from_str(&string(env,how)).unwrap_or_default();
+        let mut how: Finish = serde_json::from_str(&string(env,how)).unwrap_or_default();
+        how.cloud=cloud();
         let Some(d)=current else {return reply_res(env,Err::<(),String>("录音已失效".into()))};
         // 尾段这时已经在识别了，写盘和它并行，不多等。
         if !how.audio.is_empty() {
             let _=d.save_wav(Path::new(&how.audio));
         }
         let backup=d.retry_copy();
-        let out=d.finish(&current_dict(),&how);
+        let out=d.finish_or_cloud(current_dict(),how,||EPOCH.load(Ordering::SeqCst)==epoch);
         if EPOCH.load(Ordering::SeqCst)==epoch {crate::dictation::set_work_stage(0);}
         if let (Err(error),Some(backup))=(&out,backup) {
             let mut slot=LAST_FAILED.lock().unwrap();

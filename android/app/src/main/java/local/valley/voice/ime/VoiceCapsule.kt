@@ -103,7 +103,7 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
 
     private fun shape() = when (phase) {
         Dictation.Phase.RECORDING.ordinal -> Swarm.Shape.WAVE
-        VoiceService.POLISHING -> Swarm.Shape.HELIX
+        VoiceService.POLISHING, VoiceService.CLOUD -> Swarm.Shape.HELIX
         VoiceService.TRANSLATING, VoiceService.THINKING -> Swarm.Shape.KNOT
         else -> Swarm.Shape.GLOBE
     }
@@ -184,6 +184,7 @@ class VoiceCapsule(context: Context, private val on: Host) : View(context) {
 
     private fun busyLabel() = when (phase) {
         VoiceService.POLISHING -> "整理中"
+        VoiceService.CLOUD -> "转云端"
         VoiceService.TRANSLATING -> "翻译中"
         VoiceService.THINKING -> "正在想"
         else -> "识别中"

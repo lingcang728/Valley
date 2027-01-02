@@ -18,10 +18,12 @@ import kotlin.concurrent.thread
 class Dictation(private val context: Context, private val store: Store, private val ui: Ui) {
     enum class Phase { IDLE, RECORDING, WORKING }
     enum class Start { OK, BUSY, SETUP }
+    /** WORKING 时具体在忙什么。CLOUD 是本地太慢、已经转给云端识别。 */
+    enum class Work { ASR, POLISH, CLOUD }
 
     interface Ui {
-        /** [polishing] 只在 WORKING 时有意义：本地识别完了，正在联网整理。 */
-        fun phase(phase: Phase, polishing: Boolean)
+        /** [work] 只在 WORKING 时有意义。 */
+        fun phase(phase: Phase, work: Work)
         fun deliver(out: Outcome, at: Stamp)
         fun say(text: String)
         /** 识别失败但录音还在，可以 [retry]；放弃时调 [Core.clearFailed]。 */
@@ -42,13 +44,23 @@ class Dictation(private val context: Context, private val store: Store, private 
 
     var phase = Phase.IDLE
         private set
+    private var work = Work.ASR
     val level: Float get() = mic.level
     val meter: Float get() = mic.meter
 
     private val stagePoll = object : Runnable {
         override fun run() {
             if (phase != Phase.WORKING) return
-            if (Core.workStage() >= 2) ui.phase(Phase.WORKING, true) else main.postDelayed(this, 60)
+            val now = when (Core.workStage()) {
+                2 -> Work.POLISH
+                3 -> Work.CLOUD
+                else -> Work.ASR
+            }
+            if (now != work) {
+                work = now
+                ui.phase(Phase.WORKING, now)
+            }
+            main.postDelayed(this, 60)
         }
     }
 
@@ -79,7 +91,7 @@ class Dictation(private val context: Context, private val store: Store, private 
             return Start.BUSY
         }
         val model = Core.model(context)
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || model == null) {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || (model == null && !store.cloudAlways)) {
             unprime()
             return Start.SETUP
         }
@@ -92,8 +104,8 @@ class Dictation(private val context: Context, private val store: Store, private 
         phase = Phase.RECORDING
         startedAt = System.currentTimeMillis()
         ui.keepScreenOn(true)
-        ui.phase(phase, false)
-        Core.start(model.path, seq)
+        ui.phase(phase, Work.ASR)
+        Core.start(model?.path.orEmpty(), seq)
         val ready = primed
         primed = null
         val token = ready?.first ?: mic.reserve()
@@ -111,8 +123,15 @@ class Dictation(private val context: Context, private val store: Store, private 
         }
         LanAsr.attach(context.applicationContext)
         val how = how(app)
+        val always = store.cloudAlways
         // 180ms 极速探活：电脑在线锁定 LAN GPU 通道，不在家立刻预热本机模型；绝不卡录音。
         thread(name = "valley-lan-probe") {
+            Core.setCloud(JSONObject().put("when", store.cloudWhen).put("key", store.asrKey).put("after_ms", store.cloudAfterMs).toString())
+            if (always) {
+                // 每段都走云端，不占内存预热本机模型，也不提前整理。
+                if (current(seq)) Core.ensureStoreSync(context)
+                return@thread
+            }
             val lan = LanAsr.probe(context)
             if (!current(seq)) return@thread
             Core.setLanAsr(lan)
@@ -128,7 +147,7 @@ class Dictation(private val context: Context, private val store: Store, private 
             Core.ensureStoreSync(context)
             Core.polishAhead(how, seq)
         }
-        if (store.deep && store.readScreen && store.hasApiKey) {
+        if (store.deep && store.readScreen && store.hasApiKey && !always) {
             screen = reader
             if (reader != null) reader.start { store.apiKey.isNotBlank() }
             else if (around != null) Core.pushScreen("", around.first, around.second, "", 0)
@@ -175,7 +194,8 @@ class Dictation(private val context: Context, private val store: Store, private 
             val how = how(app, if (store.keepAudio) Recordings.pending(context, seq).path else "")
             fun process(retry: Boolean, tap: Long) {
                 if (!current(seq)) return
-                val out = Outcome(if (retry) Core.retryFailed(how) else Core.finish(how, seq))
+                val asked = JSONObject(how).put("waited_ms", SystemClock.elapsedRealtime() - tap).toString()
+                val out = Outcome(if (retry) Core.retryFailed(asked) else Core.finish(asked, seq))
                 Core.logDebugOutcome(context, app, out)
                 if (out.error.isNotEmpty() || out.text.isBlank()) Recordings.pending(context, seq).delete()
                 // 立刻切回主线程先上屏，绝不让 SQLite 写盘阻塞出字。
@@ -230,7 +250,8 @@ class Dictation(private val context: Context, private val store: Store, private 
 
     private fun working() {
         phase = Phase.WORKING
-        ui.phase(phase, false)
+        work = Work.ASR
+        ui.phase(phase, work)
         main.removeCallbacks(stagePoll)
         main.postDelayed(stagePoll, 60)
     }
@@ -242,7 +263,7 @@ class Dictation(private val context: Context, private val store: Store, private 
         main.removeCallbacks(stagePoll)
         Core.rest(context)
         ui.keepScreenOn(false)
-        ui.phase(phase, false)
+        ui.phase(phase, Work.ASR)
     }
 
     private fun save(out: Outcome, at: Stamp, started: Long, app: String?, deep: Boolean, seq: Long) {

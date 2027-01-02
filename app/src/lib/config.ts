@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core'
 
 /** faithful 忠实听写（纯本地）/ deep 整理（DeepSeek API）。本地整理 2026-12-15 删了。 */
 export type Mode = 'faithful' | 'deep'
+/** 云端识别：off 不用 / auto 本地太慢才用 / always 一直用。 */
+export type CloudWhen = 'off' | 'auto' | 'always'
 export type Trigger = 'toggle' | 'hold'
 export type TypelessMode = 'off' | 'shadow' | 'both'
 export type PolishStyle = 'general' | 'agent' | 'chat' | 'formal' | 'faithful'
@@ -58,6 +60,9 @@ export interface Config {
   api_base: string
   api_key: string
   api_model: string
+  cloud_when: CloudWhen
+  cloud_key: string
+  cloud_after_ms: number
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -79,6 +84,9 @@ export const DEFAULT_CONFIG: Config = {
   api_base: 'https://api.deepseek.com',
   api_key: '',
   api_model: 'deepseek-flash',
+  cloud_when: 'auto',
+  cloud_key: '',
+  cloud_after_ms: 1800,
 }
 
 export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -112,7 +120,7 @@ function readLocalConfig(): Config {
     const saved = JSON.parse(raw) as Partial<Config>
     // 本地副本只为首屏不闪，真值在 Rust。读出来的 API key 一律清空：publishConfig 遇到相同配置不重写，
     // 不清空的话，旧副本里残留的 key 会一直留在 WebView 存储里。
-    return { ...normalizeConfig(saved), mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '' }
+    return { ...normalizeConfig(saved), mode: saved.mode === 'faithful' ? 'faithful' : 'deep', api_key: '', cloud_key: '' }
   } catch {
     return DEFAULT_CONFIG
   }
@@ -132,7 +140,7 @@ function publishConfig(next: Config) {
   cachedConfig = next
   try {
     // API key 不进 WebView 的本地存储，只在 Rust 的 config.json 里。
-    localStorage.setItem(LS_KEY, JSON.stringify({ ...next, api_key: '' }))
+    localStorage.setItem(LS_KEY, JSON.stringify({ ...next, api_key: '', cloud_key: '' }))
   } catch {
     // ignore storage errors
   }

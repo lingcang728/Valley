@@ -982,6 +982,7 @@ dependencies = [
 name = "valley-text"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "pinyin",
  "regex",
  "serde",

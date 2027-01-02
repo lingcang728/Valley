@@ -4,9 +4,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use valley_text::cloud_asr::{self, CloudAsr};
 use valley_text::dict::Dict;
 use valley_text::pipeline;
 use valley_text::polish::{ApiUsage, DeepApi, PolishStyle};
@@ -17,7 +18,7 @@ use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts, Piec
 const RATE: u32 = 16_000;
 /// 每多录半秒才看一次能不能切。
 const CHECK_EVERY: usize = 8_000;
-/// 界面阶段：0 空闲，1 本地识别中，2 云端整理中。
+/// 界面阶段：0 空闲，1 识别中，2 云端整理中，3 本地太慢、已转云端识别。
 static WORK_STAGE: AtomicU8 = AtomicU8::new(0);
 
 pub fn work_stage() -> u8 {
@@ -35,8 +36,9 @@ pub struct DecodedPiece {
     pub backend: String,
 }
 
-/// 局域网电脑识别返回的单段结果。
+/// 局域网电脑或云端识别返回的单段结果。
 pub struct RemotePiece {
+    pub backend: &'static str,
     pub text: String,
     pub ms: u64,
     pub gain_db: f32,
@@ -134,7 +136,7 @@ pub fn worker<R>(
                                     gain_db: remote_piece.gain_db,
                                 })
                             };
-                            return Ok(DecodedPiece { piece, load_ms: 0, queue_ms, backend: "lan_pc".into() });
+                            return Ok(DecodedPiece { piece, load_ms: 0, queue_ms, backend: remote_piece.backend.into() });
                         }
                     }
                     let mut load_ms = load_wait_ms;
@@ -190,6 +192,20 @@ pub struct Finish {
     pub style: PolishStyle,
     /// 把这次的原始声音写成 WAV 的位置；空着就不留录音。
     pub audio: String,
+    /// 从手指点「说完了」到调用收尾已经过去的毫秒数，云端兜底的时限从点下去那一刻算。
+    pub waited_ms: u64,
+    /// 云端识别设置。
+    pub cloud: CloudAsr,
+}
+
+/// 这次用了云端识别的话，为什么用、花了多久。
+#[derive(Serialize, Default, Debug)]
+pub struct CloudNote {
+    /// manual 手动选了云端 / slow 本地太慢 / failed 本地识别失败
+    pub why: &'static str,
+    pub ms: u64,
+    /// 松手后多久启动的云端。
+    pub after_ms: u64,
 }
 
 #[derive(Serialize, Default, Debug)]
@@ -222,8 +238,10 @@ pub struct Outcome {
     pub asr_queue_ms: u64,
     /// 每一段推理耗时（毫秒）。
     pub piece_ms: Vec<u64>,
-    /// 识别后端：lan_pc / local_sme2 / local_fast。
+    /// 识别后端：lan_pc / local_sme2 / local_fast / cloud_qwen。
     pub asr_backend: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudNote>,
 }
 
 impl Finish {
@@ -410,6 +428,85 @@ impl Dictation {
         }
     }
 
+    /// 收尾，本地太慢或失败时让云端接手，谁先好用谁。`alive` 返回 false 表示用户已经取消，不再把录音发出去。
+    pub fn finish_or_cloud(self, dict: Arc<Dict>, how: Finish, alive: impl Fn() -> bool) -> Result<Outcome, String> {
+        if !how.deep || !how.cloud.fallback() || self.pcm.is_empty() {
+            return self.finish(&dict, &how);
+        }
+        enum Side {
+            Local(Result<Outcome, String>),
+            Cloud(Result<Vec<(String, bool)>, String>, u64),
+        }
+        let tapped = Instant::now().checked_sub(Duration::from_millis(how.waited_ms)).unwrap_or_else(Instant::now);
+        let audio = Duration::from_secs_f64(self.pcm.len() as f64 / RATE as f64);
+        let limit = how.cloud.patience(audio);
+        let pcm = self.pcm.clone();
+        let cancelled = self.cancelled.clone();
+        let cloud = how.cloud.clone();
+        let style = how.style.as_str().to_string();
+        let (tx, rx) = mpsc::channel();
+        let local = tx.clone();
+        let local_dict = dict.clone();
+        set_work_stage(1);
+        std::thread::spawn(move || {
+            let _ = local.send(Side::Local(self.finish(&local_dict, &how)));
+        });
+        let (why, mut local_error) = match rx.recv_timeout(limit.saturating_sub(tapped.elapsed())) {
+            Ok(Side::Local(Ok(out))) => return Ok(out),
+            Ok(Side::Local(Err(e))) => ("failed", Some(e)),
+            _ => ("slow", None),
+        };
+        if !alive() {
+            cancelled.store(true, Ordering::Release);
+            return Err("已取消".into());
+        }
+        set_work_stage(3);
+        let after_ms = tapped.elapsed().as_millis() as u64;
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let got = cloud.whole(&pcm);
+            let _ = tx.send(Side::Cloud(got, t.elapsed().as_millis() as u64));
+        });
+        let mut cloud_done = false;
+        loop {
+            match rx.recv().map_err(|_| "识别线程已退出".to_string())? {
+                Side::Local(Ok(out)) => return Ok(out),
+                Side::Local(Err(e)) if cloud_done => return Err(e),
+                Side::Local(Err(e)) => local_error = Some(e),
+                // 云端没听到人声时以本地的判断为准。
+                Side::Cloud(Ok(segments), ms) if !segments.is_empty() => {
+                    cancelled.store(true, Ordering::Release);
+                    let faithful = pipeline::cloud(&dict, &segments);
+                    let raw = segments.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" ");
+                    return Ok(Outcome {
+                        text: dict.snippet(&raw).unwrap_or_else(|| faithful.text.clone()),
+                        raw,
+                        faithful: faithful.text,
+                        segments: segments.len(),
+                        pieces: segments.into_iter().map(|s| s.0).collect(),
+                        style,
+                        audio_ms: audio.as_millis() as u64,
+                        asr_ms: ms,
+                        asr_wait_ms: after_ms + ms,
+                        piece_ms: vec![ms],
+                        asr_backend: cloud_asr::BACKEND.into(),
+                        cloud: Some(CloudNote { why, ms, after_ms }),
+                        ..Default::default()
+                    });
+                }
+                Side::Cloud(..) => {
+                    cloud_done = true;
+                    if let Some(e) = local_error.take() {
+                        return Err(e);
+                    }
+                    if !cancelled.load(Ordering::Acquire) {
+                        set_work_stage(1);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn finish(mut self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
         set_work_stage(1);
         let released = self.released_at.unwrap_or_else(Instant::now);
@@ -426,12 +523,14 @@ impl Dictation {
         let mut max_gain = 0.0f32;
         let mut failed = None;
         let mut asr_backend = String::new();
+        let mut backends = Vec::new();
         for Part { rx, overlapped, got } in std::mem::take(&mut self.parts) {
             match got.unwrap_or_else(|| rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into()))) {
                 Ok(decoded) => {
                     load_ms += decoded.load_ms;
                     asr_queue_ms += decoded.queue_ms;
                     if let Some(piece) = decoded.piece {
+                        backends.push(decoded.backend.clone());
                         if asr_backend.is_empty() || asr_backend == "lan_pc" || decoded.backend != "lan_pc" {
                             if asr_backend != decoded.backend {
                                 asr_backend = decoded.backend.clone();
@@ -458,7 +557,12 @@ impl Dictation {
         };
         let gain_db = (max_gain * 10.0).round() / 10.0;
         let style = how.style.as_str().to_string();
-        let faithful = pipeline::faithful(dict, &segments);
+        // 手动选了云端时，只要有一段是云端认的，就整段不再整理。
+        let by_cloud = backends.contains(&cloud_asr::BACKEND.to_string());
+        let faithful = if by_cloud { pipeline::cloud(dict, &segments) } else { pipeline::faithful(dict, &segments) };
+        if by_cloud {
+            asr_backend = cloud_asr::BACKEND.into();
+        }
         if faithful.text.trim().is_empty() {
             return match failed {
                 Some(e) => Err(e),
@@ -497,11 +601,12 @@ impl Dictation {
             asr_queue_ms,
             piece_ms,
             asr_backend,
+            cloud: by_cloud.then_some(CloudNote { why: "manual", ms: asr_ms, after_ms: 0 }),
             ..Default::default()
         };
         if let Some(expansion)=dict.snippet(&out.raw) {
             out.text=expansion;
-        } else if how.deep {
+        } else if how.deep && !by_cloud && !self.cancelled.load(Ordering::Acquire) {
             let screen = self.screen_text(&faithful.text);
             let ask = how.ask(dict, faithful, screen);
             if ask.api.ready() {
@@ -623,6 +728,54 @@ mod tests {
         let mut long=Dictation::new(start(|_,_|Ok(String::new())));
         long.pcm.resize(120*16000+1,0.0);
         assert!(long.retry_copy().is_none());
+    }
+
+    fn with_cloud(url: String, after_ms: u64) -> Finish {
+        let cloud = CloudAsr { key: "k".into(), after_ms, url: Some(url), ..Default::default() };
+        Finish { deep: true, cloud, ..Default::default() }
+    }
+
+    #[test]
+    fn slow_local_hands_over_to_cloud_without_polish() {
+        let (url, seen) = cloud_asr::fake_server(200, r#"{"text":"嗯，云端认的。"}"#, Duration::ZERO);
+        let slow = || {
+            let mut d = Dictation::new(start(|_, _| {
+                std::thread::sleep(Duration::from_millis(900));
+                Ok("本地认的".into())
+            }));
+            d.push(&voice(2));
+            d
+        };
+        let out = slow().finish_or_cloud(Arc::default(), with_cloud(url.clone(), 100), || true).unwrap();
+        assert_eq!((out.text.as_str(), out.asr_backend.as_str()), ("嗯，云端认的。", "cloud_qwen"));
+        assert!(out.polish_chunks.is_empty() && out.note.is_empty(), "{out:?}");
+        assert_eq!(out.cloud.unwrap().why, "slow");
+        // 取消以后不再把录音发出去。
+        assert!(slow().finish_or_cloud(Arc::default(), with_cloud(url.clone(), 100), || false).is_err());
+        // 忠实听写不联网，再慢也等本地。
+        let faithful = Finish { deep: false, ..with_cloud(url, 100) };
+        assert!(slow().finish_or_cloud(Arc::default(), faithful, || true).unwrap().text.contains("本地"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cloud_is_tried_when_local_fails_and_never_loses_the_local_answer() {
+        let (ok, _) = cloud_asr::fake_server(200, r#"{"text":"云端认的"}"#, Duration::ZERO);
+        let (bad, _) = cloud_asr::fake_server(500, "{}", Duration::ZERO);
+        let broken = || {
+            let mut d = Dictation::new(start(|_, _| Err("坏了".into())));
+            d.push(&voice(2));
+            d
+        };
+        let out = broken().finish_or_cloud(Arc::default(), with_cloud(ok, 60_000), || true).unwrap();
+        assert_eq!((out.text.as_str(), out.cloud.unwrap().why), ("云端认的", "failed"));
+        assert_eq!(broken().finish_or_cloud(Arc::default(), with_cloud(bad.clone(), 60_000), || true).unwrap_err(), "坏了");
+        let mut d = Dictation::new(start(|_, _| {
+            std::thread::sleep(Duration::from_millis(600));
+            Ok("本地认的".into())
+        }));
+        d.push(&voice(2));
+        assert!(d.finish_or_cloud(Arc::default(), with_cloud(bad, 50), || true).unwrap().text.contains("本地"));
     }
 
     #[test]

@@ -104,6 +104,25 @@ class Store(context: Context) {
         get() = prefs.getString("key", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
         set(v) = prefs.edit().putString("key", v.trim().ifEmpty { null }?.let(::seal)).apply()
 
+    /** 云端识别：off 只用本地 / auto 本地太慢才用云端（默认）/ always 一直用云端。没填千问 Key 时都等于 off。 */
+    var cloudWhen: String
+        get() = prefs.getString("cloud_when", "auto").orEmpty().ifBlank { "auto" }
+        set(v) = prefs.edit().putString("cloud_when", v).apply()
+
+    /** 短话松手后等这么久还没出字就启动云端，长话自动放宽。 */
+    var cloudAfterMs: Int
+        get() = prefs.getInt("cloud_after_ms", 1800)
+        set(v) = prefs.edit().putInt("cloud_after_ms", v).apply()
+
+    val hasAsrKey: Boolean get() = prefs.contains("asr_key")
+
+    /** 千问识别的 Key，和 DeepSeek 的分开存。 */
+    var asrKey: String
+        get() = prefs.getString("asr_key", null)?.let { runCatching { open(it) }.getOrNull() }.orEmpty()
+        set(v) = prefs.edit().putString("asr_key", v.trim().ifEmpty { null }?.let(::seal)).apply()
+
+    val cloudAlways: Boolean get() = cloudWhen == "always" && hasAsrKey
+
     /** 历史卡片手动翻译记住的目标语言代码（首次默认英语）。 */
     var translateLang: String
         get() = prefs.getString("translate_lang", "en").orEmpty().ifBlank { "en" }

@@ -125,6 +125,11 @@ pub fn with<R>(f: impl FnOnce(&Dict) -> R) -> R {
     f(&cell().read().unwrap().dict)
 }
 
+/// 给云端识别当热词的专名。
+pub fn hot_words() -> Vec<String> {
+    get_words().map(|f| valley_text::vocab_bias::top_terms(&f.words, 30)).unwrap_or_default()
+}
+
 pub fn get_words() -> Result<WordsFile, String> {
     let st = cell().read().unwrap();
     st.ensure_loaded()?;

@@ -28,6 +28,13 @@ pub fn segment(dict: &Dict, prev_raw: &str, raw: &str, overlapped: bool) -> Segm
     Segment { raw: raw.to_string(), aliased, hits }
 }
 
+/// 云端识别的一段：只去掉和上一段重叠的开头、替换词典词，其余文字原样保留（用户 2027-01-02 定）。
+pub fn cloud_segment(dict: &Dict, prev_raw: &str, raw: &str, overlapped: bool) -> Segment {
+    let raw = if overlapped { text::drop_overlap(prev_raw, raw) } else { raw }.trim();
+    let (aliased, hits) = dict.apply(raw);
+    Segment { raw: raw.to_string(), aliased, hits }
+}
+
 /// 整段的忠实结果。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Faithful {
@@ -41,10 +48,19 @@ pub struct Faithful {
 
 /// 按顺序处理整段口述的各段识别原文。`segments[i].1` 表示第 i 段开头带着上一段末尾。
 pub fn faithful(dict: &Dict, segments: &[(String, bool)]) -> Faithful {
+    joined(segments, |prev, raw, overlapped| segment(dict, prev, raw, overlapped))
+}
+
+/// 同 [`faithful`]，但各段来自云端识别，见 [`cloud_segment`]。
+pub fn cloud(dict: &Dict, segments: &[(String, bool)]) -> Faithful {
+    joined(segments, |prev, raw, overlapped| cloud_segment(dict, prev, raw, overlapped))
+}
+
+fn joined(segments: &[(String, bool)], each: impl Fn(&str, &str, bool) -> Segment) -> Faithful {
     let mut out = Faithful::default();
     let mut prev_raw = "";
     for (raw, overlapped) in segments {
-        let seg = segment(dict, prev_raw, raw, *overlapped);
+        let seg = each(prev_raw, raw, *overlapped);
         prev_raw = raw;
         for h in seg.hits {
             if !out.hits.contains(&h) {
@@ -107,5 +123,9 @@ mod tests {
         assert_eq!(f.hits, ["VioRelay"]);
         let one = segment(&dict, "", "BioRelay", false);
         assert_eq!((one.raw.as_str(), one.aliased.as_str()), ("BioRelay", "VioRelay"));
+        // 云端的字除了词典词，一个都不动。
+        let c = cloud(&dict, &[("嗯，我们打开BioRelay看看效果".into(), false), ("看看效果怎么样".into(), true)]);
+        assert!(c.text.starts_with('嗯') && c.text.contains("VioRelay"), "{c:?}");
+        assert_eq!(c.text.matches("看看效果").count(), 1, "{c:?}");
     }
 }

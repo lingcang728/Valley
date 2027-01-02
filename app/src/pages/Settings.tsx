@@ -20,6 +20,7 @@ import {
   type PolishStyle,
   type Trigger,
   type TypelessMode,
+  type CloudWhen,
 } from '@/lib/config'
 import { captureHotkey } from '@/lib/hotkey'
 import { Envelope, HEARING_LABEL, openMeter, verdict, whisperTest, type Hearing, type WhisperTest } from '@/lib/level'
@@ -82,11 +83,36 @@ const TYPELESS_LABELS: Record<TypelessMode, string> = {
   both: '同时显示',
 }
 
+const CLOUD_MODES: { value: CloudWhen; label: string }[] = [
+  { value: 'off', label: '不用' },
+  { value: 'auto', label: '太慢时' },
+  { value: 'always', label: '一直用' },
+]
+
+const CLOUD_WAITS = [
+  { value: '1500', label: '1.5 秒' },
+  { value: '1800', label: '1.8 秒' },
+  { value: '2500', label: '2.5 秒' },
+]
+
+const CLOUD_HELP = `#### 太慢时
+平时用本地识别。松键后超过设定时间还没出字（包括 DeepSeek 卡住），就把这段录音发给阿里千问，两边**谁先好用谁**，胶囊会写「转云端」。话说得越长等得越久，30 秒的话多等约 2 秒。忠实听写不会自动联网。
+
+#### 一直用
+每段都发给千问，连不上时退回本地识别。
+
+云端的字不经过 DeepSeek，只按词典替换，快捷短语照常能用。官网价每秒 0.0002 元，一分钟约 1 分钱。
+
+在 [千问控制台](https://platform.qianwenai.com/home/api-keys) 创建 API Key，地域选华北2（北京）。`
+
 const MODE_HELP = `#### 忠实听写
 完全在本机：原话照写，只去掉**嗯、呃**和口吃式重复，词典词自动改对。
 
 #### 整理
-去口水词、处理改口、自动分段。录音时会多次读取前台窗口文字，取最多 6000 字，连同转写和候选词发给 DeepSeek API。**山谷不发送录音。**没填 API Key 或断网时用原话，胶囊上会提示。双录时 Typeless 独立处理语音。
+去口水词、处理改口、自动分段。录音时会多次读取前台窗口文字，取最多 6000 字，连同转写和候选词发给 DeepSeek API。没填 API Key 或断网时用原话，胶囊上会提示。双录时 Typeless 独立处理语音。
+
+#### 云端识别
+默认只在本地太慢时接手，把这段录音发给阿里千问。云端的字不经过 DeepSeek，只按词典替换。
 
 #### 模型
 识别：${catalog.asr.name}（本地 CUDA 12 显卡运行，约 1.64 GB）。
@@ -108,7 +134,7 @@ const AUDIO_HELP = `山谷历史库只存文字与诊断统计，不存音频。
 
 const DATA_HELP = `配置、词典与历史均存在 \`%APPDATA%\\local.valley.voice\`（API Key 明文保存在本机 \`config.json\`）。
 
-「忠实听写」全程不联网；仅在「整理」模式调用 DeepSeek API、测试连通或首次下载模型时联网，不上传麦克风录音。`
+「忠实听写」不联网，除非你把云端识别设成「一直用」。「整理」模式会调用 DeepSeek API。填了千问 Key 后，云端识别接手时会把那段录音发给阿里千问；没填就不上传录音。测试连通和首次下载模型也会联网。`
 
 /** 假桌面：胶囊浮在一张风景色上，好看清玻璃在别的窗口上的样子（全站唯一允许的裸色值）。 */
 const DESK = 'bg-[#a9c4b6] bg-[linear-gradient(155deg,#6f8f80_0%,#a9c4b6_45%,#e9dcc2_100%)]'
@@ -312,6 +338,19 @@ function CoverSummary({
           <span className="text-meta text-muted">云端整理</span>
           <span className="truncate font-medium text-ink">
             {config.mode === 'faithful' ? '纯本地 · 仅去口癖' : apiReady ? `DeepSeek · ${config.api_model}` : '未填 Key · 暂用原话'}
+          </span>
+        </div>
+        <div className="h-px bg-line" />
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-meta text-muted">云端识别</span>
+          <span className="truncate font-medium text-ink">
+            {config.cloud_when === 'off'
+              ? '不用'
+              : !config.cloud_key.trim()
+                ? '未填 Key'
+                : config.cloud_when === 'always'
+                  ? '一直用 · 千问'
+                  : `${config.cloud_after_ms / 1000} 秒没出字就接手`}
           </span>
         </div>
         <div className="h-px bg-line" />
@@ -570,6 +609,14 @@ function trouble(mode: Mode, apiReady: boolean): { label: string; tone: Tone } |
   return null
 }
 
+/** 哪些东西会发到网上，和实际行为对齐。 */
+function netUse(config: Config): string {
+  const keyed = Boolean(config.cloud_key.trim())
+  if (keyed && config.cloud_when === 'always') return '录音'
+  if (config.mode === 'faithful') return '不联网'
+  return keyed && config.cloud_when === 'auto' ? '转写、候选词、窗口文字，太慢时加录音' : '转写、候选词和窗口文字'
+}
+
 function ModeBody({ config, patch }: { config: Config; patch: (p: Partial<Config>) => Promise<Config> }) {
   const [api, setApi] = useState({ base: config.api_base, key: config.api_key, model: config.api_model })
   const [testing, setTesting] = useState(false)
@@ -627,12 +674,11 @@ function ModeBody({ config, patch }: { config: Config; patch: (p: Partial<Config
           <span className="text-body text-ink-2">{config.mode === 'faithful' ? '只去嗯、呃和重复' : 'DeepSeek API'}</span>
         </Row>
         <Row label="联网">
-          <span className="text-body text-ink-2">{config.mode === 'deep' ? '转写、候选词和窗口文字' : '不联网'}</span>
+          <span className="text-body text-ink-2">{netUse(config)}</span>
         </Row>
       </div>
 
       {config.mode === 'deep' && (
-        <>
           <div className="well grid grid-cols-1 gap-3.5 px-4 py-4 sm:grid-cols-2">
             <Field label="端点" className="sm:col-span-2" value={api.base} placeholder="https://api.deepseek.com" onChange={(base) => setApi({ ...api, base })} onBlur={save} />
             <Field label="API Key" type="password" value={api.key} placeholder="sk-…" onChange={(key) => setApi({ ...api, key })} onBlur={save} />
@@ -646,9 +692,75 @@ function ModeBody({ config, patch }: { config: Config; patch: (p: Partial<Config
               </ActionButton>
             </div>
           </div>
+      )}
 
-          <AppStyleRulesSection config={config} patch={patch} />
-        </>
+      <CloudSection config={config} patch={patch} />
+
+      {config.mode === 'deep' && <AppStyleRulesSection config={config} patch={patch} />}
+    </div>
+  )
+}
+
+/** 云端识别：本地太慢时接手，或者一直用。 */
+function CloudSection({ config, patch }: { config: Config; patch: (p: Partial<Config>) => Promise<Config> }) {
+  const [key, setKey] = useState(config.cloud_key)
+  const [testing, setTesting] = useState(false)
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  useEffect(() => setKey(config.cloud_key), [config.cloud_key])
+
+  const save = () => void patch({ cloud_key: key.trim() })
+  const test = async () => {
+    save()
+    setMsg(null)
+    if (!isTauri()) return setMsg({ ok: false, text: '在山谷桌面端里才能测试' })
+    setTesting(true)
+    try {
+      setMsg({ ok: true, text: await invoke<string>('test_cloud_asr', { key: key.trim() }) })
+    } catch (e) {
+      setMsg({ ok: false, text: String(e) })
+    } finally {
+      setTesting(false)
+    }
+  }
+  const wait = CLOUD_WAITS.reduce((a, b) =>
+    Math.abs(Number(b.value) - config.cloud_after_ms) < Math.abs(Number(a.value) - config.cloud_after_ms) ? b : a,
+  ).value
+
+  return (
+    <div className="border-t border-line pt-1">
+      <Row label="云端识别" help={CLOUD_HELP}>
+        {config.cloud_when !== 'off' && !key.trim() && <Tag tone="amber">未填 Key</Tag>}
+        <SegmentTrack
+          variant="inset"
+          ariaLabel="什么时候用云端识别"
+          items={CLOUD_MODES}
+          value={config.cloud_when}
+          onChange={(v) => void patch({ cloud_when: v })}
+        />
+      </Row>
+      {config.cloud_when === 'auto' && (
+        <Row label="等多久转云端">
+          <SegmentTrack
+            variant="inset"
+            ariaLabel="等多久转云端"
+            items={CLOUD_WAITS}
+            value={wait}
+            onChange={(v) => void patch({ cloud_after_ms: Number(v) })}
+          />
+        </Row>
+      )}
+      {config.cloud_when !== 'off' && (
+        <div className="well mt-2 space-y-3.5 px-4 py-4">
+          <Field label="千问 API Key" type="password" value={key} placeholder="sk-…" onChange={setKey} onBlur={save} />
+          <div className="flex items-center justify-between gap-3">
+            <span className={`min-w-0 truncate text-body ${msg ? (msg.ok ? 'text-brand-strong' : 'text-danger') : 'text-muted'}`}>
+              {msg ? msg.text : 'qwen-audio-4-asr'}
+            </span>
+            <ActionButton disabled={testing} onClick={() => void test()}>
+              {testing ? '测试中…' : '测试连通'}
+            </ActionButton>
+          </div>
+        </div>
       )}
     </div>
   )

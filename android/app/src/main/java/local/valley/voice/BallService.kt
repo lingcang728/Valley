@@ -52,7 +52,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
 
     /** 键盘那边正在进行的口述。键盘收起后由球接着显示：点一下说完，长按取消。 */
     private val guest get() = Dictation.active?.takeIf { it !== dictation && !VoiceService.keyboardShown }
-    private var polishing = false
+    private var work = Dictation.Work.ASR
     private var was = Target(null, 0)
     private var lastNote = ""
     private var probeReceiver: BroadcastReceiver? = null
@@ -386,11 +386,15 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
     private fun face() = when (guest?.phase ?: phase) {
         Dictation.Phase.IDLE -> BallView.State.IDLE
         Dictation.Phase.RECORDING -> BallView.State.LISTENING
-        Dictation.Phase.WORKING -> if (polishing) BallView.State.POLISHING else BallView.State.WORKING
+        Dictation.Phase.WORKING -> when (work) {
+            Dictation.Work.POLISH -> BallView.State.POLISHING
+            Dictation.Work.CLOUD -> BallView.State.CLOUD
+            else -> BallView.State.WORKING
+        }
     }
 
-    override fun phase(phase: Dictation.Phase, polishing: Boolean) {
-        this.polishing = polishing
+    override fun phase(phase: Dictation.Phase, work: Dictation.Work) {
+        this.work = work
         ball?.show(face())
         if (phase == Dictation.Phase.IDLE) settleSoon()
     }

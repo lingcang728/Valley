@@ -22,6 +22,9 @@ object Core {
     external fun start(modelPath: String, seq: Long)
     external fun polishAhead(how: String, seq: Long)
     external fun setLanAsr(on: Boolean)
+    /** 这次口述的云端识别设置：{when, key, after_ms}。 */
+    external fun setCloud(cloud: String)
+    external fun testCloud(key: String): String
     external fun push(samples: ShortArray, n: Int)
     external fun pushScreen(title: String, before: String, after: String, visible: String, ms: Int)
     external fun probeScreen(title: String, before: String, after: String, visible: String): String
@@ -268,6 +271,7 @@ object Core {
         if (out.usage != null) {
             meta.put("deep_usage", out.usage)
         }
+        if (out.cloud != null) meta.put("cloud", out.cloud)
         val kind = if (deep) "deep" else "faithful"
         val res = runCatching {
             JSONObject(
@@ -343,6 +347,8 @@ class Outcome(json: String) {
     val asrQueueMs: Long = o.optLong("asr_queue_ms")
     val pieceMs: JSONArray = o.optJSONArray("piece_ms") ?: JSONArray()
     val asrBackend: String = o.optString("asr_backend")
+    /** 用了云端识别时才有：{why, ms, after_ms}。 */
+    val cloud: JSONObject? = o.optJSONObject("cloud")
     val timing: String =
         "audio=$audioMs asr=$asrMs wait=$asrWaitMs load=$loadMs queue=$asrQueueMs polish=$polishMs segs=$segments gain=$gainDb " +
             "screen=${screenChars}c/${screenMs}ms/${screenReads}r style=$style polished=$polished"

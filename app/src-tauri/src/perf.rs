@@ -21,7 +21,7 @@ fn cancel_dispatch() {
                 stamp.send(now).unwrap();
             }
         });
-        let mut finish = Finishing { events: &events, esc_raw: false, raw: false };
+        let mut finish = Finishing::new(&events, false);
         for _ in 0..101 {
             start.send(()).unwrap();
             assert!(finish.wait(&waiting, false).is_err());
