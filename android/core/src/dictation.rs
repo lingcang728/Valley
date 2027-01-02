@@ -258,9 +258,26 @@ impl Finish {
 }
 
 struct Part {
+    start: usize,
+    end: usize,
     rx: Receiver<Decoded>,
     overlapped: bool,
     got: Option<Decoded>,
+}
+
+/// 本地收尾失败：可能是整段都没认出来，也可能是长口述补认后仍有缺段（此时 `partial` 保留已认出的文字）。
+struct LocalFail {
+    err: String,
+    partial: Option<Outcome>,
+}
+
+impl LocalFail {
+    fn into_result(self) -> Result<Outcome, String> {
+        match self.partial {
+            Some(out) => Ok(out),
+            None => Err(self.err),
+        }
+    }
 }
 
 pub struct Dictation {
@@ -343,6 +360,9 @@ impl Dictation {
                 _ => break,
             }
         }
+        if segments.is_empty() {
+            return;
+        }
         let faithful = pipeline::faithful(dict, &segments);
         let screen = self.screen_text(&faithful.text);
         let ask = how.ask(dict, faithful, screen);
@@ -368,8 +388,9 @@ impl Dictation {
     fn submit(&mut self, end: usize, live: bool) {
         self.stop_prefetch.store(true, Ordering::Release);
         let lead = overlap_samples(RATE).min(self.from);
+        let start = self.from - lead;
         let (reply, rx) = mpsc::channel();
-        let pcm = self.pcm[self.from - lead..end].to_vec();
+        let pcm = self.pcm[start..end].to_vec();
         let _ = self.jobs.send(Job::Decode {
             pcm,
             live,
@@ -378,7 +399,7 @@ impl Dictation {
             cancelled: self.cancelled.clone(),
             reply,
         });
-        self.parts.push(Part { rx, overlapped: lead > 0, got: None });
+        self.parts.push(Part { start, end, rx, overlapped: lead > 0, got: None });
         self.from = end;
     }
 
@@ -436,7 +457,7 @@ impl Dictation {
         enum Side {
             /// 已经认出来，开始整理。里面是不整理时要交付的原话。
             Heard(Box<Outcome>),
-            Local(Result<Outcome, String>),
+            Local(Result<Outcome, LocalFail>),
             Cloud(Result<Vec<(String, bool)>, String>, u64),
         }
         let tapped = Instant::now().checked_sub(Duration::from_millis(how.waited_ms)).unwrap_or_else(Instant::now);
@@ -455,15 +476,15 @@ impl Dictation {
             let heard = |out: &Outcome| {
                 let _ = local.send(Side::Heard(Box::new(out.clone())));
             };
-            let _ = local.send(Side::Local(self.finish_noting(&local_dict, &how, heard)));
+            let _ = local.send(Side::Local(self.finish_noting(&local_dict, &how, true, heard)));
         });
         let mut heard: Option<(Box<Outcome>, Instant)> = None;
-        let (why, mut local_error) = loop {
+        let (why, mut local_fail) = loop {
             let wait = if heard.is_some() { limit + grace } else { limit };
             match rx.recv_timeout(wait.saturating_sub(tapped.elapsed())) {
                 Ok(Side::Heard(out)) => heard = Some((out, Instant::now())),
                 Ok(Side::Local(Ok(out))) => return Ok(out),
-                Ok(Side::Local(Err(e))) => break ("failed", Some(e)),
+                Ok(Side::Local(Err(fail))) => break ("failed", Some(fail)),
                 _ => {
                     let Some((mut out, since)) = heard else { break ("slow", None) };
                     cancelled.store(true, Ordering::Release);
@@ -493,8 +514,8 @@ impl Dictation {
                 // 录音已经发出去了，照旧谁先好用谁。
                 Side::Heard(_) => {}
                 Side::Local(Ok(out)) => return Ok(out),
-                Side::Local(Err(e)) if cloud_done => return Err(e),
-                Side::Local(Err(e)) => local_error = Some(e),
+                Side::Local(Err(fail)) if cloud_done => return fail.into_result(),
+                Side::Local(Err(fail)) => local_fail = Some(fail),
                 // 云端没听到人声时以本地的判断为准。
                 Side::Cloud(Ok(segments), ms) if !segments.is_empty() => {
                     cancelled.store(true, Ordering::Release);
@@ -518,8 +539,8 @@ impl Dictation {
                 }
                 Side::Cloud(..) => {
                     cloud_done = true;
-                    if let Some(e) = local_error.take() {
-                        return Err(e);
+                    if let Some(fail) = local_fail.take() {
+                        return fail.into_result();
                     }
                     if !cancelled.load(Ordering::Acquire) {
                         set_work_stage(1);
@@ -530,16 +551,45 @@ impl Dictation {
     }
 
     pub fn finish(self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
-        self.finish_noting(dict, how, |_| {})
+        self.finish_noting(dict, how, false, |_| {}).or_else(LocalFail::into_result)
     }
 
     /// 同 [`Dictation::finish`]；认完、开始整理之前把原话交给 `heard`。
-    fn finish_noting(mut self, dict: &Dict, how: &Finish, heard: impl FnOnce(&Outcome)) -> Result<Outcome, String> {
+    /// `allow_cloud` 为真时，若补认后仍有缺段则带着已有部分文字返回 `Err(LocalFail)`，让 `finish_or_cloud` 立即转云端。
+    fn finish_noting(
+        mut self,
+        dict: &Dict,
+        how: &Finish,
+        allow_cloud: bool,
+        heard: impl FnOnce(&Outcome),
+    ) -> Result<Outcome, LocalFail> {
         set_work_stage(1);
         let released = self.released_at.unwrap_or_else(Instant::now);
         let audio_ms = self.pcm.len() as u64 * 1000 / RATE as u64;
         if self.pcm.len() > self.from {
             self.submit(self.pcm.len(), false);
+        }
+        let mut results: Vec<(usize, usize, bool, Decoded)> = std::mem::take(&mut self.parts)
+            .into_iter()
+            .map(|Part { start, end, rx, overlapped, got }| {
+                let decoded = got.unwrap_or_else(|| rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into())));
+                (start, end, overlapped, decoded)
+            })
+            .collect();
+        // 对失败段用原声范围补认一次，放回原位，顺序与重叠去重保持一致。
+        for (start, end, _, decoded) in &mut results {
+            if decoded.is_err() && !self.cancelled.load(Ordering::Acquire) && *start < *end && *end <= self.pcm.len() {
+                let (reply, rx) = mpsc::channel();
+                let _ = self.jobs.send(Job::Decode {
+                    pcm: self.pcm[*start..*end].to_vec(),
+                    live: false,
+                    model_path: self.model_path.clone(),
+                    enqueued_at: Instant::now(),
+                    cancelled: self.cancelled.clone(),
+                    reply,
+                });
+                *decoded = rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into()));
+            }
         }
         let mut segments = Vec::new();
         let mut pieces = Vec::new();
@@ -549,10 +599,11 @@ impl Dictation {
         let mut asr_queue_ms = 0u64;
         let mut max_gain = 0.0f32;
         let mut failed = None;
+        let mut prev_failed = false;
         let mut asr_backend = String::new();
         let mut backends = Vec::new();
-        for Part { rx, overlapped, got } in std::mem::take(&mut self.parts) {
-            match got.unwrap_or_else(|| rx.recv().unwrap_or_else(|_| Err("识别线程已退出".into()))) {
+        for (_, _, overlapped, decoded) in results {
+            match decoded {
                 Ok(decoded) => {
                     load_ms += decoded.load_ms;
                     asr_queue_ms += decoded.queue_ms;
@@ -567,10 +618,15 @@ impl Dictation {
                         piece_ms.push(piece.ms);
                         max_gain = max_gain.max(piece.gain_db);
                         pieces.push(piece.text.clone());
-                        segments.push((piece.text, overlapped));
+                        // 前一段仍缺段时，本段重叠区对着缺失段，不能拿去和更早的段做重叠去重。
+                        segments.push((piece.text, overlapped && !prev_failed));
+                        prev_failed = false;
                     }
                 }
-                Err(e) => failed = Some(e),
+                Err(e) => {
+                    failed = Some(e);
+                    prev_failed = true;
+                }
             }
         }
         let asr_wait_ms = released.elapsed().as_millis() as u64;
@@ -592,7 +648,7 @@ impl Dictation {
         }
         if faithful.text.trim().is_empty() {
             return match failed {
-                Some(e) => Err(e),
+                Some(err) => Err(LocalFail { err, partial: None }),
                 None => Ok(Outcome {
                     screen_chars,
                     screen_ms: self.screen_ms,
@@ -633,6 +689,9 @@ impl Dictation {
         };
         if let Some(expansion)=dict.snippet(&out.raw) {
             out.text=expansion;
+        } else if let Some(err) = failed.as_ref().filter(|_| allow_cloud && !by_cloud) {
+            out.note = "中间有一段没识别出来".into();
+            return Err(LocalFail { err: err.clone(), partial: Some(out) });
         } else if how.deep && !by_cloud && !self.cancelled.load(Ordering::Acquire) {
             let screen = self.screen_text(&faithful.text);
             let ask = how.ask(dict, faithful, screen);
@@ -896,5 +955,178 @@ mod tests {
         assert_eq!(out.segments, 1);
         assert_eq!(out.screen_reads, 1);
         assert!(out.screen_chars > 5);
+    }
+
+    fn tone(seconds: usize, hz: f32) -> Vec<i16> {
+        let step = std::f32::consts::TAU * hz / RATE as f32;
+        (0..seconds * RATE as usize)
+            .map(|i| ((i as f32 * step).sin() * 6000.0) as i16)
+            .collect()
+    }
+
+    /// 用中间 1 秒的过零率区分第 1/2/3 段音频（不受 75 Hz 高通与首尾 160 ms 静音填充影响）。
+    fn segment_id(pcm: &[f32]) -> usize {
+        let mid = pcm.len() / 2;
+        let half = (RATE as usize / 2).min(mid);
+        let slice = &pcm[mid - half..mid + half];
+        let crossings = slice.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let hz = crossings as f32 * RATE as f32 / slice.len().max(1) as f32;
+        if hz < 450.0 {
+            1
+        } else if hz < 900.0 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn push_three_segments(d: &mut Dictation) {
+        for hz in [300.0f32, 650.0, 1200.0] {
+            let mut chunk = tone(15, hz);
+            chunk.extend([0i16; 12800]);
+            chunk.chunks(1600).for_each(|c| d.push(c));
+        }
+    }
+
+    #[test]
+    fn middle_segment_retry_succeeds_in_order_with_overlap_dedup() {
+        let seg2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seg2_c = seg2_calls.clone();
+        let tx = start(move |_, pcm| match segment_id(pcm) {
+            1 => Ok("今天早上天气很好".into()),
+            2 => {
+                // decode_piece 单次任务失败时会依次尝试增强和原音共 2 遍，第 3 遍起代表收尾补认。
+                if seg2_c.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err("中段临时失败".into())
+                } else {
+                    Ok("天气很好然后我去开会".into())
+                }
+            }
+            _ => Ok("我去开会下午写代码".into()),
+        });
+        let (ok_cloud, seen) = cloud_asr::fake_server(200, r#"{"text":"云端结果"}"#, Duration::ZERO);
+        let mut d = Dictation::new(tx);
+        push_three_segments(&mut d);
+        let out = d.finish_or_cloud(Arc::default(), with_cloud(ok_cloud, 60_000), || true).unwrap();
+        assert_eq!(out.pieces, vec!["今天早上天气很好", "天气很好然后我去开会", "我去开会下午写代码"]);
+        assert_eq!(out.text, "今天早上天气很好然后我去开会下午写代码");
+        assert!(!out.note.contains("没识别"), "{out:?}");
+        assert!(out.cloud.is_none());
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(seg2_calls.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[test]
+    fn middle_segment_retry_still_fails_hands_over_to_cloud() {
+        let seg2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seg2_c = seg2_calls.clone();
+        let tx = start(move |_, pcm| match segment_id(pcm) {
+            1 => Ok("第一段内容".into()),
+            2 => {
+                seg2_c.fetch_add(1, Ordering::SeqCst);
+                Err("中段一直失败".into())
+            }
+            _ => Ok("第三段内容".into()),
+        });
+        let (ok_cloud, seen) = cloud_asr::fake_server(200, r#"{"text":"云端完整识别结果"}"#, Duration::ZERO);
+        let mut d = Dictation::new(tx);
+        push_three_segments(&mut d);
+        let out = d.finish_or_cloud(Arc::default(), with_cloud(ok_cloud, 60_000), || true).unwrap();
+        assert_eq!(out.text, "云端完整识别结果");
+        assert_eq!(out.asr_backend, cloud_asr::BACKEND);
+        assert_eq!(out.cloud.as_ref().map(|c| c.why), Some("failed"));
+        assert!(!seen.lock().unwrap().is_empty());
+        assert!(seg2_calls.load(Ordering::SeqCst) >= 4, "failed segment should be retried once before cloud");
+    }
+
+    #[test]
+    fn middle_segment_local_and_cloud_both_fail_keeps_local_partial() {
+        let make = || {
+            let tx = start(|_, pcm| match segment_id(pcm) {
+                1 => Ok("第一段内容".into()),
+                2 => Err("中段一直失败".into()),
+                _ => Ok("第三段内容".into()),
+            });
+            let mut d = Dictation::new(tx);
+            push_three_segments(&mut d);
+            d
+        };
+        let (bad_cloud, _) = cloud_asr::fake_server(500, "{}", Duration::ZERO);
+        let out = make().finish_or_cloud(Arc::default(), with_cloud(bad_cloud, 60_000), || true).unwrap();
+        assert!(out.text.contains("第一段内容") && out.text.contains("第三段内容"), "{out:?}");
+        assert_eq!(out.note, "中间有一段没识别出来");
+        assert!(out.cloud.is_none());
+
+        let (empty_cloud, _) = cloud_asr::fake_server(200, r#"{"text":""}"#, Duration::ZERO);
+        let out = make().finish_or_cloud(Arc::default(), with_cloud(empty_cloud, 60_000), || true).unwrap();
+        assert!(out.text.contains("第一段内容") && out.text.contains("第三段内容"), "{out:?}");
+        assert_eq!(out.note, "中间有一段没识别出来");
+        assert!(out.cloud.is_none());
+    }
+
+    #[test]
+    fn middle_segment_failure_in_faithful_mode_never_calls_cloud() {
+        let seg2_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seg2_c = seg2_calls.clone();
+        let tx = start(move |_, pcm| match segment_id(pcm) {
+            1 => Ok("第一段忠实".into()),
+            2 => {
+                seg2_c.fetch_add(1, Ordering::SeqCst);
+                Err("中段失败".into())
+            }
+            _ => Ok("第三段忠实".into()),
+        });
+        let (ok_cloud, seen) = cloud_asr::fake_server(200, r#"{"text":"不应调用云端"}"#, Duration::ZERO);
+        let mut d = Dictation::new(tx);
+        push_three_segments(&mut d);
+        let faithful = Finish { deep: false, ..with_cloud(ok_cloud, 60_000) };
+        let out = d.finish_or_cloud(Arc::default(), faithful, || true).unwrap();
+        assert!(out.text.contains("第一段忠实") && out.text.contains("第三段忠实"), "{out:?}");
+        assert_eq!(out.note, "中间有一段没识别出来");
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(seg2_calls.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[test]
+    fn middle_segment_failure_when_cancelled_never_calls_cloud() {
+        let tx = start(|_, pcm| match segment_id(pcm) {
+            1 => Ok("第一段".into()),
+            2 => Err("中段失败".into()),
+            _ => Ok("第三段".into()),
+        });
+        let (ok_cloud, seen) = cloud_asr::fake_server(200, r#"{"text":"取消后不应发录音"}"#, Duration::ZERO);
+        let mut d = Dictation::new(tx);
+        push_three_segments(&mut d);
+        let res = d.finish_or_cloud(Arc::default(), with_cloud(ok_cloud, 60_000), || false);
+        assert!(res.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rolling_polish_never_skips_over_failed_middle_segment() {
+        let (deep_url, seen) = cloud_asr::fake_server(
+            200,
+            r#"{"choices":[{"message":{"content":"第一段已经整理好了。"}}]}"#,
+            Duration::ZERO,
+        );
+        let tx = start(|_, pcm| match segment_id(pcm) {
+            1 => Ok("第一段这里说满三十多个字用于触发边说边整理功能，这是第一句。第二句也说完了。".into()),
+            2 => Err("中段失败".into()),
+            _ => Ok("第三段绝不应越过缺段进入提前整理标记XYZ。".into()),
+        });
+        let mut d = Dictation::new(tx);
+        let how = Finish { deep: true, base: deep_url, key: "k".into(), model: "m".into(), ..Default::default() };
+        d.polish_ahead(how, Arc::default());
+        push_three_segments(&mut d);
+        // 等待已提交分段的后台识别完成，再触发几次 roll()。
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            d.roll();
+        }
+        let reqs = seen.lock().unwrap();
+        assert!(
+            reqs.iter().all(|r| !r.contains("XYZ")),
+            "rolling polish must not include segments after a failed middle segment: {reqs:?}"
+        );
     }
 }
