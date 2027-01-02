@@ -303,76 +303,7 @@ fn undo_learned(
     Ok(words)
 }
 
-fn open_clipboard_retry() -> Result<arboard::Clipboard, &'static str> {
-    for attempt in 0..3 {
-        if let Ok(cb) = arboard::Clipboard::new() {
-            return Ok(cb);
-        }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-    Err("剪贴板打不开")
-}
-
-fn set_clipboard_retry(cb: &mut arboard::Clipboard, text: &str) -> Result<(), &'static str> {
-    for attempt in 0..3 {
-        if cb.set_text(text.to_string()).is_ok() {
-            return Ok(());
-        }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-    Err("剪贴板写不进去")
-}
-
-fn copy_to_clipboard(text: &str) -> bool {
-    open_clipboard_retry()
-        .and_then(|mut cb| set_clipboard_retry(&mut cb, text))
-        .is_ok()
-}
-
-/// 极速无阻塞粘贴：写入剪贴板（3×25ms 退避重试防瞬时锁占用）→ 12ms 后发 Ctrl+V → 立刻返回让胶囊秒隐；
-/// 若 `restore` 为 true，后台线程 260ms 后按系统剪贴板序号校验无新复制再还原原剪贴板文字。
-fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> Result<(), &'static str> {
-    let mut cb = open_clipboard_retry()?;
-    let prev = if restore {
-        cb.get_text().ok().map(Ok).or_else(|| cb.get_image().ok()
-            .filter(|i| i.bytes.len() <= 32*1024*1024).map(|i| Err(i)))
-    } else {None};
-    clipboard::passing(text, true);
-    if let Some(Ok(t)) = &prev {
-        clipboard::passing(t, false);
-    }
-    set_clipboard_retry(&mut cb, text)?;
-    let seq_after = win::clipboard_seq();
-    clipboard::mark_own();
-    drop(cb);
-    std::thread::sleep(Duration::from_millis(12));
-    let sent = valid() && win::clipboard_seq() == seq_after && win::send_paste();
-    if let Some(p) = prev.filter(|_| sent) {
-        let expected = text.to_string();
-        std::thread::Builder::new()
-            .name("cb-restore".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(260));
-                if win::clipboard_seq() != seq_after {
-                    return;
-                }
-                if let Ok(mut cb2) = arboard::Clipboard::new() {
-                    if cb2.get_text().ok().as_deref() == Some(expected.as_str()) {
-                        if win::clipboard_seq() == seq_after {
-                            let _ = match p {Ok(t) => cb2.set_text(t), Err(i) => cb2.set_image(i)};
-                            clipboard::mark_own();
-                        }
-                    }
-                }
-            })
-            .ok();
-    }
-    if sent { Ok(()) } else { Err("目标已变化或粘贴失败") }
-}
+pub(crate) use clipboard::{copy_to_clipboard, paste_text_fast};
 
 /// 诊断开着时，把这段录音期间的说话键事件追加到 logs/keys.log（只有修饰键和说话事件，不含打出的字）。
 fn log_keys(app: &AppHandle, why: &str) {

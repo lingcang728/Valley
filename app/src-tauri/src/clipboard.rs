@@ -18,6 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 use crate::{config, win};
 
+mod borrow;
+pub use borrow::{copy_to_clipboard, open_clipboard_retry, paste_text_fast, set_clipboard_retry};
+
 type Result<T> = std::result::Result<T, String>;
 
 /// 山谷自己最后一次写剪贴板之后的序号。
@@ -75,7 +78,7 @@ pub fn typeless_pasting() {
 
 /// 剪贴板里是 Typeless 出的字：记住它；已经误记进历史的那条去掉。
 fn typeless_said(added: Option<&str>) -> Result<bool> {
-    let text = crate::open_clipboard_retry()?.get_text().map_err(|e| e.to_string())?;
+    let text = open_clipboard_retry()?.get_text().map_err(|e| e.to_string())?;
     passing(&text, true);
     let Some(id) = added.filter(|id| *id == clips::id_of("text", text.as_bytes())) else { return Ok(false) };
     store()?.delete(id)?;
@@ -174,7 +177,7 @@ fn hush() -> bool {
         }
     }
     // 可能是它出的字，也可能是它用完放回的原内容，都别从手机绕回来。
-    if let Ok(text) = crate::open_clipboard_retry().map_err(String::from).and_then(|mut cb| cb.get_text().map_err(|e| e.to_string())) {
+    if let Ok(text) = open_clipboard_retry().map_err(String::from).and_then(|mut cb| cb.get_text().map_err(|e| e.to_string())) {
         passing(&text, false);
     }
     true
@@ -182,7 +185,7 @@ fn hush() -> bool {
 
 /// 返回记下的那条，以及历史里原来有没有它（没有是 true）。
 fn capture() -> Result<Option<(Clip, bool)>> {
-    let mut cb = crate::open_clipboard_retry()?;
+    let mut cb = open_clipboard_retry()?;
     // Word、Excel 会同时放文字和截图，有文字就只要文字。
     if let Ok(text) = cb.get_text() {
         if passed(&text) == Some(true) {
@@ -270,7 +273,7 @@ fn decode(data: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
 
 /// 放进系统剪贴板，接着就能 Ctrl+V。
 fn place(s: &Clips, c: &Clip) -> Result<()> {
-    let mut cb = crate::open_clipboard_retry()?;
+    let mut cb = open_clipboard_retry()?;
     if c.kind == "image" {
         let data = std::fs::read(s.file(&c.id)).map_err(|_| "图片文件不在了")?;
         let (px, w, h) = decode(&data)?;
@@ -281,7 +284,7 @@ fn place(s: &Clips, c: &Clip) -> Result<()> {
             let _ = also_files(&[p]);
         }
     } else {
-        crate::set_clipboard_retry(&mut cb, &c.body)?;
+        set_clipboard_retry(&mut cb, &c.body)?;
         drop(cb);
     }
     mark_own();
@@ -340,7 +343,7 @@ pub fn put_files(paths: &[PathBuf]) -> Result<()> {
     if paths.is_empty() {
         return Err("文件不在了".into());
     }
-    let mut cb = crate::open_clipboard_retry()?;
+    let mut cb = open_clipboard_retry()?;
     let one = match paths {
         [p] if std::fs::metadata(p).is_ok_and(|m| m.len() <= clips::MAX_IMAGE as u64) => std::fs::read(p).ok().filter(|d| mime_of(d).is_some()).and_then(|d| decode(&d).ok()),
         _ => None,
