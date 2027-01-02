@@ -2,15 +2,17 @@
 //! - `restore = true` 时按白名单完整备份原有格式，写入听写文字时带 Windows 隐私/免历史标记；
 //! - 粘贴后仅在剪贴板序号与文字均未变化时，在单次 `OpenClipboard` 内写回原格式并带三项免历史标记；
 //! - `restore = false` 与普通复制不带免历史标记。
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arboard::SetExtWindows;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
+#[cfg(test)]
+use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
@@ -22,6 +24,8 @@ use crate::win;
 
 /// 剪贴板快照允许保存的最大总字节数（沿用原有 32 MiB 上限）。
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+/// 可选富文本格式（HTML、RTF）的总读取时间预算。
+const RICH_FORMAT_BUDGET: Duration = Duration::from_millis(80);
 const EXCLUDE_ZERO: [u8; 4] = 0u32.to_ne_bytes();
 
 /// 一次 `OpenClipboard` 会话的 RAII 锁。
@@ -200,16 +204,55 @@ unsafe fn set_hglobal_format(fmt: u32, data: &[u8]) -> bool {
     true
 }
 
-/// 在当前已打开的剪贴板里按白名单捕获快照（不枚举读取未知格式，避免触发 Office 延迟渲染卡顿）。
+/// 判断可选富文本格式（HTML、RTF）已耗时间是否仍在总预算内。
+#[inline]
+fn within_rich_budget(elapsed: Duration, budget: Duration) -> bool {
+    elapsed < budget
+}
+
+/// 按顺序读取可选富文本格式（HTML、RTF），每次读取前检查是否仍在 `budget` 内；超时即跳过剩余项。
+/// 单次 `GetClipboardData` 无法中途打断，不为此另开线程。
+fn read_within_budget(
+    formats: &[u32],
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut read_one: impl FnMut(u32),
+) {
+    for &fmt in formats {
+        if fmt == 0 {
+            continue;
+        }
+        if !within_rich_budget(elapsed(), budget) {
+            break;
+        }
+        read_one(fmt);
+    }
+}
+
+/// 按白名单捕获剪贴板快照：
+/// `EnumClipboardFormats` 只枚举现有格式 ID，不触发延迟渲染；但读取具体格式调用 `GetClipboardData`
+/// 仍会触发来源程序（如 Word / Excel）当场生成数据。因此有文字或文件清单时不再读图片，
+/// 且可选的 HTML、RTF 共享 80 ms 读取预算（单次 `GetClipboardData` 无法中途打断，不为此另开线程）。
 pub(crate) fn capture_snapshot() -> Option<Snapshot> {
     capture_snapshot_bounded(MAX_SNAPSHOT_BYTES)
 }
 
 fn capture_snapshot_bounded(max_bytes: usize) -> Option<Snapshot> {
+    let mut rich_started: Option<Instant> = None;
+    capture_snapshot_with(max_bytes, RICH_FORMAT_BUDGET, || {
+        rich_started.get_or_insert_with(Instant::now).elapsed()
+    })
+}
+
+fn capture_snapshot_with(
+    max_bytes: usize,
+    rich_budget: Duration,
+    elapsed_rich: impl FnMut() -> Duration,
+) -> Option<Snapshot> {
     let _lock = ClipboardLock::open_retry().ok()?;
     let known = KnownFormats::get();
 
-    // 仅枚举当前真正存在的格式 ID，不触发任何延迟渲染。
+    // EnumClipboardFormats 仅枚举格式 ID，不触发延迟渲染；真正触发延迟渲染的是下面的 GetClipboardData。
     let mut present = Vec::new();
     let mut cur = 0u32;
     loop {
@@ -238,41 +281,48 @@ fn capture_snapshot_bounded(max_bytes: usize) -> Option<Snapshot> {
         true
     };
 
-    // 1. 文字与富文本
+    // 1. 主内容（不受 80 ms 预算限制）：先 Unicode 文字或文件清单（含 Preferred DropEffect）。
     let cf_unicode = CF_UNICODETEXT.0 as u32;
     let cf_text = CF_TEXT.0 as u32;
-    if (has(cf_unicode) || has(cf_text)) && take(cf_unicode, &mut entries, &mut total) {
+    let cf_hdrop = CF_HDROP.0 as u32;
+    let has_text = has(cf_unicode) || has(cf_text);
+    let has_files = has(cf_hdrop);
+
+    if has_text && take(cf_unicode, &mut entries, &mut total) {
         if let Some((_, bytes)) = entries.last() {
             plain_text = decode_utf16_clipboard(bytes);
         }
     }
-    if has(known.html) {
-        take(known.html, &mut entries, &mut total);
-    }
-    if has(known.rtf) {
-        take(known.rtf, &mut entries, &mut total);
-    }
-
-    // 2. 文件清单及复制/剪切标志（Preferred DropEffect 仅伴随 CF_HDROP 才有意义）
-    let cf_hdrop = CF_HDROP.0 as u32;
-    if has(cf_hdrop) && take(cf_hdrop, &mut entries, &mut total) && has(known.drop_effect) {
+    if has_files && take(cf_hdrop, &mut entries, &mut total) && has(known.drop_effect) {
         take(known.drop_effect, &mut entries, &mut total);
     }
 
-    // 3. 图片：PNG 与 DIBV5/DIB（保留其一避免同一张截图占双倍 32 MiB 预算；纯 CF_BITMAP 时由系统合成 DIB）
-    if has(known.png) {
-        take(known.png, &mut entries, &mut total);
-    }
-    let cf_dibv5 = CF_DIBV5.0 as u32;
-    let cf_dib = CF_DIB.0 as u32;
-    let cf_bitmap = CF_BITMAP.0 as u32;
-    if has(cf_dibv5) {
-        take(cf_dibv5, &mut entries, &mut total);
-    } else if has(cf_dib) {
-        take(cf_dib, &mut entries, &mut total);
-    } else if has(cf_bitmap) {
-        if !take(cf_dibv5, &mut entries, &mut total) {
+    // 2. 可选富文本：先 HTML、最后 RTF，共享 80 ms 总预算；超时后跳过剩余项。
+    // 单次 GetClipboardData 无法中途打断，不为此另开线程。
+    let optional_rich = [
+        if has(known.html) { known.html } else { 0 },
+        if has(known.rtf) { known.rtf } else { 0 },
+    ];
+    read_within_budget(&optional_rich, rich_budget, elapsed_rich, |fmt| {
+        take(fmt, &mut entries, &mut total);
+    });
+
+    // 3. 图片：仅在没有 Unicode 文字且没有文件清单时才读取 PNG / DIB / BITMAP。
+    if !has_text && !has_files {
+        if has(known.png) {
+            take(known.png, &mut entries, &mut total);
+        }
+        let cf_dibv5 = CF_DIBV5.0 as u32;
+        let cf_dib = CF_DIB.0 as u32;
+        let cf_bitmap = CF_BITMAP.0 as u32;
+        if has(cf_dibv5) {
+            take(cf_dibv5, &mut entries, &mut total);
+        } else if has(cf_dib) {
             take(cf_dib, &mut entries, &mut total);
+        } else if has(cf_bitmap) {
+            if !take(cf_dibv5, &mut entries, &mut total) {
+                take(cf_dib, &mut entries, &mut total);
+            }
         }
     }
 
@@ -742,6 +792,87 @@ mod tests {
                 let snap = capture_snapshot().expect("snapshot with files");
                 let fmts: Vec<u32> = snap.entries.iter().map(|(f, _)| *f).collect();
                 assert_eq!(fmts, vec![CF_HDROP.0 as u32, known.drop_effect]);
+
+                // 3) 同时有文字、文件清单、HTML、RTF 时读取顺序严格为：文字 -> 文件清单(含 DropEffect) -> HTML -> RTF。
+                let rtf_bytes = br"{\rtf1\ansi ok}\0".to_vec();
+                set_raw_formats(&[
+                    (known.rtf, &rtf_bytes),
+                    (known.html, &html_bytes),
+                    (CF_HDROP.0 as u32, &hdrop),
+                    (known.drop_effect, &DROPEFFECT_COPY),
+                    (CF_UNICODETEXT.0 as u32, &text_bytes),
+                    (known.png, &fake_png),
+                ]);
+                let snap = capture_snapshot().expect("snapshot ordered");
+                let fmts: Vec<u32> = snap.entries.iter().map(|(f, _)| *f).collect();
+                assert_eq!(
+                    fmts,
+                    vec![
+                        CF_UNICODETEXT.0 as u32,
+                        CF_HDROP.0 as u32,
+                        known.drop_effect,
+                        known.html,
+                        known.rtf,
+                    ]
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn rich_format_budget_pure_logic_and_snapshot_fallback() {
+        // 1) 纯时间预算逻辑（无需 sleep）：
+        assert!(within_rich_budget(Duration::from_millis(0), RICH_FORMAT_BUDGET));
+        assert!(within_rich_budget(Duration::from_millis(79), RICH_FORMAT_BUDGET));
+        assert!(!within_rich_budget(Duration::from_millis(80), RICH_FORMAT_BUDGET));
+
+        // HTML 与 RTF 都在 80 ms 内 -> 依次都读。
+        let mut times = [Duration::from_millis(0), Duration::from_millis(35)].into_iter();
+        let mut read = Vec::new();
+        read_within_budget(&[101, 102], RICH_FORMAT_BUDGET, || times.next().unwrap(), |f| read.push(f));
+        assert_eq!(read, vec![101, 102]);
+
+        // HTML 读完已满 80 ms -> 跳过 RTF。
+        let mut times = [Duration::from_millis(0), Duration::from_millis(80)].into_iter();
+        let mut read = Vec::new();
+        read_within_budget(&[101, 102], RICH_FORMAT_BUDGET, || times.next().unwrap(), |f| read.push(f));
+        assert_eq!(read, vec![101]);
+
+        // 一开始就超预算 -> 两者全跳过。
+        let mut read = Vec::new();
+        read_within_budget(&[101, 102], RICH_FORMAT_BUDGET, || Duration::from_millis(85), |f| read.push(f));
+        assert!(read.is_empty());
+
+        // 2) 私有 Window Station 集成验证：超时只跳过可选 HTML/RTF，文字和文件清单不受预算影响。
+        run_in_private_winsta(
+            "clipboard::borrow::tests::rich_format_budget_pure_logic_and_snapshot_fallback",
+            || {
+                let known = KnownFormats::get();
+                let text_bytes = utf16_nul_bytes("主文字必须保留");
+                let html_bytes = b"Version:0.9\r\n<b>html</b>\0".to_vec();
+                let rtf_bytes = br"{\rtf1\ansi rtf}\0".to_vec();
+                set_raw_formats(&[
+                    (CF_UNICODETEXT.0 as u32, &text_bytes),
+                    (known.html, &html_bytes),
+                    (known.rtf, &rtf_bytes),
+                ]);
+
+                // 模拟读完 HTML 后已耗时 85 ms：保留文字与 HTML，跳过 RTF。
+                let mut ticks = [Duration::from_millis(0), Duration::from_millis(85)].into_iter();
+                let snap = capture_snapshot_with(MAX_SNAPSHOT_BYTES, RICH_FORMAT_BUDGET, || {
+                    ticks.next().unwrap_or(Duration::from_millis(85))
+                })
+                .expect("snapshot with html only");
+                let fmts: Vec<u32> = snap.entries.iter().map(|(f, _)| *f).collect();
+                assert_eq!(fmts, vec![CF_UNICODETEXT.0 as u32, known.html]);
+
+                // 模拟一开始就超 80 ms：主文字依然保留，HTML 与 RTF 均跳过。
+                let snap = capture_snapshot_with(MAX_SNAPSHOT_BYTES, RICH_FORMAT_BUDGET, || {
+                    Duration::from_millis(90)
+                })
+                .expect("snapshot with primary text only");
+                let fmts: Vec<u32> = snap.entries.iter().map(|(f, _)| *f).collect();
+                assert_eq!(fmts, vec![CF_UNICODETEXT.0 as u32]);
             },
         );
     }
