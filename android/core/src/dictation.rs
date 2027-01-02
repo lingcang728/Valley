@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use valley_text::cloud_asr::{self, CloudAsr};
 use valley_text::dict::Dict;
+use valley_text::handoff::{Action as HandoffAction, Event as HandoffEvent, Handoff};
 use valley_text::pipeline;
 use valley_text::polish::{ApiUsage, ChunkTrace, DeepApi, PolishStyle, TOO_SLOW};
 use valley_text::rolling::{Ask, Rolling};
@@ -462,11 +463,10 @@ impl Dictation {
         }
         let tapped = Instant::now().checked_sub(Duration::from_millis(how.waited_ms)).unwrap_or_else(Instant::now);
         let audio = Duration::from_secs_f64(self.pcm.len() as f64 / RATE as f64);
-        let limit = how.cloud.patience(audio);
-        let grace = how.cloud.grace(audio);
-        let pcm = self.pcm.clone();
+        let mut handoff = Handoff::new(how.cloud.patience(audio), how.cloud.grace(audio));
+        let mut pcm = Some(self.pcm.clone());
         let cancelled = self.cancelled.clone();
-        let cloud = how.cloud.clone();
+        let mut cloud = Some(how.cloud.clone());
         let style = how.style.as_str().to_string();
         let (tx, rx) = mpsc::channel();
         let local = tx.clone();
@@ -479,15 +479,74 @@ impl Dictation {
             let _ = local.send(Side::Local(self.finish_noting(&local_dict, &how, true, heard)));
         });
         let mut heard: Option<(Box<Outcome>, Instant)> = None;
-        let (why, mut local_fail) = loop {
-            let wait = if heard.is_some() { limit + grace } else { limit };
-            match rx.recv_timeout(wait.saturating_sub(tapped.elapsed())) {
-                Ok(Side::Heard(out)) => heard = Some((out, Instant::now())),
-                Ok(Side::Local(Ok(out))) => return Ok(out),
-                Ok(Side::Local(Err(fail))) => break ("failed", Some(fail)),
-                _ => {
-                    let Some((mut out, since)) = heard else { break ("slow", None) };
+        let mut local_ok: Option<Outcome> = None;
+        let mut local_fail: Option<LocalFail> = None;
+        let mut cloud_ok: Option<(Vec<(String, bool)>, u64)> = None;
+        loop {
+            let deadline = handoff.next_deadline();
+            let received = match deadline {
+                Some(d) => rx.recv_timeout(d.saturating_sub(tapped.elapsed())),
+                None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            };
+            let action = match received {
+                Ok(Side::Heard(out)) => {
+                    heard = Some((out, Instant::now()));
+                    handoff.on(HandoffEvent::AsrReady, tapped.elapsed())
+                }
+                Ok(Side::Local(Ok(out))) => {
+                    local_ok = Some(out);
+                    handoff.on(HandoffEvent::LocalDone, tapped.elapsed())
+                }
+                Ok(Side::Local(Err(fail))) => {
+                    let has_partial = fail.partial.is_some();
+                    local_fail = Some(fail);
+                    handoff.on(HandoffEvent::LocalFailed { has_partial }, tapped.elapsed())
+                }
+                Ok(Side::Cloud(got, ms)) => {
+                    let non_empty = match got {
+                        Ok(segments) if !segments.is_empty() => {
+                            cloud_ok = Some((segments, ms));
+                            true
+                        }
+                        _ => false,
+                    };
+                    let act = handoff.on(HandoffEvent::CloudDone { non_empty }, tapped.elapsed());
+                    if !non_empty && matches!(act, HandoffAction::Wait) && !cancelled.load(Ordering::Acquire) {
+                        set_work_stage(1);
+                    }
+                    act
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let elapsed = deadline.map_or_else(|| tapped.elapsed(), |d| tapped.elapsed().max(d));
+                    if !alive() {
+                        handoff.on(HandoffEvent::Cancel, elapsed)
+                    } else {
+                        handoff.on(HandoffEvent::Tick, elapsed)
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("识别线程已退出".into()),
+            };
+            match action {
+                HandoffAction::Wait => {}
+                HandoffAction::StartCloud { .. } => {
+                    if !alive() {
+                        handoff.on(HandoffEvent::Cancel, tapped.elapsed());
+                        cancelled.store(true, Ordering::Release);
+                        return Err("已取消".into());
+                    }
+                    if let (Some(cloud), Some(pcm)) = (cloud.take(), pcm.take()) {
+                        set_work_stage(3);
+                        let cloud_tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let t = Instant::now();
+                            let got = cloud.whole(&pcm);
+                            let _ = cloud_tx.send(Side::Cloud(got, t.elapsed().as_millis() as u64));
+                        });
+                    }
+                }
+                HandoffAction::GiveUpPolish => {
                     cancelled.store(true, Ordering::Release);
+                    let (mut out, since) = heard.take().expect("GiveUpPolish requires Heard");
                     out.polish_ms = since.elapsed().as_millis() as u64;
                     out.polish_chunks = vec![ChunkTrace::gave_up(&out.text)];
                     if out.note.is_empty() {
@@ -495,30 +554,10 @@ impl Dictation {
                     }
                     return Ok(*out);
                 }
-            }
-        };
-        if !alive() {
-            cancelled.store(true, Ordering::Release);
-            return Err("已取消".into());
-        }
-        set_work_stage(3);
-        let after_ms = tapped.elapsed().as_millis() as u64;
-        std::thread::spawn(move || {
-            let t = Instant::now();
-            let got = cloud.whole(&pcm);
-            let _ = tx.send(Side::Cloud(got, t.elapsed().as_millis() as u64));
-        });
-        let mut cloud_done = false;
-        loop {
-            match rx.recv().map_err(|_| "识别线程已退出".to_string())? {
-                // 录音已经发出去了，照旧谁先好用谁。
-                Side::Heard(_) => {}
-                Side::Local(Ok(out)) => return Ok(out),
-                Side::Local(Err(fail)) if cloud_done => return fail.into_result(),
-                Side::Local(Err(fail)) => local_fail = Some(fail),
-                // 云端没听到人声时以本地的判断为准。
-                Side::Cloud(Ok(segments), ms) if !segments.is_empty() => {
+                HandoffAction::UseLocal => return Ok(local_ok.take().expect("UseLocal requires Outcome")),
+                HandoffAction::UseCloud { reason, after_ms } => {
                     cancelled.store(true, Ordering::Release);
+                    let (segments, ms) = cloud_ok.take().expect("UseCloud requires segments");
                     let faithful = pipeline::cloud(&dict, &segments);
                     let raw = segments.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" ");
                     return Ok(Outcome {
@@ -533,18 +572,16 @@ impl Dictation {
                         asr_wait_ms: after_ms + ms,
                         piece_ms: vec![ms],
                         asr_backend: cloud_asr::BACKEND.into(),
-                        cloud: Some(CloudNote { why, ms, after_ms }),
+                        cloud: Some(CloudNote { why: reason.as_str(), ms, after_ms }),
                         ..Default::default()
                     });
                 }
-                Side::Cloud(..) => {
-                    cloud_done = true;
-                    if let Some(fail) = local_fail.take() {
-                        return fail.into_result();
-                    }
-                    if !cancelled.load(Ordering::Acquire) {
-                        set_work_stage(1);
-                    }
+                HandoffAction::DeliverPartialOrFail { .. } => {
+                    return local_fail.take().expect("DeliverPartialOrFail requires LocalFail").into_result();
+                }
+                HandoffAction::Cancelled => {
+                    cancelled.store(true, Ordering::Release);
+                    return Err("已取消".into());
                 }
             }
         }

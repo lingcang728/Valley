@@ -683,11 +683,9 @@ struct Rescue {
     cloud: CloudAsr,
     take: Arc<Take>,
     released: Instant,
-    due: Instant,
-    /// 到时限时已经在整理，再多等这么久；用过就清空。
-    grace: Option<Duration>,
-    /// 已经启动：原因、松键后多久启动的、结果从哪收。
-    flight: Option<(&'static str, u64, mpsc::Receiver<CloudReply>)>,
+    handoff: valley_text::handoff::Handoff,
+    /// 云端已启动后的回传通道。
+    flight: Option<mpsc::Receiver<CloudReply>>,
 }
 
 #[derive(Debug)]
@@ -701,18 +699,22 @@ struct Rescued {
 impl Rescue {
     fn new(cloud: CloudAsr, take: Arc<Take>, released: Instant, audio_s: f64, notify: Option<(AppHandle, isize)>) -> Self {
         let audio = Duration::from_secs_f64(audio_s.max(0.0));
-        let (due, grace) = (released + cloud.patience(audio), Some(cloud.grace(audio)));
-        Self { notify, cloud, take, released, due, grace, flight: None }
+        let handoff = valley_text::handoff::Handoff::new(cloud.patience(audio), cloud.grace(audio));
+        Self { notify, cloud, take, released, handoff, flight: None }
+    }
+
+    fn deadline(&self) -> Option<(Duration, Instant)> {
+        self.handoff.next_deadline().map(|d| (d, self.released + d))
     }
 
     /// 把整段录音发给云端。已经发过就不再发。
-    fn launch(&mut self, why: &'static str) {
+    fn launch(&mut self) {
         if self.flight.is_some() { return; }
         if let Some((app, target)) = &self.notify {
             show(app, *target, Capsule { state: CapsuleState::Working, note: "转云端".into(), ..Default::default() });
         }
         let (tx, rx) = mpsc::bounded(1);
-        self.flight = Some((why, self.released.elapsed().as_millis() as u64, rx));
+        self.flight = Some(rx);
         let (cloud, take) = (self.cloud.clone(), self.take.clone());
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -733,7 +735,12 @@ impl Finishing<'_> {
     fn handle(&mut self, event: Ev) -> Result<(), Halt> {
         match event {
             Ev::Key(Key::Esc, _) if self.esc_raw => self.raw = true,
-            Ev::Key(Key::Esc, _) | Ev::CapsuleCancel => return Err(Cancelled),
+            Ev::Key(Key::Esc, _) | Ev::CapsuleCancel => {
+                if let Some(r) = &mut self.rescue {
+                    r.handoff.on(valley_text::handoff::Event::Cancel, r.released.elapsed());
+                }
+                return Err(Cancelled);
+            }
             _ => {}
         }
         Ok(())
@@ -748,42 +755,62 @@ impl Finishing<'_> {
     }
 
     fn wait<T>(&mut self, reply: &mpsc::Receiver<T>, polishing: bool) -> Result<Option<T>, Halt> {
+        use valley_text::handoff::{Action, Event as HandoffEvent};
+        if polishing {
+            if let Some(r) = &mut self.rescue {
+                r.handoff.on(HandoffEvent::AsrReady, r.released.elapsed());
+            }
+        }
         loop {
             if polishing && self.raw { return Ok(None); }
-            let (due, cloud) = match &self.rescue {
-                Some(Rescue { flight: Some((_, _, rx)), .. }) => (mpsc::never(), rx.clone()),
-                Some(r) => (mpsc::at(r.due), mpsc::never()),
-                None => (mpsc::never(), mpsc::never()),
-            };
+            let deadline = self.rescue.as_ref().and_then(Rescue::deadline);
+            let due = deadline.map_or_else(mpsc::never, |(_, at)| mpsc::at(at));
+            let cloud = self.rescue.as_ref().and_then(|r| r.flight.clone()).unwrap_or_else(mpsc::never);
             mpsc::select_biased! {
                 recv(self.events) -> event => self.handle(event.map_err(|_| Cancelled)?)?,
-                recv(reply) -> result => return Ok(result.ok()),
+                recv(reply) -> result => {
+                    if polishing {
+                        if let Some(r) = &mut self.rescue {
+                            r.handoff.on(HandoffEvent::LocalDone, r.released.elapsed());
+                        }
+                    }
+                    return Ok(result.ok());
+                }
                 recv(cloud) -> got => if self.landed(got.ok()) { return Err(Halt::Rescued) },
                 recv(due) -> _ => if let Some(r) = &mut self.rescue {
-                    // 已经认出来了，慢的是整理：重新识别没有用，再等一会儿就交付识别原话。
-                    match r.grace.take() {
-                        _ if !polishing => r.launch("slow"),
-                        Some(more) => r.due += more,
-                        None => {
+                    let elapsed = deadline.map_or_else(|| r.released.elapsed(), |(d, _)| r.released.elapsed().max(d));
+                    match r.handoff.on(HandoffEvent::Tick, elapsed) {
+                        Action::StartCloud { .. } => r.launch(),
+                        Action::GiveUpPolish => {
                             self.gave_up = true;
                             return Ok(None);
                         }
+                        _ => {}
                     }
                 },
             }
         }
     }
 
-    /// 云端回来了。失败或没听到人声时撤掉兜底，继续等本地。
+    /// 云端回来了。失败或没听到人声时继续等本地。
     fn landed(&mut self, got: Option<CloudReply>) -> bool {
-        let Some(Rescue { flight: Some((why, after_ms, _)), .. }) = self.rescue.take() else { return false };
-        match got {
-            Some((Ok(segments), ms)) if !segments.is_empty() => {
-                self.rescued = Some(Rescued { segments, ms, why, after_ms });
-                true
-            }
+        use valley_text::handoff::{Action, Event as HandoffEvent};
+        let Some(r) = &mut self.rescue else { return false };
+        r.flight = None;
+        let (ok_result, non_empty) = match got {
+            Some((Ok(segments), ms)) if !segments.is_empty() => (Some((segments, ms)), true),
             Some((Err(e), _)) => {
                 eprintln!("云端兜底失败：{e}");
+                (None, false)
+            }
+            _ => (None, false),
+        };
+        match r.handoff.on(HandoffEvent::CloudDone { non_empty }, r.released.elapsed()) {
+            Action::UseCloud { reason, after_ms } => {
+                if let Some((segments, ms)) = ok_result {
+                    self.rescued = Some(Rescued { segments, ms, why: reason.as_str(), after_ms });
+                    return true;
+                }
                 false
             }
             _ => false,
@@ -792,9 +819,17 @@ impl Finishing<'_> {
 
     /// 本地识别报错了，改等云端。返回云端有没有认出来。
     fn fall_back(&mut self) -> Result<bool, Halt> {
-        let Some(r) = &mut self.rescue else { return Ok(false) };
-        r.launch("failed");
-        let rx = r.flight.as_ref().unwrap().2.clone();
+        use valley_text::handoff::{Action, Event as HandoffEvent};
+        let rx = {
+            let Some(r) = &mut self.rescue else { return Ok(false) };
+            match r.handoff.on(HandoffEvent::LocalFailed { has_partial: false }, r.released.elapsed()) {
+                Action::StartCloud { .. } => r.launch(),
+                Action::Wait => {}
+                _ => return Ok(false),
+            }
+            let Some(rx) = r.flight.clone() else { return Ok(false) };
+            rx
+        };
         loop {
             mpsc::select_biased! {
                 recv(self.events) -> event => self.handle(event.map_err(|_| Cancelled)?)?,
@@ -2348,7 +2383,7 @@ mod pipeline_tests {
         assert_eq!(c.wait(&reply, true).unwrap(), None);
         assert!(c.gave_up && !c.raw);
         let mut c = arm(&ok);
-        c.rescue.as_mut().unwrap().grace = Some(Duration::from_secs(5));
+        c.rescue.as_mut().unwrap().handoff.grace = Duration::from_secs(5);
         let late = model.clone();
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); let _ = late.send("整理好"); });
         assert_eq!(c.wait(&reply, true).unwrap(), Some("整理好"));
