@@ -81,7 +81,11 @@ function Get-LnkTarget {
 }
 
 function Invoke-Ship {
-    Invoke-Step "1/6 Alight 组件库就绪与旧库清理校验" {
+    Invoke-Step "1/7 架构防膨胀与跨层依赖门禁 (arch_check.py)" {
+        & $PythonExe -I (Join-Path $PSScriptRoot "arch_check.py")
+    }
+
+    Invoke-Step "2/7 Alight 组件库就绪与旧库清理校验" {
         if (Test-Path (Join-Path $AppDir "src\components\liquid-glass")) {
             throw "检测到已废弃的 liquid-glass 目录残留，请先清理。"
         }
@@ -91,28 +95,28 @@ function Invoke-Ship {
         }
     }
 
-    Invoke-Step "2/6 前端分拣与回归检查 (pnpm check)" {
+    Invoke-Step "3/7 前端分拣与回归检查 (pnpm check)" {
         Push-Location $AppDir
         try { pnpm check } finally { Pop-Location }
     }
 
-    Invoke-Step "3/6 前端类型检查与打包 (pnpm build)" {
+    Invoke-Step "4/7 前端类型检查与打包 (pnpm build)" {
         Push-Location $AppDir
         try { pnpm build } finally { Pop-Location }
     }
 
-    Invoke-Step "4/6 Rust 核心、文字管线与共享存储单测 (cargo test)" {
+    Invoke-Step "5/7 Rust 核心、文字管线与共享存储单测 (cargo test)" {
         Push-Location $TauriDir
         try { cargo test --release --lib -p valley -p valley-text -p valley-store } finally { Pop-Location }
     }
 
     & "$PSScriptRoot\test-android.ps1"
-    Invoke-Step "5/6 构建正式版 (tauri build --no-bundle)" {
+    Invoke-Step "6/7 构建正式版 (tauri build --no-bundle)" {
         Push-Location $AppDir
         try { pnpm exec tauri build --no-bundle } finally { Pop-Location }
     }
 
-    Invoke-Step "6/6 拷贝产物、三处 SHA-256 核对并重启真机进程" {
+    Invoke-Step "7/7 拷贝产物、三处 SHA-256 核对并重启真机进程" {
         if (-not (Test-Path $CargoExe)) {
             throw "找不到编译产物：$CargoExe"
         }
