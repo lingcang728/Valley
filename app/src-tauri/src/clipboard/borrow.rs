@@ -707,4 +707,42 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn borrow_skips_images_when_text_or_files_are_present() {
+        run_in_private_winsta(
+            "clipboard::borrow::tests::borrow_skips_images_when_text_or_files_are_present",
+            || {
+                let known = KnownFormats::get();
+                let text_bytes = utf16_nul_bytes("Excel 表格单元格");
+                let html_bytes = b"Version:0.9\r\n<table><tr><td>1</td></tr></table>\0".to_vec();
+                let fake_png = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
+                let fake_dib = vec![40u8; 64];
+
+                // 1) 同时有 Unicode 文字、HTML 与图片：快照只保留文字类格式，不读 PNG / DIB。
+                set_raw_formats(&[
+                    (CF_UNICODETEXT.0 as u32, &text_bytes),
+                    (known.html, &html_bytes),
+                    (known.png, &fake_png),
+                    (CF_DIBV5.0 as u32, &fake_dib),
+                ]);
+                let snap = capture_snapshot().expect("snapshot with text");
+                let fmts: Vec<u32> = snap.entries.iter().map(|(f, _)| *f).collect();
+                assert_eq!(fmts, vec![CF_UNICODETEXT.0 as u32, known.html]);
+
+                // 2) 同时有文件清单与图片：快照只保留文件清单及 DropEffect，不读 PNG / DIB。
+                let hdrop = build_hdrop_bytes(&[r"C:\Temp\photo.png"]);
+                const DROPEFFECT_COPY: [u8; 4] = 1u32.to_ne_bytes();
+                set_raw_formats(&[
+                    (CF_HDROP.0 as u32, &hdrop),
+                    (known.drop_effect, &DROPEFFECT_COPY),
+                    (known.png, &fake_png),
+                    (CF_DIBV5.0 as u32, &fake_dib),
+                ]);
+                let snap = capture_snapshot().expect("snapshot with files");
+                let fmts: Vec<u32> = snap.entries.iter().map(|(f, _)| *f).collect();
+                assert_eq!(fmts, vec![CF_HDROP.0 as u32, known.drop_effect]);
+            },
+        );
+    }
 }
