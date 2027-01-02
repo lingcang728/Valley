@@ -151,6 +151,11 @@ impl Busy {
     }
 }
 
+/// 正在录音或处理，胶囊占着。
+pub(crate) fn is_busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+
 impl Drop for Busy {
     fn drop(&mut self) {
         BUSY.store(false, Ordering::SeqCst);
@@ -1306,6 +1311,9 @@ unsafe fn on_key(wparam: WPARAM, lparam: LPARAM) -> bool {
         && matches!(vk, VK_LCONTROL_U32 | VK_RCONTROL_U32 | VK_CONTROL_U32)
     {
         return false;
+    }
+    if injected && down && vk == VK_V.0 as u32 && crate::typeless::is_typeless_paste_tag(kb.dwExtraInfo) {
+        crate::clipboard::typeless_pasting();
     }
     if injected && vk == VK_V.0 as u32 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
         && crate::typeless::swallow_paste(now, down, kb.dwExtraInfo) {

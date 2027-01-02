@@ -40,6 +40,8 @@ object Pinyin {
     private external fun nativeLine(): ByteArray
     private external fun nativeSwaps(word: Int): ByteArray
     private external fun nativeSwap(word: Int, to: Int)
+    private external fun nativeLoose(level: Int)
+    private external fun nativeNext(count: Int): ByteArray
     private external fun nativeEnglish(table: ByteArray)
     private external fun nativeComplete(typed: String, count: Int): ByteArray
 
@@ -236,6 +238,21 @@ object Pinyin {
 
     /** 换成 [swaps] 的第 [to] 个。[shown] 同 [select]：期间又按了别的键，就不换了。 */
     fun swap(word: Int, to: Int, shown: String) = op { if (input() == shown) nativeSwap(word, to) }
+
+    /** 模糊音：0 关，1 平翘舌，2 再加前后鼻音，3 再加 n/l、f/h。 */
+    fun loose(level: Int) {
+        worker.post { if (ready) nativeLoose(level) }
+    }
+
+    /** 刚上屏的词后面常接什么。 */
+    fun next(got: (List<String>) -> Unit) {
+        if (!ready) return
+        val at = epoch
+        worker.post {
+            val list = split(nativeNext(12)).filter(String::isNotEmpty)
+            main.post { if (at == epoch) got(list) }
+        }
+    }
 
     /** 光标前正打着 [typed]，猜整个英文词。 */
     fun complete(typed: String, got: (List<String>) -> Unit) {

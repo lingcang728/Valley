@@ -23,6 +23,15 @@ class Cells(private val context: Context, private val rowDp: Int, private val sp
     var lead = false
     var ink = R.color.ink
 
+    /** 字比平常大几号。 */
+    var grow = 0f
+        @SuppressLint("NotifyDataSetChanged")
+        set(v) {
+            if (field == v) return
+            field = v
+            notifyDataSetChanged()
+        }
+
     /** 长按一格。返回假就当没长按，松手照常算点。 */
     var hold: ((Int) -> Boolean)? = null
 
@@ -101,6 +110,7 @@ class Cells(private val context: Context, private val rowDp: Int, private val sp
 
     override fun onBindViewHolder(holder: Cell, position: Int) {
         holder.label.text = items[position]
+        holder.label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, sp + grow)
         if (rowDp > 0) Parts.centre(holder.label)
         if (tiled) {
             holder.label.background = tile(position == chosen)

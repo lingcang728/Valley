@@ -6,4 +6,5 @@
 /core/target/
 /app/src/main/jniLibs/
 /app/src/main/assets/pinyin/
+/app/src/main/assets/minutes/
 /ime/target/

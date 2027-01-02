@@ -72,6 +72,21 @@ pub(super) fn start(app: AppHandle) {
     });
 }
 
+/// 从 [from] 起在电脑和手机上说过的话，按先后：（时刻，时长，成品）。
+pub(crate) fn said_since(from: i64) -> std::result::Result<Vec<(i64, i64, String)>, String> {
+    let mut out = Vec::new();
+    loop {
+        let page = with_reader(|db| valley_store::history::list_valley_entries_filtered(db, "all", "", Some(from), None, out.len(), 100)).map_err(|e| e.to_string())?;
+        let n = page.items.len();
+        out.extend(page.items.into_iter().map(|i| (i.started, i.ms, i.body)));
+        if n < 100 {
+            break;
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
 static IMPORT: Mutex<()> = Mutex::new(());
 /// 串行化山谷条目写入与 Typeless 粘贴耗时回填，避免 `insert` 读不到刚暂存的 `typeless_paste_ms` 的竞态丢失。
 static ENTRY_WRITE: Mutex<()> = Mutex::new(());

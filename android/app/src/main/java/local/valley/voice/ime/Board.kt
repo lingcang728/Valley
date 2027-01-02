@@ -50,6 +50,8 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         fun moveCursor(steps: Int): Int?
         fun cursorDone()
         fun paste()
+        fun tidy()
+        fun clips(back: () -> Unit): View
         fun hide()
         fun copy(text: String)
 
@@ -218,6 +220,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
 
     fun chip(text: String) {
         hideNotice()
+        hideClip()
         val fresh = chip.visibility != VISIBLE
         chip.text = text
         chip.measure(MeasureSpec.UNSPECIFIED, MeasureSpec.makeMeasureSpec(context.px(38), MeasureSpec.EXACTLY))
@@ -234,6 +237,65 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             chip.scaleY = 0.8f
         }
         chip.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).setInterpolator(Parts.SPRING).withEndAction(null).start()
+    }
+
+    /** 刚复制的东西：摆在工具栏中间，点一下就写进去，不挡旁边的工具。 */
+    private val clipText = UiKit.label(context, "", UiKit.FS_META, R.color.ink).apply {
+        isSingleLine = true
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val clipIcon = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.CENTER_CROP
+        clipToOutline = true
+    }
+    private val clipChip = LinearLayout(context).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(context.px(10), 0, context.px(14), 0)
+        background = Parts.ground(context, 20)
+        addView(clipIcon, LinearLayout.LayoutParams(context.px(20), context.px(20)).apply { marginEnd = context.px(7) })
+        addView(clipText, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        UiKit.pressFeedback(this)
+        visibility = GONE
+    }
+    private val hideClip = Runnable { hideClip() }
+
+    fun clip(text: String, picture: android.graphics.Bitmap?, run: () -> Unit) {
+        val gap = tools.gap
+        // 工具摆得多、中间放不下几个字，就不硬挤。
+        if (gap.width < context.px(84) || tools.visibility != VISIBLE || chip.visibility == VISIBLE) return
+        clipText.text = text
+        clipChip.contentDescription = "粘贴 $text"
+        val side = context.px(if (picture != null) 26 else 18)
+        clipIcon.layoutParams = clipIcon.layoutParams.apply { width = side; height = side }
+        if (picture != null) {
+            clipIcon.background = UiKit.shape(context, R.color.surface_high, 7, stroke = false)
+            clipIcon.setImageBitmap(picture)
+        } else {
+            clipIcon.background = null
+            clipIcon.setImageDrawable(context.getDrawable(R.drawable.ic_clipboard)?.mutate()?.apply { setTint(context.getColor(R.color.ink)) })
+        }
+        clipText.maxWidth = gap.width - side - context.px(7 + 24 + 8)
+        clipChip.translationX = (gap.left + gap.right - tools.width) / 2f
+        clipChip.setOnClickListener {
+            Feel.function(it)
+            hideClip()
+            run()
+        }
+        removeCallbacks(hideClip)
+        clipChip.animate().cancel()
+        clipChip.visibility = VISIBLE
+        clipChip.alpha = 0f
+        clipChip.scaleX = 0.85f
+        clipChip.scaleY = 0.85f
+        clipChip.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(200).setInterpolator(Parts.SPRING).withEndAction(null).start()
+        postDelayed(hideClip, 15_000)
+    }
+
+    fun hideClip() {
+        removeCallbacks(hideClip)
+        if (clipChip.visibility != VISIBLE) return
+        clipChip.animate().cancel()
+        clipChip.animate().alpha(0f).setDuration(130).setInterpolator(Parts.LEAVE).withEndAction { clipChip.visibility = GONE }.start()
     }
 
     fun hideChip() {
@@ -281,6 +343,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         addView(tools, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(candidates, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(chip, LayoutParams(WRAP_CONTENT, context.px(38), Gravity.CENTER))
+        addView(clipChip, LayoutParams(WRAP_CONTENT, context.px(38), Gravity.CENTER))
         addView(notice, LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
     private val column = LinearLayout(context).apply {
@@ -325,6 +388,8 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         addView(capsule)
         Feel.level = prefs.feel
         Feel.pulsing = prefs.pulse
+        Feel.sounding = prefs.sound
+        resize()
         setOnApplyWindowInsetsListener { v, insets ->
             val bars = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.mandatorySystemGestures())
             v.setPadding(bars.left.coerceAtMost(context.px(48)), 0, bars.right.coerceAtMost(context.px(48)), bars.bottom + context.px(4))
@@ -449,6 +514,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         val told = notice.visibility == VISIBLE
         candidates.visibility = if (words && !told) VISIBLE else INVISIBLE
         tools.visibility = if (words || told) INVISIBLE else VISIBLE
+        if (words || told) hideClip()
     }
 
     private fun render() {
@@ -579,6 +645,7 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
     /** 收起一切面板，键盘重新弹出时从按键开始。 */
     fun home() {
         closeSheet()
+        hideClip()
         endSizing()
         answer.close()
         flight.close()
@@ -784,6 +851,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
                 closeSheet()
                 on.paste()
             }
+            Tool.CLIPS -> {
+                hideClip()
+                openSheet(on.clips(::closeSheet))
+            }
             Tool.SIZE -> startSizing()
             Tool.HAND -> {
                 closeSheet()
@@ -793,6 +864,11 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             Tool.EDIT -> openSheet(Sheet(context, "文本编辑", ::closeSheet).editor(on::edit))
             Tool.BAR -> openSheet(shelf())
             Tool.FEEL -> openSheet(feel())
+            Tool.TYPING -> openSheet(typing())
+            Tool.TIDY -> {
+                closeSheet()
+                on.tidy()
+            }
             Tool.LANGUAGE -> {
                 closeSheet()
                 flip()
@@ -831,6 +907,26 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         openSheet(shelf())
     }
 
+    private fun resize() {
+        strip.grow = prefs.size * 3f
+        grid.grow = prefs.size * 2f
+    }
+
+    private fun typing() = Sheet(context, "打字和说话", ::closeSheet).choices(
+        Triple("选完词接着猜下一个", listOf("开", "关"), (if (prefs.guess) 0 else 1) to { i: Int -> prefs.guess = i == 0 }),
+        Triple("模糊拼音", listOf("关", "平翘舌", "加前后鼻音", "加 n/l f/h"), prefs.loose to { i: Int ->
+            prefs.loose = i
+            Pinyin.loose(i)
+        }),
+        Triple("候选字大小", listOf("标准", "大", "特大"), prefs.size to { i: Int ->
+            prefs.size = i
+            resize()
+        }),
+        Triple("中文和英文、数字之间自动空格", listOf("开", "关"), (if (prefs.spacing) 0 else 1) to { i: Int -> prefs.spacing = i == 0 }),
+        Triple("说完末尾的句号", listOf("留着", "去掉"), (if (prefs.stop) 0 else 1) to { i: Int -> prefs.stop = i == 0 }),
+        Triple("说完直接发送", listOf("开", "关"), (if (prefs.send) 0 else 1) to { i: Int -> prefs.send = i == 0 }),
+    )
+
     private fun feel() = Sheet(context, "手感", ::closeSheet).choices(
         Triple("震动轻重", listOf("关", "轻", "中", "重"), prefs.feel to { i: Int ->
             prefs.feel = i
@@ -840,7 +936,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
             prefs.pulse = i == 0
             Feel.pulsing = prefs.pulse
         }),
-        Triple("中文和英文、数字之间自动空格", listOf("开", "关"), (if (prefs.spacing) 0 else 1) to { i: Int -> prefs.spacing = i == 0 }),
+        Triple("按键声音", listOf("开", "关"), (if (prefs.sound) 0 else 1) to { i: Int ->
+            prefs.sound = i == 0
+            Feel.sounding = prefs.sound
+        }),
         Triple("说话时的粒子", listOf("开", "关"), (if (prefs.particles) 0 else 1) to { i: Int ->
             prefs.particles = i == 0
             capsule.particles = prefs.particles

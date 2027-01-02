@@ -70,6 +70,10 @@ Run "$llvm\llvm-strip.exe" @('-o', "$libs\libvalley_android.so", "$cache\cargo-t
 
 & "$PSScriptRoot\build-ime.ps1"
 
+# 录音纪要那一页和电脑端共用，打成网页放进包里。
+Push-Location "$root\app"
+try { Run pnpm @('exec', 'vite', 'build', '--mode', 'phone', '--logLevel', 'warn') } finally { Pop-Location }
+
 $env:VALLEY_ANDROID_BUILD = "$cache\valley-android"
 Push-Location "$root\android"
 # 不留常驻进程：它会攥着输出管道，让调用方一直等不到结束。

@@ -56,6 +56,9 @@ object Core {
     external fun saveContextGroup(id: String, triggersJson: String, termsJson: String): String
     external fun deleteContextGroup(id: String): String
 
+    /** 剪贴板历史，所有操作一个入口，进出都是 JSON，见 android/core 的 clips.rs。 */
+    external fun clip(op: String, arg: String): String
+
     // 局域网直连同步 JNI
     external fun lanOffer(manifest: String): String
     external fun lanFinish(delta: String, ack: String): String
@@ -65,6 +68,7 @@ object Core {
     external fun testApi(base: String, key: String, model: String): String
     const val API = "https://api.deepseek.com"
     const val CLOUD_MODEL = "deepseek-flash"
+    external fun tidyText(base: String, key: String, model: String, text: String): String
     external fun askText(base: String, key: String, model: String, question: String, selected: String): String
     external fun translateText(base: String, key: String, model: String, text: String, langZh: String, langNative: String): String
 

@@ -48,6 +48,8 @@ function Stop-ValleyProcesses {
     $left = Get-Process -Name "valley" -ErrorAction SilentlyContinue
     if ($left) {
         $left | Stop-Process -Force -ErrorAction SilentlyContinue
+        # 强制结束是异步的，识别引擎卸模型要一会儿；不等它退干净，后面拷贝会撞上文件占用。
+        $left | Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
     }
     for ($i = 0; $i -lt 20; $i++) {
         if (-not (Get-Process -Name "valley" -ErrorAction SilentlyContinue)) { break }

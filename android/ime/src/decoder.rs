@@ -199,8 +199,9 @@ impl Decoder {
             }
             let span = &codes[from..n];
             let exact = b.lex.exact(span);
+            let loose = b.lex.loosely(span);
             let heads = if span.len() <= 2 { b.lex.initials(span) } else { Vec::new() };
-            if exact.is_empty() && heads.is_empty() {
+            if exact.is_empty() && heads.is_empty() && loose.is_empty() {
                 continue;
             }
             for a in self.sources(from) {
@@ -211,6 +212,12 @@ impl Decoder {
                 }
                 if a.initials > 7 {
                     continue;
+                }
+                // 模糊音和只打声母一样扣分：打对的总排在前面。
+                for &id in loose.iter().filter(|id| !exact.contains(id)) {
+                    if let Some(next) = grow(a, id, b) {
+                        fresh.push((Act { initials: a.initials + 1, ..next }, id));
+                    }
                 }
                 for ids in &heads {
                     let more = Act { initials: a.initials + 1, ..a };

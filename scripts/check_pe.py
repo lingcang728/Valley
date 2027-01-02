@@ -32,7 +32,7 @@ def imports(path):
                     if not entry:
                         break
                     start = offset(entry)
-                    yield data[start:data.find(b"\0", start)].decode("ascii").lower()
+                    yield data[start:data.find(b"\0", start)].decode("ascii").lower(), index == 13
 
 
 def check(exe, runtime):
@@ -42,9 +42,13 @@ def check(exe, runtime):
     system = set("""kernel32.dll user32.dll advapi32.dll bcrypt.dll bcryptprimitives.dll comctl32.dll
                     crypt32.dll dwmapi.dll gdi32.dll imm32.dll iphlpapi.dll mmdevapi.dll msimg32.dll
                     ntdll.dll ole32.dll oleaut32.dll shell32.dll shlwapi.dll ws2_32.dll nvcuda.dll vulkan-1.dll""".split())
+    # Windows N 版没有，只许延迟加载。
+    optional = {"mfplat.dll", "mfreadwrite.dll"}
     failures = []
     for path in [exe, *packaged.values()]:
-        for name in imports(path):
+        for name, delayed in imports(path):
+            if delayed and name in optional:
+                continue
             if name not in packaged and name not in system and not name.startswith(("api-ms-win-", "ext-ms-win-")):
                 failures.append(f"{path.name} -> {name}")
     if failures:

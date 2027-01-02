@@ -13,9 +13,10 @@
 ## 2. 界面规矩（2026-12-23 Bento 视觉与核心升级定稿）
 
 - **CSS 层叠纪律（强制）**：`app/src/styles.css` 显式声明 `@layer theme, base, components, utilities;`，`@import '@alightjs/core/styles.css' layer(components);` 与所有自定义组件样式（`.card` / `.well` / `.list` / `.valley-*` / `.capsule-*`）全部置于 `@layer components` 内，确保 Tailwind `@layer utilities` 始终优先级更高，禁止未分层规则吞掉工具类。
-- **开阔画布 + Bento 独立分卡**：顶部居中悬浮四项玻璃导航 `洞察` / `历史` / `词典` / `设置`（`SegmentTrack variant="glass"`），滚动时内容卡片自然从顶栏毛玻璃背后穿过；全站统一采用「开阔画布 + Bento 独立分卡组」，不再用单张 1060px 大白板套娃。
+- **开阔画布 + Bento 独立分卡**：顶部居中悬浮五项玻璃导航 `洞察` / `历史` / `纪要` / `词典` / `设置`（`SegmentTrack variant="glass"`），滚动时内容卡片自然从顶栏毛玻璃背后穿过；全站统一采用「开阔画布 + Bento 独立分卡组」，不再用单张 1060px 大白板套娃。
   - **洞察（默认首页）**：4 张独立核心指标卡（`StatCard` + `display-num` `RollingNumber`）+ 年度活跃热力图独立卡 + 近 30 天字数 / DeepSeek 花费双栏 Bento 卡；「Typeless 对比实验室」检测到本机安装 Typeless 时默认展开、未安装时默认收起（手动切换后持久化 `valley.insights.labOpen.v3`）。
   - **历史**：单行工具栏（搜索 + **双录实验室**开关）+ **按日分组 Bento 卡片** + `IntersectionObserver` 流式无限滚动（每批 24 条）；双录统计条内置单一可拖动 `SegmentTrack`（`双录` ↔ `需关注`），其余归因统计、同步 Typeless 与复制给 Agent 收进「双录实验室」抽屉；展开详情精简为原文/整理稿、精简摘要与底层元信息三层。
+  - **纪要**：录音 / 导入 / 回顾听写一行工具，下面是纪要卡片；点开是总结卡加图文块，可切到转写、点句子听原声。图文块在 `intelligent-ui/` 的沙箱里画，`lucide` 只许它用。历史页里另有 `听写` / `剪贴板` / `手机` 切换，`手机` 页收分享来的文件、翻手机相册。
   - **词典**：单一 `words.json` 免重启热更新工作台——界面统一为 `我的词库`（全部条目统一支持行内增删别名、改名与真删除，48 条分批加载 + 单一按需编辑器）、`语境提示组`（可视化热改）、`已忽略`；没有「待确认」，改词学习不需要用户点确认。
   - **设置**：保留 3D 左右翻滚大卡片（`CardDeck` `defaultLayout="cover"`，`flightHost={() => document.body}`，全部 5 卡统一 `narrow: true` 居中展开，移除旧 `data-deck-preopen` 补丁），**隐藏 Wallet 纵向卡叠**（`.al-deck-unbox { display: none; }`），覆盖 5 张大卡（`模式与模型`、`快捷键与悬浮球`、`麦克风`、`胶囊预览`、`系统与关于`）；表面摘要与点开内容一致，`胶囊预览` 封面自动 6 态轮播（含 6 段进度条），展开后使用 `SegmentTrack variant="glass"` 切换预览。
   - 顶栏左边是山谷图标 + 「山谷」字标，右边是浅色 / 深色 / 跟随系统三档 `SegmentTrack iconOnly`。切页舞台禁止全屏 `filter: blur()` 动画并保留已访问页面挂载以消除切页卡顿。
@@ -44,6 +45,8 @@
 | `app/` | Tauri 2 + React 设置窗口和胶囊；`src-tauri/` 是 Rust 常驻核心；`src-tauri/valley-text/` 是文字处理包（识别之后、交付之前，不许依赖 Tauri、`windows`、全局单例）；`src-tauri/valley-store/` 是跨端共享数据层（`history.sqlite3`、统计查询、`words.json` 与局域网直连同步，不依赖 Tauri / Windows / 全局单例） | 正常开发 |
 | `android/` | 安卓端原生 View 应用与 Rust JNI 核心（`android/core/`），复用 `valley-text` 与 `valley-store`，本地跑 Cohere Transcribe 2.0；山谷键盘在 `ime/`（自研九键引擎，Rust，`scripts/build-ime.ps1` 编译并打包词库），跑在独立的 `:ime` 进程 | 正常开发 |
 | `app/src/components/` | `AlightIcons.tsx`（Alight 图标桥）与 `Toast.tsx`（轻量通知）；原 `liquid-glass/` 已于 2026-12-23 删除改用 `@alightjs/core` + `@alightjs/react` | 正常开发 |
+| `app/src/intelligent-ui/` | 纪要图文块的画法，从 Taplog 搬来（MIT），改动时记得对照上游 | 正常开发 |
+| `app/src-tauri/src/minutes/`、`prompts/minutes/` | 录音纪要和听写回顾：录音、切段、写作、提示词 | 正常开发 |
 | `app/src/data/seed-aliases.json` | 新装时的默认别名和语境词组 | 生效词典在数据目录的 `words.json`（`%APPDATA%\local.valley.voice\`，改后免重启热生效）。仓库公开，个人词典原件、听写历史和使用统计只放本机 `eval/corpus/`，不进 git |
 | `runtime/` | 识别运行库和模型（`transcribe.cpp/`，约 3.5 GB；本地润色的 `llama.cpp/`、`polish/` 2026-12-15 已删） | 不提交、不删；程序按 `runtime/` 找它们，可用 `VALLEY_ASSETS` 覆盖 |
 | `eval/` | 评测脚本；`eval/data/` 是 SpeechIO 测试音频（约 1.5 GB），`eval/corpus/` 是本人语料和 bench_ls200（2026-12-15 从 `G:\ValleyCorpus` 搬来，不进 git），`eval/results/` 是结果 | 脚本可改，数据不删 |

@@ -50,6 +50,9 @@ class SettingsTab(
     private lateinit var pairButton: TextView
     private lateinit var localSync: TextView
     private var lanAsrRow: View? = null
+    private var clipSyncRow: View? = null
+    private val phoneRows = mutableListOf<View>()
+    private var toggles: () -> Unit = {}
     private lateinit var ballState: TextView
     private lateinit var ballFix: TextView
     private lateinit var tileRow: View
@@ -59,7 +62,7 @@ class SettingsTab(
         val host = qr.getJSONArray("hosts").getString(0)
         BottomSheet.showConfirm(
             activity, "与这台电脑配对？",
-            "确认这是你电脑山谷显示的二维码（$host）。配对后会双向同步历史和词典，不传录音与密钥。",
+            "确认这是你电脑山谷显示的二维码（$host）。配对后会双向同步历史、词典、剪贴板和录音纪要，听写录音与密钥。",
             "配对并同步", danger = false,
         ) {
             lanStatus.text = "正在连接电脑…"
@@ -176,6 +179,9 @@ class SettingsTab(
             })
             addView(UiKit.line(activity))
             val lang = UiKit.label(activity, Lang.of(store.voiceLang).zh, UiKit.FS_BODY, R.color.muted).apply { setPadding(0, 0, activity.px(4), 0) }
+            val (clipRow, _) = switchRow(activity, "剪贴板历史", store.clipHistory) { store.clipHistory = it }
+            addView(clipRow)
+            addView(UiKit.line(activity))
             addView(UiKit.item(activity, "说话翻译成", lang, showChevron = true).apply {
                 background = UiKit.ripple(activity)
                 setOnClickListener {
@@ -299,6 +305,40 @@ class SettingsTab(
             lanAsrRow = asrLanRow
             addView(UiKit.line(activity))
             addView(asrLanRow)
+            val (clipRow, _) = switchRow(activity, "和电脑互通剪贴板", store.clipSync) {
+                store.clipSync = it
+                if (it) ClipSync.soon(activity)
+            }
+            clipRow.visibility = asrLanRow.visibility
+            clipSyncRow = clipRow
+            addView(UiKit.line(activity))
+            addView(clipRow)
+            val (shotRow, shot) = switchRow(activity, "截图自动到电脑剪贴板", store.shots && Photos.granted(activity)) {
+                store.shots = it
+                if (it) askPhotos()
+            }
+            val (photoRow, photo) = switchRow(activity, "电脑上能看手机照片", store.photos && Photos.granted(activity)) {
+                store.photos = it
+                if (it) askPhotos()
+            }
+            val (noteRow, note) = switchRow(activity, "手机通知显示到电脑", store.notes && Notes.granted(activity)) {
+                store.notes = it
+                if (it && !Notes.granted(activity)) activity.startActivity(
+                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
+                        .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, Notes.me(activity).flattenToString()),
+                )
+            }
+            toggles = {
+                shot.setChecked(store.shots && Photos.granted(activity))
+                photo.setChecked(store.photos && Photos.granted(activity))
+                note.setChecked(store.notes && Notes.granted(activity))
+            }
+            for (row in listOf(shotRow, photoRow, noteRow)) {
+                row.visibility = clipRow.visibility
+                phoneRows += row
+                addView(UiKit.line(activity))
+                addView(row)
+            }
             renderLanStatus(pending = 0L)
         })
 
@@ -511,6 +551,13 @@ class SettingsTab(
         else -> ""
     }
 
+    private fun askPhotos() {
+        if (!Photos.granted(activity)) activity.requestPermissions(arrayOf(Photos.PERMISSION), BallAlert.REQ_NOTIFICATIONS)
+    }
+
+    /** 给没给授权，开关都照实显示。 */
+    fun refreshPhone() = toggles()
+
     /** 悬浮球只给一个结论：现在怎么样，以及点一下能修的那一件事。 */
     private fun refreshBall() {
         val a11y = BallAlert.checkA11yState(activity)
@@ -664,6 +711,8 @@ class SettingsTab(
     private fun renderLanStatus(pending: Long) {
         val paired = store.paired
         lanAsrRow?.visibility = if (paired) View.VISIBLE else View.GONE
+        clipSyncRow?.visibility = if (paired) View.VISIBLE else View.GONE
+        phoneRows.forEach { it.visibility = if (paired) View.VISIBLE else View.GONE }
         val last = store.lanLast
         pairButton.text = if (paired) "解除配对" else "扫码配对"
         localSync.visibility = if (paired) View.VISIBLE else View.GONE

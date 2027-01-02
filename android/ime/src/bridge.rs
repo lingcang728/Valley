@@ -23,6 +23,16 @@ fn listed(s: &Session, from: usize, count: usize) -> impl Iterator<Item = String
 }
 
 #[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeLoose(_: JNIEnv, _: JClass, level: jint) {
+    with((), |s| s.set_loose(level.clamp(0, 3) as u8))
+}
+
+#[no_mangle]
+extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeNext(env: JNIEnv, _: JClass, count: jint) -> jbyteArray {
+    pack(&env, with(Vec::new(), |s| s.next(count.max(0) as usize)))
+}
+
+#[no_mangle]
 extern "system" fn Java_local_valley_voice_ime_Pinyin_nativeOpen(mut env: JNIEnv, _: JClass, lexicon: JString, learned: JString) -> jboolean {
     let mut path = |s: &JString| env.get_string(s).map(String::from).unwrap_or_default();
     let (lexicon, learned) = (path(&lexicon), path(&learned));

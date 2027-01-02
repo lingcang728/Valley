@@ -1053,6 +1053,15 @@ pub fn ask_text(api: &DeepApi, question: &str, selected: &str) -> TranslateResul
 
 /// 发一次请求、拿一段正文。[what] 是给用户看的叫法。
 fn single_reply(api: &DeepApi, text: &str, system: &str, user: &str, what: &str) -> TranslateResult {
+    if text.is_empty() {
+        return TranslateResult { ok: false, text: String::new(), code: "empty_reply".into(), message: "没有可用的正文".into(), ms: 0, usage: None };
+    }
+    let timeout = calc_timeout(user.chars().count()).max(Duration::from_secs(15));
+    long_reply(api, system, user, what, timeout, json!({ "temperature": 0.1 }))
+}
+
+/// 同上，时限和参数自己定。写纪要、写回顾这类要等一会儿的用它。
+pub fn long_reply(api: &DeepApi, system: &str, user: &str, what: &str, timeout: Duration, extra: serde_json::Value) -> TranslateResult {
     let fail = |code: &str, message: String, ms: u64, usage: Option<ApiUsage>| TranslateResult {
         ok: false,
         text: String::new(),
@@ -1061,9 +1070,6 @@ fn single_reply(api: &DeepApi, text: &str, system: &str, user: &str, what: &str)
         ms,
         usage,
     };
-    if text.is_empty() {
-        return fail("empty_reply", "没有可用的正文".into(), 0, None);
-    }
     if !api.ready() {
         return fail("missing_key", "请先在设置中填写 DeepSeek Key".into(), 0, None);
     }
@@ -1073,15 +1079,12 @@ fn single_reply(api: &DeepApi, text: &str, system: &str, user: &str, what: &str)
         .unwrap_or(0);
     let t0 = Instant::now();
     let took = || t0.elapsed().as_millis() as u64;
-    let timeout = calc_timeout(user.chars().count()).max(Duration::from_secs(15));
-    let mut body = json!({
-        "model": api.model.trim(),
-        "temperature": 0.1,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    });
+    let mut body = extra;
+    body["model"] = json!(api.model.trim());
+    body["messages"] = json!([
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]);
     disable_thinking(&api.base, &mut body);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(3)))

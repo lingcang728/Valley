@@ -220,6 +220,9 @@ class HistoryTab(
         }
         val dateTools = UiKit.row(activity).apply {
             addView(chipScroll, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(UiKit.iconButton(activity, "录音纪要", R.drawable.ic_minutes, sizeDp = 44) {
+                activity.startActivity(android.content.Intent(activity, MinutesActivity::class.java))
+            })
             addView(UiKit.iconButton(activity, "按日期查找", R.drawable.ic_calendar, sizeDp = 44) {
                 openDatePicker()
             })

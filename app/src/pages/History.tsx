@@ -1,5 +1,5 @@
 // 历史：单行工具栏 + 按日分组 Bento 卡片 + 顺滑流式无限滚动；双录对比实验室按需开启，日常首屏清爽纯粹。
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -22,6 +22,8 @@ import { toast } from '@/components/Toast'
 import { isTauri, POLISH_STYLE_LABEL, type PolishStyle } from '@/lib/config'
 import { diffPair, learnCandidates, type DiffPart } from '@/lib/diff'
 import { count, usageDetail, yuan, type ApiUsage } from '@/lib/usage'
+import { Clips } from './Clips'
+import { Phone } from './Phone'
 import { ActionButton, Empty, Help, Tag, TextInput, useStored, type Tone } from './ui'
 
 type VerdictTag = 'polish_drift' | 'guard_fallback' | 'asr_gap' | 'style_diff' | 'match'
@@ -682,7 +684,22 @@ function CollectDialog({
   )
 }
 
+type View = 'dictation' | 'clips' | 'phone'
+const VIEWS: SegmentItem<View>[] = [
+  { value: 'dictation', label: '听写' },
+  { value: 'clips', label: '剪贴板' },
+  { value: 'phone', label: '手机' },
+]
+
+/** 历史页分两边：说过的话和复制过的东西。 */
 export function History({ live = true }: { live?: boolean }) {
+  const [view, setView] = useStored<View>('history.view', 'dictation')
+  const tabs = <SegmentTrack variant="inset" ariaLabel="历史内容" items={VIEWS} value={view} onChange={setView} />
+  if (view === 'phone') return <Phone live={live} tabs={tabs} />
+  return view === 'clips' ? <Clips live={live} tabs={tabs} /> : <Dictations live={live} tabs={tabs} />
+}
+
+function Dictations({ live, tabs }: { live: boolean; tabs: ReactNode }) {
   const [labOpen, setLabOpen] = useStored<boolean>('history.labOpen', false)
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('valley')
   const [labFilter, setLabFilter] = useState<HistoryFilter>('valley')
@@ -838,7 +855,7 @@ export function History({ live = true }: { live?: boolean }) {
     <div className="bento-stage flex flex-col gap-4">
       {/* 单行清爽悬浮工具栏 */}
       <header className="flex flex-wrap items-center gap-2.5 px-1">
-        <h2 className="text-section font-semibold text-ink">历史</h2>
+        {tabs}
         <Help title="历史">{HISTORY_HELP}</Help>
         <Tag>{total.toLocaleString()} 条</Tag>
 

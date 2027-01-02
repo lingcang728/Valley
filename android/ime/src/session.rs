@@ -22,6 +22,8 @@ pub struct Session {
     /// 词 → 对应的表情。
     emoji: HashMap<String, Vec<String>>,
     pub english: English,
+    /// 刚上屏的最后两个词，联想下一个用。
+    last: Vec<Part>,
 }
 
 /// 选过的词连起来不超过这么多音节，就当一个新词记住。
@@ -62,6 +64,7 @@ impl Session {
             commit: String::new(),
             emoji: HashMap::new(),
             english: English::default(),
+            last: Vec::new(),
         }
     }
 
@@ -256,11 +259,37 @@ impl Session {
         }
         let parts: Vec<Part> = std::mem::take(&mut self.fixed).into_iter().flat_map(|f| f.0).collect();
         self.commit.extend(parts.iter().map(|p| p.text.as_str()));
+        self.last = parts[parts.len().saturating_sub(2)..].to_vec();
         // 表情跟着词走，不当成词来记。
         if learn && !self.emoji.values().flatten().any(|e| parts.iter().any(|p| p.text == *e)) {
             self.learn(&parts);
         }
         self.clear();
+    }
+
+    pub fn set_loose(&mut self, level: u8) {
+        self.lex.set_loose(level);
+        self.dec.reset();
+        self.refresh();
+    }
+
+    /// 刚上屏的词后面常接什么。先拿最后两个词连起来找，再只看最后一个词。
+    pub fn next(&self, count: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for from in 0..self.last.len() {
+            let text: String = self.last[from..].iter().map(|p| p.text.as_str()).collect();
+            let reading: Vec<u16> = self.last[from..].iter().flat_map(|p| p.reading.iter().copied()).collect();
+            // 一个字后面什么都能接，猜了也没用。
+            if text.chars().count() < 2 {
+                continue;
+            }
+            for w in self.lex.after(&text, &reading, count) {
+                if out.len() < count && !out.contains(&w) {
+                    out.push(w);
+                }
+            }
+        }
+        out
     }
 
     fn key_of(&self, text: &str) -> Option<Vec<u16>> {
@@ -327,6 +356,28 @@ mod tests {
         for (keys, want) in [("64426", "你好"), ("966365468426842674", "我们今天天气"), ("94", "先"), ("6442", "你好"), ("277", "app"), ("9'4", "中国"), ("94'26", "西安"), ("ni'426", "你好")] {
             assert!(typed(&mut s, keys).iter().take(3).any(|c| c == want), "{keys}: {:?}", s.candidates().iter().map(Candidate::text).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn loose_sounds_only_when_asked_and_never_beat_the_right_one() {
+        let mut s = new();
+        // zong guo
+        assert!(!typed(&mut s, "9664486").iter().any(|c| c == "中国"));
+        s.set_loose(1);
+        assert!(typed(&mut s, "9664486").iter().take(3).any(|c| c == "中国"));
+        assert_eq!(typed(&mut s, "94664486")[0], "中国");
+        s.set_loose(0);
+        assert!(!typed(&mut s, "9664486").iter().any(|c| c == "中国"));
+    }
+
+    #[test]
+    fn guesses_what_follows_the_last_word() {
+        let e = |t: &str, r: &str, w: f64| Entry { text: t.into(), reading: r.split(' ').map(str::to_string).collect(), weight: w };
+        let zh = [e("中国", "zhong guo", 6e5), e("中国人", "zhong guo ren", 3e5), e("中国银行", "zhong guo yin hang", 2e5), e("种果树", "zhong guo shu", 1e5)];
+        let mut s = Session::open(Lexicon::from_vec(pack(&zh, &[])).unwrap(), None, Tune::default());
+        typed(&mut s, "94664486");
+        s.select(0, false);
+        assert_eq!(s.next(6), ["人", "银行"]);
     }
 
     /// 逐键推进只是省事，结果必须和从头算一遍一样，包括中间退过格。

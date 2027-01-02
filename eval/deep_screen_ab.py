@@ -20,6 +20,10 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I 运行时不带脚本目录
+import valley_config
+
 ROOT = Path(__file__).resolve().parent.parent
 POLISH = ROOT / "app" / "src-tauri" / "valley-text" / "src" / "polish.rs"
 OUT = ROOT / "eval" / "results"
@@ -120,7 +124,7 @@ def main() -> None:
         shots += [{"role": "user", "content": rust_const(src, f"DEEP_EX{k}_U")},
                   {"role": "assistant", "content": rust_const(src, f"DEEP_EX{k}_A")}]
     appdata = Path(os.environ["APPDATA"]) / "local.valley.voice"
-    cfg = json.loads((appdata / "config.json").read_text(encoding="utf-8"))
+    cfg = valley_config.load(appdata / "config.json")
     db = sqlite3.connect(f"file:{appdata / 'history.sqlite3'}?mode=ro", uri=True)
     peak = is_peak()
     rows = []

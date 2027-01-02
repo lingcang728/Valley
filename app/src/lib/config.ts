@@ -53,6 +53,11 @@ export interface Config {
   mic: string
   learn: boolean
   keep_history: boolean
+  clip_history: boolean
+  clip_sync: boolean
+  inbox_dir: string
+  inbox_hours: number
+  phone_notes: boolean
   autostart: boolean
   typeless: boolean
   typeless_mode: TypelessMode
@@ -77,6 +82,11 @@ export const DEFAULT_CONFIG: Config = {
   mic: '',
   learn: true,
   keep_history: true,
+  clip_history: true,
+  clip_sync: true,
+  inbox_dir: '',
+  inbox_hours: 12,
+  phone_notes: true,
   autostart: true,
   typeless: true,
   typeless_mode: 'shadow',

@@ -1,6 +1,7 @@
 //! 山谷 Valley 跨端共享数据层：桌面端和安卓端共用，不依赖 Tauri、Windows API 或全局单例。
 //! 数据目录、所属人和设备编号全部由调用方传入。
 
+pub mod clips;
 pub mod history;
 pub mod sync;
 pub mod words;

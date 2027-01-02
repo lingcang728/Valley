@@ -16,15 +16,20 @@ import kotlin.concurrent.thread
 object LanAsr {
     @Volatile private var appCtx: Context? = null
 
-    private data class Target(val pin: String, val peer: String, val hosts: List<String>)
+    data class Target(val pin: String, val peer: String, val hosts: List<String>)
 
     fun attach(ctx: Context) {
         appCtx = ctx.applicationContext
     }
 
     private fun target(ctx: Context): Target? {
+        return if (Store(ctx).lanAsr) pairing(ctx) else null
+    }
+
+    /** 配对的那台电脑：证书指纹、凭据、记住的地址。 */
+    fun pairing(ctx: Context): Target? {
         val store = Store(ctx)
-        if (!store.paired || !store.lanAsr) return null
+        if (!store.paired) return null
         val obj = runCatching { JSONObject(store.lanPeer) }.getOrNull() ?: return null
         val pin = obj.optString("pin")
         val peer = obj.optString("peer")
@@ -34,7 +39,7 @@ object LanAsr {
         return Target(pin, peer, hosts)
     }
 
-    private fun resolve(ctx: Context, t: Target): Pair<Network, List<InetAddress>>? {
+    fun resolve(ctx: Context, t: Target): Pair<Network, List<InetAddress>>? {
         val wifi = LanClient.findWifiNetwork(ctx) ?: return null
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
         val routes = runCatching { cm?.getLinkProperties(wifi)?.routes }.getOrNull().orEmpty()

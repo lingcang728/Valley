@@ -26,7 +26,7 @@ const MDNS_SERVICE: &str = "_valley._tcp.local.";
 const UDP_PROBE: &[u8; 4] = b"VL1?";
 const UDP_REPLY: &[u8; 4] = b"VL1!";
 const UDP_ANNOUNCE: &[u8; 4] = b"VL1@";
-const MAX: usize = 24 * 1024 * 1024;
+pub(crate) const MAX: usize = 24 * 1024 * 1024;
 const EXPIRES: Duration = Duration::from_secs(180);
 
 #[derive(Serialize, Deserialize)]
@@ -72,7 +72,8 @@ fn tag_hex8(tag: &[u8; 16]) -> String {
     s
 }
 
-fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
+/// 用当前 Windows 账户加密（[seal]）或解开。换一台电脑、换一个账户都解不开。
+pub(crate) fn protect(data: &[u8], seal: bool) -> Result<Vec<u8>> {
     use windows::Win32::{Foundation::{LocalFree,HLOCAL}, Security::Cryptography::*};
     let src = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
@@ -289,7 +290,7 @@ pub fn start(app: AppHandle) {
                         impl Drop for Permit {
                             fn drop(&mut self) { ACTIVE.fetch_sub(1,Ordering::Relaxed); }
                         }
-                        if ACTIVE.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| (n<4).then_some(n+1)).is_ok() {
+                        if ACTIVE.try_update(Ordering::Relaxed,Ordering::Relaxed,|n| (n<6).then_some(n+1)).is_ok() {
                             let permit = Permit;
                             let app = app.clone();
                             let _ = std::thread::Builder::new().name("valley-lan-peer".into()).spawn(move || {
@@ -634,7 +635,7 @@ fn discovery_loop() {
 
 // ------------------------------------------------------------------ TLS 1.3 直连同步服务
 
-fn send(w: &mut impl Write, value: &impl Serialize) -> Result<()> {
+pub(crate) fn send(w: &mut impl Write, value: &impl Serialize) -> Result<()> {
     let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     if data.len() > MAX {
         return Err("本次直连数据过大".into());
@@ -645,7 +646,7 @@ fn send(w: &mut impl Write, value: &impl Serialize) -> Result<()> {
         .map_err(|e| e.to_string())
 }
 
-fn receive<T: serde::de::DeserializeOwned>(r: &mut impl Read, max: usize) -> Result<T> {
+pub(crate) fn receive<T: serde::de::DeserializeOwned>(r: &mut impl Read, max: usize) -> Result<T> {
     let mut header = [0u8; 4];
     r.read_exact(&mut header).map_err(|e| e.to_string())?;
     let n = u32::from_be_bytes(header) as usize;
@@ -667,7 +668,7 @@ struct Hello {
     ticket: String,
     #[serde(default)]
     peer: String,
-    /// "" / "sync" 走原有同步；"asr" 走单段远程语音识别（只借电脑识别，不碰本机 UI/剪贴板）。
+    /// "" / "sync" 走原有同步；"asr" 走单段远程语音识别（只借电脑识别，不碰本机 UI/剪贴板）；"clip" 互通剪贴板历史；"minutes" 收手机录音、给回纪要；"send" 收手机分享来的文件；"link" 常驻连接；"note" 手机通知。
     #[serde(default)]
     op: String,
 }
@@ -786,6 +787,7 @@ fn serve(app: &AppHandle, sock: TcpStream) -> Result<()> {
                 return Err(e);
             }
             ANNOUNCE_REQ.store(true, Ordering::Release);
+            crate::phone::cut();
         } else if !verify(&s.id.peer, &hello.peer) {
             // TLS 1.3 证书已由客户端校验通过；当本机已替换配对或正处于新配对窗口时，告知旧凭据已解除配对。
             // （单纯调用 lan_forget 后会直接关闭监听端口以保持零暴露面。）
@@ -807,6 +809,34 @@ fn serve(app: &AppHandle, sock: TcpStream) -> Result<()> {
             return Err("配对帧不支持 asr".into());
         }
         return serve_asr(&mut stream);
+    }
+    if hello.op == "clip" {
+        if pairing {
+            return Err("配对帧不支持 clip".into());
+        }
+        // 图片可能有十几兆，Wi-Fi 差的时候多等一会儿。
+        stream.sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        return crate::clipboard::serve(app, &mut stream);
+    }
+    if hello.op == "minutes" {
+        if pairing {
+            return Err("配对帧不支持 minutes".into());
+        }
+        stream.sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+        return crate::minutes::serve(&mut stream);
+    }
+    if matches!(hello.op.as_str(), "send" | "link" | "note") {
+        if pairing {
+            return Err("配对帧只能同步".into());
+        }
+        // 手机要先转 HEIC、写相册，多等一会儿。
+        stream.sock.set_read_timeout(Some(Duration::from_secs(30))).ok();
+        stream.sock.set_write_timeout(Some(Duration::from_secs(20))).ok();
+        return match hello.op.as_str() {
+            "send" => crate::phone::serve_send(app, &mut stream),
+            "link" => crate::phone::serve_link(app, &mut stream),
+            _ => crate::phone::serve_note(&mut stream),
+        };
     }
     if pairing {
         wake_threads();
@@ -870,6 +900,7 @@ pub fn lan_forget() -> Result<()> {
     }
     s.id.peer.clear();
     s.id.last = 0;
+    crate::phone::cut();
     GOODBYE_REQ.store(true, Ordering::Release);
     drop(s);
     wake_threads();

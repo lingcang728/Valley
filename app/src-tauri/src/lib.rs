@@ -5,6 +5,7 @@
 //! - 零阻塞极速上屏：剪贴板粘贴后立即隐藏胶囊并后台按序列号安全还原剪贴板（交付延迟 ~18ms）。
 
 pub mod audio;
+mod clipboard;
 pub mod config;
 mod models;
 mod context;
@@ -18,6 +19,8 @@ mod perf;
 pub mod polish;
 mod shake;
 mod lan;
+mod minutes;
+mod phone;
 #[cfg(windows)]
 pub mod typeless;
 pub use valley_text::{pipeline, text};
@@ -261,6 +264,13 @@ fn show_toast(app: &AppHandle, near: isize, text: impl Into<String>, after: Dura
     hide_later(app, g, after);
 }
 
+/// 手机来了东西说一声；正在录音、处理或者摊着结果卡时不打断。
+pub(crate) fn tell(app: &AppHandle, text: String) {
+    if !win::is_busy() && OVERLAY.panel.load(Ordering::Acquire) == 0 && OVERLAY.orb() == 0 {
+        show_toast(app, win::foreground(), text, Duration::from_millis(3200));
+    }
+}
+
 /// 改词学词提示：自动入库的词带「撤销」按钮（附精确凭据），多留 5.5 秒方便一键撤回。
 fn show_learned_toast(app: &AppHandle, near: isize, note: learn::Note) {
     let (note_field, after) = if !note.receipts.is_empty() {
@@ -331,8 +341,13 @@ fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> R
         cb.get_text().ok().map(Ok).or_else(|| cb.get_image().ok()
             .filter(|i| i.bytes.len() <= 32*1024*1024).map(|i| Err(i)))
     } else {None};
+    clipboard::passing(text, true);
+    if let Some(Ok(t)) = &prev {
+        clipboard::passing(t, false);
+    }
     set_clipboard_retry(&mut cb, text)?;
     let seq_after = win::clipboard_seq();
+    clipboard::mark_own();
     drop(cb);
     std::thread::sleep(Duration::from_millis(12));
     let sent = valid() && win::clipboard_seq() == seq_after && win::send_paste();
@@ -349,6 +364,7 @@ fn paste_text_fast(text: &str, restore: bool, valid: impl FnOnce() -> bool) -> R
                     if cb2.get_text().ok().as_deref() == Some(expected.as_str()) {
                         if win::clipboard_seq() == seq_after {
                             let _ = match p {Ok(t) => cb2.set_text(t), Err(i) => cb2.set_image(i)};
+                            clipboard::mark_own();
                         }
                     }
                 }
@@ -2084,6 +2100,37 @@ pub fn run() {
             history::history_download,
             history::history_delete,
             history::history_sync,
+            clipboard::clip_list,
+            clipboard::clip_image,
+            clipboard::clip_copy,
+            clipboard::clip_pin,
+            clipboard::clip_delete,
+            clipboard::clip_clear,
+            phone::phone_linked,
+            phone::phone_batches,
+            phone::phone_file,
+            phone::phone_copy,
+            phone::phone_open,
+            phone::phone_delete,
+            phone::phone_send,
+            phone::pick_folder,
+            phone::photo_list,
+            phone::photo_thumb,
+            phone::photo_copy,
+            phone::photo_save,
+            minutes::minutes_list,
+            minutes::minutes_get,
+            minutes::minutes_audio,
+            minutes::minutes_record,
+            minutes::minutes_level,
+            minutes::minutes_pause,
+            minutes::minutes_stop,
+            minutes::minutes_import,
+            minutes::minutes_rename,
+            minutes::minutes_delete,
+            minutes::minutes_write,
+            minutes::minutes_rehear,
+            minutes::minutes_review,
             lan::lan_status,
             lan::lan_pair,
             lan::lan_cancel,
@@ -2137,6 +2184,9 @@ pub fn run() {
             let cfg = config::get();
             history::start(handle.clone());
             lan::start(handle.clone());
+            clipboard::start(handle.clone());
+            phone::start(handle.clone());
+            minutes::start(handle.clone());
             if std::env::args_os().nth(1).is_some_and(|v| v == "--pair-phone") {
                 let _ = lan::export_pair(&handle);
             }

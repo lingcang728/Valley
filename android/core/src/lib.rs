@@ -4,6 +4,7 @@
 mod asr;
 pub mod cpu;
 pub mod dictation;
+pub mod clips;
 pub mod store_bridge;
 
 #[cfg(target_os = "android")]
@@ -769,6 +770,14 @@ mod bridge {
     // ------------------------------------------------------------------ 局域网直连同步 JNI
 
     #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_clip(mut env: JNIEnv, _: JClass, op: JString, arg: JString) -> jstring {
+        let (op, arg) = (string(&mut env, &op), string(&mut env, &arg));
+        // 只借目录和编号，读写图片时不占着词典和历史的锁。
+        let res = with_store(|s| Ok((s.data_dir.clone(), s.device.clone()))).and_then(|(dir, me)| crate::clips::run(&dir, &me, &op, &arg));
+        reply_res(&env, res)
+    }
+
+    #[no_mangle]
     extern "system" fn Java_local_valley_voice_Core_lanOffer(mut env: JNIEnv, _: JClass, input: JString) -> jstring {
         let raw = string(&mut env, &input);
         let res = with_store(|s| {
@@ -851,6 +860,26 @@ mod bridge {
         let lang_native = string(&mut env, &lang_native);
         let res = valley_text::polish::translate_text(&api, &text, &lang_zh, &lang_native);
         reply(&env, serde_json::to_value(res).unwrap_or_default())
+    }
+
+    /// 键盘「整理文字」：把输入框里已经有的字按口述整理的规矩理一遍。没整理成就给原因，不给原文冒充。
+    #[no_mangle]
+    extern "system" fn Java_local_valley_voice_Core_tidyText(mut env: JNIEnv, _: JClass, base: JString, key: JString, model: JString, text: JString) -> jstring {
+        let api = valley_text::polish::DeepApi {
+            base: string(&mut env, &base),
+            key: string(&mut env, &key),
+            model: string(&mut env, &model),
+        };
+        let text = string(&mut env, &text);
+        if api.key.trim().is_empty() {
+            return reply(&env, serde_json::json!({ "message": "先在山谷设置里填 DeepSeek 密钥" }));
+        }
+        let dict = current_dict();
+        let (text, hits) = dict.apply(text.trim());
+        let terms = valley_text::pipeline::terms(&dict, &text);
+        let (out, _) = valley_text::pipeline::deep(&api, &text, &hits, &terms, "");
+        let value = if out.used_fallback { serde_json::json!({ "message": out.note }) } else { serde_json::json!({ "text": out.text }) };
+        reply(&env, value)
     }
 
     #[no_mangle]

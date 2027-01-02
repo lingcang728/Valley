@@ -272,6 +272,14 @@ class VoiceService : Service() {
             }
             RETRY -> if (!dictation.retry()) refuse("录音已经清掉了，请重说一遍")
             FORGET -> Core.clearFailed()
+            TIDY -> {
+                val text = d.getString("text").orEmpty()
+                thread(name = "valley-tidy") {
+                    val r = runCatching { JSONObject(Core.tidyText(Core.API, store.apiKey, Core.CLOUD_MODEL, text)) }.getOrDefault(JSONObject())
+                    val out = r.optString("text")
+                    main.post { send(TIDIED, if (out.isEmpty()) 0 else 1) { putString("text", out.ifEmpty { r.optString("message").ifEmpty { "没成功，请重试" } }) } }
+                }
+            }
             COMMITTED -> {
                 look(d, msg.arg1)
                 learner.startAfterCommit(d.getString("app"), msg.arg1, d.getString("text").orEmpty())
@@ -339,6 +347,7 @@ class VoiceService : Service() {
         const val PRIME = 10
         const val EDITED = 11
         const val UNDO = 12
+        const val TIDY = 13
 
         // 服务 → 键盘
         const val PHASE = 20
@@ -351,6 +360,7 @@ class VoiceService : Service() {
         const val LEARNED = 27
         const val WORDS = 28
         const val SHADE = 29
+        const val TIDIED = 30
 
         /** PHASE 的取值接在 [Dictation.Phase] 的序号后面。 */
         const val POLISHING = 3

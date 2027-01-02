@@ -27,6 +27,8 @@ class VoiceLink(private val context: Context, private val on: Listener) {
         fun voiceLearned(text: String, undo: Boolean)
         /** 个人词库里的词，一行一个。 */
         fun voiceWords(words: String)
+        /** 整理好的文字；[ok] 为假时 [text] 是原因。 */
+        fun voiceTidied(text: String, ok: Boolean)
         fun voiceSetup()
         /** 键盘上方页面的颜色；空是看不到。 */
         fun voiceShade(page: Page?)
@@ -49,6 +51,7 @@ class VoiceLink(private val context: Context, private val on: Listener) {
                 VoiceService.LEARNED -> on.voiceLearned(msg.data.getString("text").orEmpty(), msg.arg1 == 1)
                 VoiceService.WORDS -> on.voiceWords(msg.data.getString("text").orEmpty())
                 VoiceService.SHADE -> on.voiceShade(Page.of(msg.data.getIntArray("page")))
+                VoiceService.TIDIED -> on.voiceTidied(msg.data.getString("text").orEmpty(), msg.arg1 == 1)
                 VoiceService.SETUP -> on.voiceSetup()
             }
         }

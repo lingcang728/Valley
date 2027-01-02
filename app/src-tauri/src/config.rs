@@ -119,6 +119,14 @@ pub struct Config {
     /// 手动改词自动记住并在胶囊弹出「已将 X 改为 Y」+「撤销」。
     pub learn: bool,
     pub keep_history: bool,
+    /// 记剪贴板历史；和配对的手机互通（复制的文字和图片两边都能用）。
+    pub clip_history: bool,
+    pub clip_sync: bool,
+    /// 手机发来的文件放哪（空 = 下载\Valley）、多少小时后自动删（0 = 不删）。
+    pub inbox_dir: String,
+    pub inbox_hours: u32,
+    /// 手机通知弹到电脑上；手机那边也要开。
+    pub phone_notes: bool,
     /// 开机登录后自动在托盘启动（写当前用户的 Run 注册表项）。
     pub autostart: bool,
     /// Typeless 开关（与 `typeless_mode` 保持同步，供历史同步与旧配置兼容）。
@@ -159,6 +167,11 @@ impl Default for Config {
             mic: String::new(),
             learn: true,
             keep_history: true,
+            clip_history: true,
+            clip_sync: true,
+            inbox_dir: String::new(),
+            inbox_hours: 12,
+            phone_notes: true,
             autostart: true,
             typeless: true,
             typeless_mode: None,
@@ -242,10 +255,41 @@ fn cell() -> &'static RwLock<Config> {
     CURRENT.get_or_init(|| RwLock::new(Config::default()))
 }
 
+/// 存盘的 Key 前面带这个记号，后面是加密后的十六进制。
+const SEALED: &str = "dpapi:";
+
+/// 存盘前把 Key 加密，只有这台电脑的这个 Windows 账户解得开。
+fn sealed(mut c: Config) -> Result<Config, String> {
+    for key in [&mut c.api_key, &mut c.cloud_key] {
+        if !key.is_empty() {
+            let b = crate::lan::protect(key.as_bytes(), true).map_err(|_| "Key 没能加密，先不保存")?;
+            *key = SEALED.to_string() + &b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        }
+    }
+    Ok(c)
+}
+
+/// 读出来解开。旧版存的是明文，原样用；解不开（从别的电脑拷来的）就当没填。
+fn unsealed(mut c: Config) -> Config {
+    for key in [&mut c.api_key, &mut c.cloud_key] {
+        if let Some(hex) = key.strip_prefix(SEALED) {
+            let bytes: Option<Vec<u8>> = (0..hex.len() / 2).map(|i| hex.get(i * 2..i * 2 + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+            *key = bytes.and_then(|b| crate::lan::protect(&b, false).ok()).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+        }
+    }
+    c
+}
+
+/// 盘上还有没加密的 Key。
+fn plain_on_disk() -> bool {
+    let v: serde_json::Value = std::fs::read(dir().join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    ["api_key", "cloud_key"].iter().any(|k| v[*k].as_str().is_some_and(|s| !s.is_empty() && !s.starts_with(SEALED)))
+}
+
 /// 全新安装（没有 config.json）默认不和 Typeless 协同；已有设置沿用原来的默认值。
 fn load(dir: &std::path::Path) -> Config {
     match std::fs::read(dir.join("config.json")) {
-        Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+        Ok(b) => serde_json::from_slice(&b).map(unsealed).unwrap_or_default(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Config { typeless_mode: Some(TypelessMode::Off), ..Config::default() }
         }
@@ -295,7 +339,7 @@ pub fn patch(p: serde_json::Value) -> Result<Config, String> {
 }
 
 fn save(c: &Config) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(c).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(&sealed(c.clone())?).map_err(|e| e.to_string())?;
     std::fs::write(dir().join("config.json"), bytes).map_err(|e| format!("设置写不进去：{e}"))?;
     *cell().write().unwrap() = c.clone();
     Ok(())
@@ -309,11 +353,12 @@ pub fn new_id() -> String {
 }
 
 /// 正式版启动时调用：还没有所属人或设备编号就生成并存进 config.json。
+/// 旧版留下的明文 Key 也在这时加密存回去。
 /// config.json 存在但读不出来时不写，免得用默认设置盖掉它。
 /// 不放进 `init`：黄金回放和 `--pipeline` 也调 `init`，不能往词典快照目录里写设置。
 pub fn ensure_identity() -> Result<(), String> {
     let mut c = get();
-    if !c.owner_id.is_empty() && !c.device_id.is_empty() {
+    if !c.owner_id.is_empty() && !c.device_id.is_empty() && !plain_on_disk() {
         return Ok(());
     }
     let path = dir().join("config.json");
@@ -414,6 +459,17 @@ mod tests {
         let mut c = super::load(dir.path());
         c.normalize();
         assert!(c.typeless);
+    }
+
+    #[test]
+    fn keys_are_sealed_on_disk_and_old_plain_ones_still_work() {
+        use super::*;
+        let c = Config { api_key: "sk-一".into(), ..Config::default() };
+        let disk = sealed(c.clone()).unwrap();
+        assert!(disk.api_key.starts_with(SEALED) && !disk.api_key.contains("sk-") && disk.cloud_key.is_empty());
+        assert_eq!(unsealed(disk).api_key, "sk-一");
+        assert_eq!(unsealed(c).api_key, "sk-一");
+        assert_eq!(unsealed(Config { api_key: "dpapi:zz".into(), ..Config::default() }).api_key, "");
     }
 
     #[test]

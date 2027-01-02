@@ -152,6 +152,31 @@ class Store(context: Context) {
         get() = prefs.getBoolean("lan_asr", true)
         set(v) = prefs.edit().putBoolean("lan_asr", v).apply()
 
+    /** 山谷键盘记下复制过的文字和图片（默认开）。 */
+    var clipHistory: Boolean
+        get() = prefs.getBoolean("clip_history", true)
+        set(v) = prefs.edit().putBoolean("clip_history", v).apply()
+
+    /** 和配对的电脑互通剪贴板（默认开）。 */
+    var clipSync: Boolean
+        get() = prefs.getBoolean("clip_sync", true)
+        set(v) = prefs.edit().putBoolean("clip_sync", v).apply()
+
+    /** 截完图自动到电脑剪贴板。读照片的授权没给之前不起作用。 */
+    var shots: Boolean
+        get() = prefs.getBoolean("shots", true)
+        set(v) = prefs.edit().putBoolean("shots", v).apply()
+
+    /** 电脑上能翻看这台手机的照片。同样要先给授权。 */
+    var photos: Boolean
+        get() = prefs.getBoolean("photos", true)
+        set(v) = prefs.edit().putBoolean("photos", v).apply()
+
+    /** 手机通知显示到电脑（默认关，要单独给通知使用权）。 */
+    var notes: Boolean
+        get() = prefs.getBoolean("phone_notes", false)
+        set(v) = prefs.edit().putBoolean("phone_notes", v).apply()
+
     /** 手机上留最近 7 天的听写录音（默认开）。 */
     var keepAudio: Boolean
         get() = prefs.getBoolean("keep_audio", true)

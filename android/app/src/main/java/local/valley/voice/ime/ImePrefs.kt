@@ -58,6 +58,35 @@ class ImePrefs(context: Context) {
         get() = p.getBoolean("spacing", true)
         set(v) = edit { putBoolean("spacing", v) }
 
+    /** 选完一个词，接着猜下一个。 */
+    var guess: Boolean
+        get() = p.getBoolean("guess", true)
+        set(v) = edit { putBoolean("guess", v) }
+
+    /** 模糊音档位，见 [Pinyin.loose]。 */
+    var loose: Int
+        get() = p.getInt("loose", 0).coerceIn(0, 3)
+        set(v) = edit { putInt("loose", v) }
+
+    /** 候选字大小：0 标准，1 大，2 特大。 */
+    var size: Int
+        get() = p.getInt("size", 0).coerceIn(0, 2)
+        set(v) = edit { putInt("size", v) }
+
+    /** 说完那句话末尾留不留句号。 */
+    var stop: Boolean
+        get() = p.getBoolean("stop", true)
+        set(v) = edit { putBoolean("stop", v) }
+
+    /** 说完写好字就替用户点发送。 */
+    var send: Boolean
+        get() = p.getBoolean("send", false)
+        set(v) = edit { putBoolean("send", v) }
+
+    var sound: Boolean
+        get() = p.getBoolean("sound", false)
+        set(v) = edit { putBoolean("sound", v) }
+
     /** 工具栏上的工具，按摆放顺序。 */
     var tools: List<Tool>
         get() = p.getString("tools", null)?.split(',')?.mapNotNull { id -> Tool.entries.find { it.name == id } } ?: Tool.DEFAULT

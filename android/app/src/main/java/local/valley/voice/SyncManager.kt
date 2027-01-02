@@ -306,7 +306,7 @@ object SyncManager {
                 isWifiAvailable = { LanClient.findWifiNetwork(app) != null },
                 runSync = {
                     Core.ensureStoreSync(app)
-                    LanClient.sync(app, Store(app))
+                    LanClient.sync(app, Store(app)).also { if (it is LanOutcome.Success) { ClipSync.soon(app); Minutes.soon(app); Outbox.soon(app); PhoneLink.kick() } }
                 },
                 executeAsync = { block -> worker.execute(block) },
                 scheduleDelayed = { delayMs, task ->

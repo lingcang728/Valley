@@ -36,7 +36,11 @@
 - **个人词典**：人名、项目名写错了，改一次就会记住。记错了可以撤销。
 - **参考屏幕内容**：整理时会看当前窗口里的文字，专名更容易写对。写代码、聊天、写文档各有各的风格。
 - **不会贴错窗口**：说完话切走了，结果会放进剪贴板，不会贴到别的窗口里。
-- **手机连电脑**：扫码配对后，在同一个 Wi-Fi 下同步历史和词典。手机还能借电脑的显卡来识别。
+- **录音纪要**：录会议或导入音视频，本机转写，再写成带图的纪要，列出决定和待办。手机录的，回家自动交给电脑写。
+- **听写回顾**：把今天或最近几天说过的话按事情理成一份。
+- **剪贴板历史**：电脑和手机互通，文字、图片都行。
+- **手机图片直达电脑**：相册里选好图点分享，电脑自动收下，一次粘贴全部；半天后自动删。截图也能自动进电脑剪贴板。
+- **手机连电脑**：扫码配对后，在同一个 Wi-Fi 下同步历史、词典、剪贴板和纪要。手机还能借电脑的显卡来识别。
 
 ## 安装
 
@@ -76,7 +80,9 @@
 - 录音不会上传到云端。用手机借电脑显卡时，声音只在局域网里加密传给你配对的电脑。
 - 「忠实听写」不联网。
 - 「整理」会把识别出的文字、可能用到的词和当前窗口的文字（最多 6000 字）发给 DeepSeek。密码框不读，看着像密码、密钥或链接的行会去掉。
-- 历史和词典存在本机的 `%APPDATA%\local.valley.voice`，只存文字。DeepSeek 的 Key 也在这里，是明文。
+- 「录音纪要」和「听写回顾」只把文字发给 DeepSeek，录音留在自己的设备上。回顾要你点了才开始。
+- 剪贴板历史、图片、文件和手机通知只在你的电脑和手机之间加密传，应用标为敏感的内容不记。
+- 历史和词典存在本机的 `%APPDATA%\local.valley.voice`，只存文字。API Key 也在这里，用当前 Windows 账户加密，拷到别的电脑打不开。
 
 ## 从源码构建
 
@@ -105,4 +111,4 @@ Android 版用 `scripts/build-android.ps1` 构建，另需 JDK 21、Android SDK 
 
 ## 许可证
 
-[GPL-3.0](LICENSE)。识别模型和第三方组件按各自的许可证使用。山谷键盘的词库由[白霜拼音](https://github.com/gaboolic/rime-frost)（GPL-3.0）、[万象拼音](https://github.com/amzxyz/rime-wanxiang)（CC BY 4.0）和[雾凇拼音](https://github.com/iDvel/rime-ice)（GPL-3.0）合并而成，表情表来自 [Unicode](https://unicode.org/Public/emoji/)（[Unicode License](https://www.unicode.org/license.txt)），`flag_tw.png` 来自 [Noto Emoji](https://github.com/googlefonts/noto-emoji)（公有领域），桌面端的国旗字体取自 [Twemoji](https://github.com/twitter/twemoji)（CC BY 4.0，经 [country-flag-emoji-polyfill](https://github.com/talkjs/country-flag-emoji-polyfill) 裁剪）。
+[GPL-3.0](LICENSE)。识别模型和第三方组件按各自的许可证使用。山谷键盘的词库由[白霜拼音](https://github.com/gaboolic/rime-frost)（GPL-3.0）、[万象拼音](https://github.com/amzxyz/rime-wanxiang)（CC BY 4.0）和[雾凇拼音](https://github.com/iDvel/rime-ice)（GPL-3.0）合并而成，录音纪要的图文画法来自 [Taplog](https://github.com/lingcang728/Taplog)（MIT），表情表来自 [Unicode](https://unicode.org/Public/emoji/)（[Unicode License](https://www.unicode.org/license.txt)），`flag_tw.png` 来自 [Noto Emoji](https://github.com/googlefonts/noto-emoji)（公有领域），桌面端的国旗字体取自 [Twemoji](https://github.com/twitter/twemoji)（CC BY 4.0，经 [country-flag-emoji-polyfill](https://github.com/talkjs/country-flag-emoji-polyfill) 裁剪）。

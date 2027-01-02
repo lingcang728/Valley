@@ -87,16 +87,18 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
         store.onChange(this, true)
         val off = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Intent.ACTION_SCREEN_ON) PhoneLink.kick()
                 if (intent?.action == Intent.ACTION_SCREEN_OFF && Dictation.active == null) {
                     Core.scheduleShortRest(this@BallService, 30_000L)
                 }
             }
         }
-        registerReceiver(off, IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED)
+        registerReceiver(off, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }, Context.RECEIVER_NOT_EXPORTED)
         screenOffReceiver = off
         SyncManager.syncWatching(applicationContext)
         thread(name = "valley-store-init") {
             Core.ensureStoreSync(this@BallService)
+            PhoneLink.sync(this@BallService)
         }
         if (BuildConfig.DEBUG) {
             val r = object : BroadcastReceiver() {
@@ -217,6 +219,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
             showOngoing()
         }
         if (key == "lan_peer") SyncManager.syncWatching(applicationContext)
+        if (key in LINKED) PhoneLink.sync(applicationContext)
         if (key == "learn_auto" && !store.learnAuto && ::learner.isInitialized) learner.stop("开关已关")
     }
 
@@ -537,6 +540,7 @@ class BallService : AccessibilityService(), BallView.Callbacks, Dictation.Ui, Sh
     }
 
     companion object {
+        private val LINKED = setOf("lan_peer", "shots", "photos", "clip_sync", "clip_history")
         private const val TAG = "Valley"
         private const val ACTION_DEBUG_PROBE = "local.valley.voice.DEBUG_SCREEN_PROBE"
         @Volatile var running = false

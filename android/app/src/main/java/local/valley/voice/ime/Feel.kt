@@ -47,6 +47,10 @@ object Feel {
     /** 说话时跟着声音震。 */
     var pulsing = true
 
+    /** 按键出声，跟着系统静音走。 */
+    var sounding = false
+    private var audio: android.media.AudioManager? = null
+
     private val touch = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH)
     private val made = HashMap<Pair<Int, Int>, VibrationEffect?>()
     private var motor: Any? = null
@@ -64,6 +68,7 @@ object Feel {
     fun open(context: Context) {
         if (vibrator != null) return
         val app = context.applicationContext
+        audio = app.getSystemService(android.media.AudioManager::class.java)
         vibrator = app.getSystemService(VibratorManager::class.java).defaultVibrator
         runCatching {
             val m = app.getSystemService("linearmotor") ?: return
@@ -78,8 +83,19 @@ object Feel {
         runCatching { maker?.invoke(motor, wave, strength, -1) as? VibrationEffect }.getOrNull()
     }
 
-    fun letter(v: View) = play(v, 1000, 1700, 2400, HapticFeedbackConstants.KEYBOARD_TAP)
-    fun function(v: View) = play(v, 1200, 1900, 2400, HapticFeedbackConstants.KEYBOARD_TAP)
+    fun letter(v: View) {
+        click()
+        play(v, 1000, 1700, 2400, HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    fun function(v: View) {
+        click()
+        play(v, 1200, 1900, 2400, HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun click() {
+        if (sounding) hand.post { audio?.playSoundEffect(android.media.AudioManager.FX_KEYPRESS_STANDARD) }
+    }
 
     /** 手指抬起来，键弹回去的那一下。下一个键已经按下就不弹了，不然会把它的震动顶掉。 */
     fun release() {

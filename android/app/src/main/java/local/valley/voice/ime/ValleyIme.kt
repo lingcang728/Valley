@@ -1,6 +1,7 @@
 package local.valley.voice.ime
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
@@ -20,6 +21,9 @@ import android.view.inputmethod.CursorAnchorInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
+import local.valley.voice.Clip
+import local.valley.voice.ClipStore
 import local.valley.voice.Dictation
 import local.valley.voice.MainActivity
 import local.valley.voice.Page
@@ -47,19 +51,28 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     private var pending: String? = null
 
     private val prefs by lazy { ImePrefs(this) }
+    private val clips by lazy { Clips(this, ::fresh) }
+
+    /** 已经提过或用过的那条，别反复弹。 */
+    private var toldClip = 0L
 
     override fun onCreate() {
         super.onCreate()
         Feel.open(this)
         Picks.start(this)
         voice = VoiceLink(this, this).also { it.open() }
+        clips.open()
         // 省电之类会临时关掉系统虚化，底色得跟着换，不然后面的界面会硬生生露出来。
         getSystemService(android.view.WindowManager::class.java).addCrossWindowBlurEnabledListener(mainExecutor, blurWatch)
         Pinyin.listener = { commit, now ->
             if (commit.isNotEmpty()) put(commit)
             board?.compose(now)
+            if (commit.isNotEmpty() && !now.active) guess()
         }
-        Pinyin.start(this) { if (Pinyin.failed) board?.notice("词库没能打开，先用英文和语音") }
+        Pinyin.start(this) {
+            Pinyin.loose(prefs.loose)
+            if (Pinyin.failed) board?.notice("词库没能打开，先用英文和语音")
+        }
     }
 
     private val blurWatch = java.util.function.Consumer<Boolean> { board?.frost(blurs(), page, blind) }
@@ -69,6 +82,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         Pinyin.listener = null
         main.removeCallbacksAndMessages(null)
         voice.close()
+        clips.close()
         super.onDestroy()
     }
 
@@ -196,6 +210,10 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         shownAt = SystemClock.uptimeMillis()
         voice.shown(true)
         pending?.let(::offer)
+        if (!restarting) {
+            clips.latest()
+            clips.pull()
+        }
         main.postDelayed(warm, 900)
     }
 
@@ -283,8 +301,25 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     /** 打字、删字、挪光标之后都来看一眼；连着来的并成一次。 */
     private fun suggestSoon() {
+        guesses++
         main.removeCallbacks(suggest)
         if (mode == Mode.QWERTY) main.postDelayed(suggest, 16) else board?.suggest(emptyList())
+    }
+
+    private var guesses = 0
+    private var guessedAt = 0L
+
+    /** 选完一个词，猜后面接什么。过几秒没点就让出工具栏。 */
+    private fun guess() {
+        val quiet = (currentInputEditorInfo?.inputType ?: 0) and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0
+        if (!prefs.guess || mode != Mode.NINE || secret || quiet) return
+        val mine = ++guesses
+        guessedAt = SystemClock.uptimeMillis()
+        Pinyin.next { list ->
+            if (mine != guesses || mode != Mode.NINE) return@next
+            board?.suggest(list)
+            main.postDelayed({ if (mine == guesses) board?.suggest(emptyList()) }, 6000)
+        }
     }
 
     private val suggest = Runnable {
@@ -304,6 +339,12 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
     }
 
     override fun word(text: String) {
+        if (mode == Mode.NINE) {
+            guesses++
+            put(text)
+            board?.suggest(emptyList())
+            return
+        }
         val ic = currentInputConnection ?: return
         val half = halfWord()
         // 候选是照刚才那个词猜的，光标前已经不是它就不换。
@@ -387,6 +428,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             else -> ic.performEditorAction(a)
         }
         moved()
+        suggestSoon()
     }
 
     private fun deleteText() {
@@ -545,9 +587,123 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         moving = null
     }
 
+    private fun fresh(c: Clip) {
+        if (c.at <= toldClip || !isInputViewShown || secret || phase != Dictation.Phase.IDLE.ordinal || pending != null) return
+        if (c.image && !takes(c.mime)) return
+        fun show(b: android.graphics.Bitmap?) = board?.clip(if (c.image) "图片" else c.body.trim().replace('\n', ' '), b) {
+            toldClip = c.at
+            insert(c)
+        }
+        if (c.image) clips.thumb(c, 64, ::show) else show(null)
+    }
+
+    override fun clips(back: () -> Unit): View = ClipPanel(board!!.context, clips, back) { c ->
+        back()
+        insert(c)
+    }
+
+    /** 这个输入框收不收这种图。 */
+    private fun takes(mime: String) = currentInputEditorInfo?.contentMimeTypes.orEmpty().any { ClipDescription.compareMimeTypes(mime, it) }
+
+    private fun insert(c: Clip) = clips.full(c) { whole ->
+        if (whole == null) {
+            board?.notice("这一条已经不在了")
+            return@full
+        }
+        if (!whole.image) {
+            Pinyin.flush { put(whole.body, raw = true) }
+            return@full
+        }
+        // 收图的输入框直接递过去；不收的先放进剪贴板，有的应用长按能粘贴。
+        val sent = takes(whole.mime) && currentInputConnection?.commitContent(
+            InputContentInfo(ClipStore.uri(whole.id), ClipDescription("山谷", arrayOf(whole.mime))),
+            InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null,
+        ) == true
+        if (!sent) {
+            ClipStore.place(this, whole)
+            board?.notice("这里不能直接插图，已放进剪贴板，可长按粘贴")
+        }
+    }
+
     override fun paste() {
-        val clip = getSystemService(ClipboardManager::class.java).primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)
+        val item = getSystemService(ClipboardManager::class.java).primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+        // 剪贴板里是图，就从历史里取最新那条。
+        if (item != null && item.text == null && item.uri != null && contentResolver.getType(item.uri)?.startsWith("image/") == true) {
+            return clips.list { all, _ -> all.filter { it.image }.maxByOrNull { it.at }?.let(::insert) ?: board?.notice("剪贴板里没有文字") }
+        }
+        val clip = item?.coerceToText(this)
         if (clip.isNullOrEmpty()) board?.notice("剪贴板里没有文字") else Pinyin.flush { put(clip.toString(), raw = true) }
+    }
+
+    /** 送去整理的那段：[head]、[tail] 是光标两边，选中了一段就是 [head] 为空。 */
+    private class Tidying(val at: String, val text: String, val chosen: Boolean, val head: Int, val tail: Int)
+    private var tidying: Tidying? = null
+
+    private fun tidyable(): Tidying? {
+        val ic = currentInputConnection ?: return null
+        val chosen = ic.getSelectedText(0)?.toString().orEmpty()
+        if (chosen.isNotEmpty()) return Tidying(here(), chosen, true, 0, 0)
+        val head = ic.getTextBeforeCursor(TIDY_MAX + 1, 0)?.toString().orEmpty()
+        val tail = ic.getTextAfterCursor(TIDY_MAX + 1, 0)?.toString().orEmpty()
+        return Tidying(here(), head + tail, false, head.length, tail.length)
+    }
+
+    override fun tidy() = Pinyin.flush {
+        if (secret) {
+            board?.notice("密码框里不整理")
+            return@flush
+        }
+        val t = tidyable() ?: return@flush
+        when {
+            t.text.isBlank() -> board?.notice("输入框里还没有字")
+            t.text.length > TIDY_MAX -> board?.notice("太长了，先选中要整理的一段")
+            voice.send(VoiceService.TIDY) { putString("text", t.text) } -> {
+                tidying = t
+                board?.notice("正在整理…", keep = true)
+            }
+            else -> {
+                voice.open()
+                board?.notice("正在启动，稍等再点一次")
+            }
+        }
+    }
+
+    override fun voiceTidied(text: String, ok: Boolean) {
+        val was = tidying ?: return
+        tidying = null
+        if (!ok) {
+            board?.notice("没整理成：$text")
+            return
+        }
+        val now = tidyable()
+        val ic = currentInputConnection
+        if (ic == null || now == null || now.at != was.at || now.text != was.text || now.chosen != was.chosen) {
+            copy(text)
+            board?.notice("文字已经改过了，整理稿放进了剪贴板")
+            return
+        }
+        if (text == was.text.trim()) {
+            board?.notice("没有要改的")
+            return
+        }
+        moved()
+        ic.beginBatchEdit()
+        if (!now.chosen) ic.deleteSurroundingText(now.head, now.tail)
+        ic.commitText(text, 1)
+        ic.endBatchEdit()
+        board?.notice("已整理", "换回原文", keep = true, close = {}) {
+            val back = currentInputConnection ?: return@notice
+            if (here() != was.at || back.getTextBeforeCursor(text.length, 0)?.toString() != text) {
+                copy(was.text)
+                board?.notice("文字已经改过了，原文放进了剪贴板")
+                return@notice
+            }
+            moved()
+            back.beginBatchEdit()
+            back.deleteSurroundingText(text.length, 0)
+            back.commitText(was.text, 1)
+            back.endBatchEdit()
+        }
     }
 
     override fun hide() = requestHideSelf(0)
@@ -674,7 +830,9 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
         board?.level(level)
     }
 
-    override fun voiceText(text: String, made: Boolean) {
+    override fun voiceText(text: String, made: Boolean) = land(if (prefs.stop || made) text else text.trimEnd().removeSuffix("。"), made)
+
+    private fun land(text: String, made: Boolean) {
         val ic = currentInputConnection
         if (ic == null || !isInputViewShown || here() != spokeAt || secret) {
             pending = text
@@ -712,6 +870,7 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
                         around(this)
                     }
                 }
+                if (prefs.send && !secret && action() == EditorInfo.IME_ACTION_SEND) enter()
             } else {
                 pending = text
                 offer(text)
@@ -747,7 +906,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
             moved()
             refused = keep
             if (start == end) cursor = start
-            suggestSoon()
+            // 刚选的那个词写进去，光标也会动一下，别把猜的收掉。
+            if (SystemClock.uptimeMillis() - guessedAt > 250) suggestSoon()
         }
         main.removeCallbacks(report)
         if (voicedAt != 0L && SystemClock.elapsedRealtime() - voicedAt < WATCH_MS && here() == spokeAt) main.postDelayed(report, 900)
@@ -789,6 +949,8 @@ class ValleyIme : InputMethodService(), Board.Actions, VoiceLink.Listener {
 
     private companion object {
         const val TAIL = 24
+        /** 一次最多整理这么多字。 */
+        const val TIDY_MAX = 3000
         /** 只糊掉文字和细节，后面的形状和颜色要透得出来；再大就成一片雾，不像玻璃了。 */
         const val BLUR = 26
         /** 说完后这么久之内改的字都算在纠错。键盘是自己的，不用像读屏那样只看一分钟。 */

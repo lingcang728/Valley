@@ -25,6 +25,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I 运行时不带脚本目录
+import valley_config
+
 ROOT = Path(__file__).resolve().parents[1]
 DATA = Path(os.environ["APPDATA"]) / "local.valley.voice"
 OUT = ROOT / "eval/results/long_ab"
@@ -85,7 +89,7 @@ def messages(c: dict[str, str], row: dict) -> list[dict]:
 
 
 def chat(msgs: list[dict], as_json: bool = False) -> tuple[str, dict, int]:
-    cfg = json.loads((DATA / "config.json").read_text(encoding="utf-8-sig"))
+    cfg = valley_config.load(DATA / "config.json")
     body = {"model": cfg.get("api_model") or "deepseek-flash", "temperature": 0, "messages": msgs, "thinking": {"type": "disabled"}}
     if as_json:
         body["response_format"] = {"type": "json_object"}

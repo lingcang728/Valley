@@ -25,5 +25,10 @@ fn main() {
         .unwrap_or(0);
     println!("cargo:rustc-env=VALLEY_GIT_REV={rev}");
     println!("cargo:rustc-env=VALLEY_BUILD_UNIX={built}");
+    // 没装媒体组件的 Windows（N 版）没有这两个 DLL：用到录音纪要时才加载，不能挡住整个程序启动。
+    for dll in ["mfplat.dll", "mfreadwrite.dll"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
     tauri_build::build()
 }

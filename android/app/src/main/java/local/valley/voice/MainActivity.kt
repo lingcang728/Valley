@@ -178,6 +178,8 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
+            // 截图自动到电脑、电脑看手机照片都要它；没配对就先不问。
+            if (store.paired && (store.shots || store.photos) && !Photos.granted(this@MainActivity)) add(Photos.PERMISSION)
         }
         if (perms.isNotEmpty()) {
             requestPermissions(perms.toTypedArray(), 1)
@@ -191,11 +193,13 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
 
     override fun onResume() {
         super.onResume()
+        ShareActivity.offer(this)
         resumed = true
         settingsTab.setActive(activeTab == TAB_SETTINGS)
         store.onChange(this, true)
         model = download.now()
         refreshSetupAll()
+        settingsTab.refreshPhone()
         if (activeTab != TAB_SETTINGS) refreshActiveTab()
         historyTab.setActive(activeTab == TAB_HISTORY, isResumed = true)
         syncBackRegistration()
@@ -250,6 +254,8 @@ class MainActivity : Activity(), SharedPreferences.OnSharedPreferenceChangeListe
             return
         }
         refreshSetupAll()
+        PhoneLink.sync(this)
+        settingsTab.refreshPhone()
     }
 
     override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {

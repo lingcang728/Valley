@@ -38,7 +38,16 @@ pub struct Lexicon {
     open: HashMap<Vec<u8>, Vec<u16>>,
     /// 声母（z、zh 这样）→ 编号连着的一段音节。
     initials: HashMap<Vec<u8>, Range<u16>>,
+    /// 模糊音：按错的拼法的数字串 → 本来的音节和那个错的拼法。没开就是空的。
+    loose: HashMap<Vec<u8>, Vec<(u16, String)>>,
 }
+
+/// 分不清的声母、韵母，按 [`Lexicon::set_loose`] 的档位一档一档加。
+const HEADS: [(&str, &str, u8); 10] = [
+    ("zh", "z", 1), ("ch", "c", 1), ("sh", "s", 1), ("z", "zh", 1), ("c", "ch", 1), ("s", "sh", 1),
+    ("n", "l", 3), ("l", "n", 3), ("f", "h", 3), ("h", "f", 3),
+];
+const TAILS: [(&str, &str, u8); 6] = [("ang", "an", 2), ("eng", "en", 2), ("ing", "in", 2), ("an", "ang", 2), ("en", "eng", 2), ("in", "ing", 2)];
 
 impl Lexicon {
     pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
@@ -110,7 +119,75 @@ impl Lexicon {
                 mark(&s.as_bytes()[..2]);
             }
         }
-        Ok(Self { bytes, nodes, words, text, syllables, pinyin, exact, open, initials })
+        Ok(Self { bytes, nodes, words, text, syllables, pinyin, exact, open, initials, loose: HashMap::new() })
+    }
+
+    /// 0 关，1 平翘舌，2 再加前后鼻音，3 再加 n/l、f/h。
+    pub fn set_loose(&mut self, level: u8) {
+        self.loose.clear();
+        for (id, s) in self.syllables[..self.pinyin].iter().enumerate() {
+            let mut heads = vec![s.clone()];
+            for (from, to, n) in HEADS {
+                // z 开头的 zh 不算，那是上面一行的事。
+                if n <= level && s.strip_prefix(from).is_some_and(|r| from.len() == 2 || !r.starts_with('h')) {
+                    heads.push(format!("{to}{}", &s[from.len()..]));
+                }
+            }
+            for h in &heads {
+                let mut all = vec![h.clone()];
+                all.extend(TAILS.iter().filter(|(from, _, n)| *n <= level && h.ends_with(from)).map(|(from, to, _)| format!("{}{to}", &h[..h.len() - from.len()])));
+                for v in all.into_iter().filter(|v| v != s) {
+                    self.loose.entry(v.bytes().map(digit).collect()).or_default().push((id as u16, v));
+                }
+            }
+        }
+    }
+
+    /// 按模糊音能当成哪些音节。
+    pub fn loosely(&self, keys: &[u8]) -> Vec<u16> {
+        if self.loose.is_empty() {
+            return Vec::new();
+        }
+        let code: Vec<u8> = keys.iter().map(|&k| if k.is_ascii_digit() { k } else { digit(k) }).collect();
+        let Some(list) = self.loose.get(&code) else { return Vec::new() };
+        let mut out: Vec<u16> = list.iter().filter(|(_, v)| v.bytes().zip(keys).all(|(c, &k)| k == c || k == digit(c))).map(|(id, _)| *id).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// 读作 [reading] 的 [word] 后面常接什么：词库里以它开头的更长的词，去掉它本身。
+    pub fn after(&self, word: &str, reading: &[u16], count: usize) -> Vec<String> {
+        let mut at = 0;
+        for &id in reading {
+            match self.children_in(at, &(id..id + 1)).next() {
+                Some(n) => at = n,
+                None => return Vec::new(),
+            }
+        }
+        // 先看得分最高的那一支；往下最多再看四个音节，走几百步就停。
+        let mut open: Vec<(f32, u32, usize)> = self.children(at).map(|c| (self.best(c), c, 1)).collect();
+        let mut found: Vec<(f32, String)> = Vec::new();
+        for _ in 0..600 {
+            let Some(i) = (0..open.len()).max_by(|&a, &b| open[a].0.total_cmp(&open[b].0)) else { break };
+            let (best, n, deep) = open.swap_remove(i);
+            found.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if found.len() >= count && found[count - 1].0 >= best {
+                break;
+            }
+            for w in self.words(n) {
+                if let Some(rest) = self.text(w).strip_prefix(word).filter(|r| !r.is_empty()) {
+                    if !found.iter().any(|f| f.1 == rest) {
+                        found.push((self.score(w), rest.to_string()));
+                    }
+                }
+            }
+            if deep < 4 {
+                open.extend(self.children(n).map(|c| (self.best(c), c, deep + 1)));
+            }
+        }
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.into_iter().take(count).map(|f| f.1).collect()
     }
 
     /// 词库里没有的英文名（个人词库给的），整个当一个音节补进来。

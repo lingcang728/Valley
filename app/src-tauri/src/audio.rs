@@ -5,7 +5,7 @@
 //! - 轻声语音增强管线（prepare_for_asr）：75 Hz 高通去低频嗡鸣 → 静音/纯风扇防幻觉闸门 → 语音感知自适应响度归一化 + 软拐点限幅 → 首尾 160ms 静音缓冲防吞首尾字。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -165,6 +165,9 @@ enum Cmd {
     Stop(Sender<(Vec<f32>, u32, usize, Vec<f32>)>),
 }
 
+/// 正在用说话键听写。同时在录纪要的话，这段话是说给输入框的，不进纪要。
+pub(crate) static DICTATING: AtomicBool = AtomicBool::new(false);
+
 pub struct Recorder {
     tx: Sender<Cmd>,
 }
@@ -238,6 +241,7 @@ impl Recorder {
 
     /// 按当前设置打开麦克风，返回实际打开的设备名。
     pub fn start(&self, cfg: &crate::config::Config) -> Result<String, String> {
+        DICTATING.store(true, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(Cmd::Start {
@@ -263,6 +267,7 @@ impl Recorder {
     }
 
     pub(crate) fn stop_buffer(&self) -> (Vec<f32>, u32, usize, Vec<f32>) {
+        DICTATING.store(false, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Cmd::Stop(tx)).is_err() {
             return (Vec::new(), 16000, 0, Vec::new());
@@ -323,7 +328,7 @@ fn match_score(target: &str, name: &str, full: &str) -> u32 {
     0
 }
 
-fn pick_device(host: &cpal::Host, mic: &str) -> Result<(cpal::Device, String), String> {
+pub(crate) fn pick_device(host: &cpal::Host, mic: &str) -> Result<(cpal::Device, String), String> {
     let mut devices: Vec<(cpal::Device, String, String)> = Vec::new();
     // 系统默认时直接取默认设备，不逐个访问其他驱动。
     if !mic.trim().is_empty() {

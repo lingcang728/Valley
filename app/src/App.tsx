@@ -10,15 +10,17 @@ import { isTauri } from '@/lib/config'
 import { useTheme, type ThemeChoice } from '@/lib/theme'
 import { InsightsPage } from '@/pages/Insights'
 import { History } from '@/pages/History'
+import { MinutesPage } from '@/pages/Minutes'
 import { DictionaryPage } from '@/pages/Dictionary'
 import { SettingsPage } from '@/pages/Settings'
 
-// 一级导航四项，居中悬浮在顶栏：默认打开即看「洞察」。
-type Page = 'insights' | 'history' | 'dictionary' | 'settings'
+// 一级导航五项，居中悬浮在顶栏：默认打开即看「洞察」。
+type Page = 'insights' | 'history' | 'minutes' | 'dictionary' | 'settings'
 
 const PAGES: SegmentItem<Page>[] = [
   { value: 'insights', label: '洞察' },
   { value: 'history', label: '历史' },
+  { value: 'minutes', label: '纪要' },
   { value: 'dictionary', label: '词典' },
   { value: 'settings', label: '设置' },
 ]
@@ -26,8 +28,9 @@ const PAGES: SegmentItem<Page>[] = [
 const PAGE_INDEX: Record<Page, number> = {
   insights: 0,
   history: 1,
-  dictionary: 2,
-  settings: 3,
+  minutes: 2,
+  dictionary: 3,
+  settings: 4,
 }
 
 const THEMES: SegmentItem<ThemeChoice>[] = [
@@ -46,6 +49,7 @@ const fromHash = (): Page => {
 const PageContent = memo(function PageContent({ page, live = true }: { page: Page; live?: boolean }) {
   if (page === 'insights') return <InsightsPage />
   if (page === 'history') return <History live={live} />
+  if (page === 'minutes') return <MinutesPage live={live} />
   if (page === 'dictionary') return <DictionaryPage />
   return <SettingsPage live={live} />
 })

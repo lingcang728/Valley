@@ -132,7 +132,7 @@ const AUDIO_HELP = `山谷历史库只存文字与诊断统计，不存音频。
 **不保存**：识别完成后立即丢弃原音，最省空间也最隐私。
 **仅留最近一条**：在本地日志目录覆盖保留最近一次录音（\`diag-last.wav\`，超过 3 分钟不留）和按键诊断，方便排查识别问题。`
 
-const DATA_HELP = `配置、词典与历史均存在 \`%APPDATA%\\local.valley.voice\`（API Key 明文保存在本机 \`config.json\`）。
+const DATA_HELP = `配置、词典与历史均存在 \`%APPDATA%\\local.valley.voice\`（API Key 用当前 Windows 账户加密，拷到别的电脑打不开）。
 
 「忠实听写」不联网，除非你把云端识别设成「一直用」。「整理」模式会调用 DeepSeek API。填了千问 Key 后，云端识别接手时会把那段录音发给阿里千问；没填就不上传录音。测试连通和首次下载模型也会联网。`
 
@@ -1335,7 +1335,7 @@ function PhoneLink() {
 
   return (
     <>
-      <Row label="手机直连" help="手机扫码配对后，在同一局域网下自动双向同步历史和词典；出门后手机本地暂存，回家连上 Wi-Fi 自动发现电脑并补传。一次配对一台手机，重新配对会替换旧手机。">
+      <Row label="手机直连" help="手机扫码配对后，在同一局域网下自动双向同步历史和词典，两边的剪贴板也互通；出门后手机本地暂存，回家连上 Wi-Fi 自动发现电脑并补传。一次配对一台手机，重新配对会替换旧手机。">
         {state?.paired && !qr && (
           <ActionButton size="sm" onClick={() => void forget()}>{confirm ? '确认解除' : '解除配对'}</ActionButton>
         )}
@@ -1357,6 +1357,13 @@ function PhoneLink() {
     </>
   )
 }
+
+const KEEP_HOURS: SegmentItem<string>[] = [
+  { value: '12', label: '半天' },
+  { value: '24', label: '一天' },
+  { value: '168', label: '七天' },
+  { value: '0', label: '不删' },
+]
 
 function SystemBody({
   config,
@@ -1382,6 +1389,13 @@ function SystemBody({
       onDiagChange(!enabled)
       toast(String(e))
     }
+  }
+
+  const pickInbox = async () => {
+    try {
+      const dir = await invoke<string | null>('pick_folder')
+      if (dir) await patch({ inbox_dir: dir })
+    } catch (e) { toast(String(e)) }
   }
 
   const typelessHelp = info && !info.typeless_installed
@@ -1414,6 +1428,31 @@ function SystemBody({
       </Row>
       <Row label="保存听写历史" help="只保存文字与诊断现场，不占音频空间。关闭后保留已有记录，也不再上传新记录。">
         <CardSwitch ariaLabel="保存听写历史" checked={config.keep_history} onChange={(v) => void patch({ keep_history: v })} />
+      </Row>
+      <Row label="剪贴板历史" help="记下复制过的文字和图片，在「历史 → 剪贴板」里查看。密码管理器标了「别记」的不记。关闭后已有记录还在。">
+        <CardSwitch ariaLabel="剪贴板历史" checked={config.clip_history} onChange={(v) => void patch({ clip_history: v })} />
+      </Row>
+      {config.clip_history && (
+        <Row label="和手机互通剪贴板" help="配对的手机在同一 Wi-Fi 下时，两边复制的文字和图片互相能粘贴。只走局域网加密直连，不经过任何服务器。">
+          <CardSwitch ariaLabel="和手机互通剪贴板" checked={config.clip_sync} onChange={(v) => void patch({ clip_sync: v })} />
+        </Row>
+      )}
+      <Row label="手机发来的文件" help="在手机相册里选好图，点分享，选「发到电脑」，电脑就会收下并放进剪贴板，直接粘贴。默认存在「下载 → Valley」，可以换成别的文件夹。">
+        <span className="max-w-72 truncate text-body text-ink-2" title={config.inbox_dir || undefined}>{config.inbox_dir || '下载 → Valley'}</span>
+        <ActionButton size="sm" onClick={() => void pickInbox()}>换文件夹</ActionButton>
+      </Row>
+      <Row label="收到后多久自动删" help="到时间直接删掉，不进回收站。想长期留的，把文件挪到别的文件夹就不会被删。">
+        <SegmentTrack
+          variant="inset"
+          compact
+          ariaLabel="收到后多久自动删"
+          items={KEEP_HOURS}
+          value={String(config.inbox_hours)}
+          onChange={(v) => void patch({ inbox_hours: Number(v) })}
+        />
+      </Row>
+      <Row label="显示手机通知" help="手机上弹的通知同时在电脑上弹一条，不保存。还要在手机山谷的设置里打开「手机通知显示到电脑」。">
+        <CardSwitch ariaLabel="显示手机通知" checked={config.phone_notes} onChange={(v) => void patch({ phone_notes: v })} />
       </Row>
       <Row label="录音" help={AUDIO_HELP}>
         <SegmentTrack

@@ -447,6 +447,20 @@
     padding: 10px 0 40px;
   }
 
+  /* 手机包里的录音纪要页（phone.tsx）：整页滚动，左右留窄边。 */
+  .phone-page {
+    height: 100dvh;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+  .phone-page .bento-stage {
+    width: 100%;
+    padding: 6px 14px 32px;
+  }
+  .phone-page .card {
+    border-radius: 20px;
+  }
+
   /* ──── 材质面板基元 ──── */
   .card {
     border-radius: 24px;
@@ -596,6 +610,27 @@
   }
 
   /* 按钮统一几何规范：sm=32px / md=36px，line-height: 1.25 防止 g/p/y 下伸部被 truncate 裁切。 */
+  /* 纪要原声的进度条。 */
+  .minutes-seek {
+    appearance: none;
+    height: 20px;
+    background: transparent;
+    cursor: pointer;
+  }
+  .minutes-seek::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--color-brand) var(--at, 0%), var(--color-line-strong) var(--at, 0%));
+  }
+  .minutes-seek::-webkit-slider-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -5px;
+    border-radius: 999px;
+    background: var(--color-brand);
+  }
+
   .valley-btn {
     display: inline-flex;
     align-items: center;
