@@ -7,7 +7,6 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
 
 /** 正在拼的内容。[pinyin] 是给人看的读音，[readings] 是左侧拼音栏。 */
 class Composition(
@@ -63,24 +62,25 @@ object Pinyin {
     /** 换输入框时加一，旧输入框里没算完的结果直接作废。 */
     @Volatile private var epoch = 0
 
-    /** 排着没算完的操作数，和最近一次交出去时是不是还在拼。都没有的话，直接上屏的字不用绕后台一圈。 */
-    private val queued = AtomicInteger()
+    /** 从主线程发出，到主线程收到结果才算完成。计算中或等回调时，删除、空格也必须排在这一键后面。 */
+    private var queued = 0
     var composing = false
         private set
-    private val idle get() = queued.get() == 0 && !composing
+    private val idle get() = queued == 0 && !composing
 
     private fun later(at: Int, body: () -> Unit) {
-        queued.incrementAndGet()
+        queued++
         worker.post {
-            queued.decrementAndGet()
             if (at == epoch) body()
         }
     }
 
-    private fun tell(at: Int, commit: String, now: Composition) = main.post {
+    private fun tell(at: Int, commit: String, now: Composition, then: (() -> Unit)? = null) = main.post {
         if (at != epoch) return@post
+        queued--
         composing = now.active
         listener?.invoke(commit, now)
+        if (at == epoch) then?.invoke()
     }
 
     fun start(context: Context, done: () -> Unit) {
@@ -142,7 +142,7 @@ object Pinyin {
         }
     }
 
-    private fun publish(at: Int) {
+    private fun publish(at: Int, then: (() -> Unit)? = null) {
         val s = split(nativeState(PAGE))
         val (commit, input, fixed) = s
         val cands = s.drop(4)
@@ -157,7 +157,7 @@ object Pinyin {
             candidates = cands.filterIndexed { i, _ -> i % 2 == 0 },
             words = split(nativeLine()).takeIf { it.size > 1 }.orEmpty(),
         )
-        tell(at, commit, now)
+        tell(at, commit, now, then)
     }
 
     private fun split(b: ByteArray): List<String> = if (b.isEmpty()) emptyList() else b.decodeToString().split('\u001f')
@@ -166,6 +166,12 @@ object Pinyin {
 
     fun key(c: Char) = op { nativeSet(input() + c) }
 
+    /** 取消九键只允许撤掉仍在拼的末键，绝不退到输入框里删正文。 */
+    fun retract(c: Char) = op {
+        val current = input()
+        if (current.lastOrNull() == c) nativeSet(current.dropLast(1))
+    }
+
     /** 没在拼的时候交给 [idle]（在主线程跑）。 */
     private fun whenComposing(idle: () -> Unit, body: (String) -> Unit) {
         if (!ready || this.idle) return idle()
@@ -173,8 +179,7 @@ object Pinyin {
         later(at) {
             val input = input()
             if (input.isEmpty()) {
-                publish(at)
-                main.post { if (at == epoch) idle() }
+                publish(at, idle)
             } else {
                 body(input)
                 publish(at)
@@ -199,12 +204,7 @@ object Pinyin {
                 out.append(split(nativeState(0))[0])
             }
             nativeSet("")
-            main.post {
-                if (at != epoch) return@post
-                composing = false
-                listener?.invoke(out.toString(), Composition())
-                then()
-            }
+            tell(at, out.toString(), Composition(), then)
         }
     }
 
@@ -222,8 +222,7 @@ object Pinyin {
         val at = epoch
         later(at) {
             val ok = nativeLearned(word.toByteArray(), true)
-            publish(at)
-            if (ok) main.post { if (at == epoch) done() }
+            publish(at, if (ok) done else null)
         }
     }
 
@@ -274,6 +273,7 @@ object Pinyin {
     /** 换了输入框：丢掉没拼完的，后台还没算完的也不再上屏。 */
     fun reset() {
         epoch++
+        queued = 0
         composing = false
         if (ready) worker.post { nativeSet("") }
     }

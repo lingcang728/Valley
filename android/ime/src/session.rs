@@ -351,6 +351,38 @@ mod tests {
     }
 
     #[test]
+    fn frequent_characters_do_not_split_full_pinyin_into_initials() {
+        // 按正式词库的词频量级复现：23 可以是 ce，也可以是 a 加一个声母 d。
+        let e = |t: &str, r: &str, weight| Entry { text: t.into(), reading: r.split(' ').map(str::to_string).collect(), weight };
+        let entries = [
+            e("啊", "a", 7.7e6), e("的", "de", 4.9e8), e("是", "shi", 5.7e7), e("一下", "yi xia", 5.1e6),
+            e("测试", "ce shi", 1.04e6), e("测试一下", "ce shi yi xia", 1.5e4), e("我们", "wo men", 1.5e7),
+            e("山谷", "shan gu", 3.1e4), e("上", "shang", 1.3e7), e("他", "ta", 1.45e7), e("输入法", "shu ru fa", 3.2e4),
+        ];
+        let mut s = Session::open(Lexicon::from_vec(pack(&entries, &[])).unwrap(), None, Tune::default());
+        for (keys, word, count) in [("33", "的", 12), ("744", "是", 8), ("94942", "一下", 2), ("74264", "上", 3), ("82", "他", 3)] {
+            for _ in 0..count {
+                let i = typed(&mut s, keys).iter().position(|t| t == word).unwrap();
+                s.select(i, true);
+                assert_eq!(s.take_commit(), word);
+            }
+        }
+        for (keys, want) in [("23744", "测试"), ("2374494942", "测试一下"), ("966362374494942", "我们测试一下"), ("7426487487832", "山谷输入法")] {
+            assert_eq!(typed(&mut s, keys)[0], want);
+        }
+        assert_eq!(typed(&mut s, "a'de'shi'yi'xia")[0], "啊的是一下");
+    }
+
+    #[test]
+    fn preferred_homophone_still_wins_inside_a_sentence() {
+        let mut s = new();
+        let i = typed(&mut s, "426").iter().position(|t| t == "号").unwrap();
+        s.select(i, true);
+        assert_eq!(typed(&mut s, "96426")[0], "我号");
+        assert_eq!(typed(&mut s, "42696")[0], "号我");
+    }
+
+    #[test]
     fn words_sentences_initials_and_unfinished_syllables() {
         let mut s = new();
         for (keys, want) in [("64426", "你好"), ("966365468426842674", "我们今天天气"), ("94", "先"), ("6442", "你好"), ("277", "app"), ("9'4", "中国"), ("94'26", "西安"), ("ni'426", "你好")] {

@@ -117,6 +117,7 @@ impl Books<'_> {
         known.unwrap_or(-12.0).max(-12.0) + 2.0 + n.ln()
     }
 
+    /// 拼句时先选同音词，再给切分打分。独立候选走 all，仍按完整的个人偏好排。
     fn top(&self, node: u32, user: u32) -> Option<(f32, Word)> {
         let dict = if node == NONE { None } else { self.lex.words(node).next().map(|w| (self.lex.score(w), Word::Dict(w))) };
         let mine = if user == NONE {
@@ -125,7 +126,13 @@ impl Books<'_> {
             self.user.words(user).iter().enumerate().map(|(i, (t, n))| (self.learned(node, t, *n), Word::User(user, i as u32))).max_by(|a, b| a.0.total_cmp(&b.0))
         };
         match (dict, mine) {
-            (Some(a), Some(b)) => Some(if b.0 >= a.0 { b } else { a }),
+            (Some((base, _)), Some((score, word))) if score >= base => {
+                // 选过「的」「是」只改变同音字顺序，不能让 23 比起 ce 更容易拆成 a + d。
+                // 词组仍可影响切分，但学习加分最多抵消词频损失，不能靠多切一段赚分。
+                let ceiling = if self.text(word).chars().nth(1).is_none() { base } else { base.max(0.0) };
+                Some((score.min(ceiling), word))
+            }
+            (Some(a), Some(_)) => Some(a),
             (a, b) => a.or(b),
         }
     }

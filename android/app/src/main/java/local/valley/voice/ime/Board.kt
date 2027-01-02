@@ -804,9 +804,10 @@ class Board(context: Context, private val prefs: ImePrefs, blurred: Boolean, pag
         if (k.id == KeyPad.SPACE && capsule.holding) capsule.release()
     }
 
-    override fun resting() = !now.active
     override fun choosing() = now.active
-    override fun retract(k: Key) = if (mode != ValleyIme.Mode.NINE || Pinyin.ready) on.delete() else Unit
+    override fun retract(k: Key) {
+        if (mode == ValleyIme.Mode.NINE) Pinyin.retract(k.id.single()) else on.delete()
+    }
     override fun slide(steps: Int): Int? = on.moveCursor(steps)
     override fun slid() = on.cursorDone()
 
