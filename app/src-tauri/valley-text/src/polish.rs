@@ -177,6 +177,19 @@ pub struct ChunkTrace {
     pub first_err: String,
 }
 
+impl ChunkTrace {
+    /// 整理没等到就交付了识别原话，留一条记录好回看。
+    pub fn gave_up(text: &str) -> Self {
+        Self {
+            input: text.into(), model_out: String::new(), final_text: text.into(), used_fallback: true, note: TOO_SLOW.into(),
+            guard_reasons: Vec::new(), screen_terms: Vec::new(), retried_plain: false, attempts: 1, first_err: String::new(),
+        }
+    }
+}
+
+/// 整理超时、改给识别原话时的提示。
+pub const TOO_SLOW: &str = "整理太慢，先给你原话";
+
 #[derive(Debug, Clone)]
 pub struct PolishOutcome {
     pub text: String,

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use valley_text::cloud_asr::{self, CloudAsr};
 use valley_text::dict::Dict;
 use valley_text::pipeline;
-use valley_text::polish::{ApiUsage, DeepApi, PolishStyle};
+use valley_text::polish::{ApiUsage, ChunkTrace, DeepApi, PolishStyle, TOO_SLOW};
 use valley_text::rolling::{Ask, Rolling};
 use valley_text::screen::{self, ScreenText};
 use valley_text::speech::{cut_segment, decode_piece, overlap_samples, Cuts, Piece};
@@ -199,7 +199,7 @@ pub struct Finish {
 }
 
 /// 这次用了云端识别的话，为什么用、花了多久。
-#[derive(Serialize, Default, Debug)]
+#[derive(Serialize, Default, Debug, Clone)]
 pub struct CloudNote {
     /// manual 手动选了云端 / slow 本地太慢 / failed 本地识别失败
     pub why: &'static str,
@@ -208,7 +208,7 @@ pub struct CloudNote {
     pub after_ms: u64,
 }
 
-#[derive(Serialize, Default, Debug)]
+#[derive(Serialize, Default, Debug, Clone)]
 pub struct Outcome {
     pub text: String,
     pub raw: String,
@@ -428,18 +428,21 @@ impl Dictation {
         }
     }
 
-    /// 收尾，本地太慢或失败时让云端接手，谁先好用谁。`alive` 返回 false 表示用户已经取消，不再把录音发出去。
+    /// 收尾，本地认得太慢或失败时让云端接手，谁先好用谁；已经认出来、只是整理慢时不发录音，多等一会儿就给原话。`alive` 返回 false 表示用户已经取消，不再把录音发出去。
     pub fn finish_or_cloud(self, dict: Arc<Dict>, how: Finish, alive: impl Fn() -> bool) -> Result<Outcome, String> {
         if !how.deep || !how.cloud.fallback() || self.pcm.is_empty() {
             return self.finish(&dict, &how);
         }
         enum Side {
+            /// 已经认出来，开始整理。里面是不整理时要交付的原话。
+            Heard(Box<Outcome>),
             Local(Result<Outcome, String>),
             Cloud(Result<Vec<(String, bool)>, String>, u64),
         }
         let tapped = Instant::now().checked_sub(Duration::from_millis(how.waited_ms)).unwrap_or_else(Instant::now);
         let audio = Duration::from_secs_f64(self.pcm.len() as f64 / RATE as f64);
         let limit = how.cloud.patience(audio);
+        let grace = how.cloud.grace(audio);
         let pcm = self.pcm.clone();
         let cancelled = self.cancelled.clone();
         let cloud = how.cloud.clone();
@@ -449,12 +452,29 @@ impl Dictation {
         let local_dict = dict.clone();
         set_work_stage(1);
         std::thread::spawn(move || {
-            let _ = local.send(Side::Local(self.finish(&local_dict, &how)));
+            let heard = |out: &Outcome| {
+                let _ = local.send(Side::Heard(Box::new(out.clone())));
+            };
+            let _ = local.send(Side::Local(self.finish_noting(&local_dict, &how, heard)));
         });
-        let (why, mut local_error) = match rx.recv_timeout(limit.saturating_sub(tapped.elapsed())) {
-            Ok(Side::Local(Ok(out))) => return Ok(out),
-            Ok(Side::Local(Err(e))) => ("failed", Some(e)),
-            _ => ("slow", None),
+        let mut heard: Option<(Box<Outcome>, Instant)> = None;
+        let (why, mut local_error) = loop {
+            let wait = if heard.is_some() { limit + grace } else { limit };
+            match rx.recv_timeout(wait.saturating_sub(tapped.elapsed())) {
+                Ok(Side::Heard(out)) => heard = Some((out, Instant::now())),
+                Ok(Side::Local(Ok(out))) => return Ok(out),
+                Ok(Side::Local(Err(e))) => break ("failed", Some(e)),
+                _ => {
+                    let Some((mut out, since)) = heard else { break ("slow", None) };
+                    cancelled.store(true, Ordering::Release);
+                    out.polish_ms = since.elapsed().as_millis() as u64;
+                    out.polish_chunks = vec![ChunkTrace::gave_up(&out.text)];
+                    if out.note.is_empty() {
+                        out.note = TOO_SLOW.into();
+                    }
+                    return Ok(*out);
+                }
+            }
         };
         if !alive() {
             cancelled.store(true, Ordering::Release);
@@ -470,6 +490,8 @@ impl Dictation {
         let mut cloud_done = false;
         loop {
             match rx.recv().map_err(|_| "识别线程已退出".to_string())? {
+                // 录音已经发出去了，照旧谁先好用谁。
+                Side::Heard(_) => {}
                 Side::Local(Ok(out)) => return Ok(out),
                 Side::Local(Err(e)) if cloud_done => return Err(e),
                 Side::Local(Err(e)) => local_error = Some(e),
@@ -507,7 +529,12 @@ impl Dictation {
         }
     }
 
-    pub fn finish(mut self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
+    pub fn finish(self, dict: &Dict, how: &Finish) -> Result<Outcome, String> {
+        self.finish_noting(dict, how, |_| {})
+    }
+
+    /// 同 [`Dictation::finish`]；认完、开始整理之前把原话交给 `heard`。
+    fn finish_noting(mut self, dict: &Dict, how: &Finish, heard: impl FnOnce(&Outcome)) -> Result<Outcome, String> {
         set_work_stage(1);
         let released = self.released_at.unwrap_or_else(Instant::now);
         let audio_ms = self.pcm.len() as u64 * 1000 / RATE as u64;
@@ -610,6 +637,10 @@ impl Dictation {
             let screen = self.screen_text(&faithful.text);
             let ask = how.ask(dict, faithful, screen);
             if ask.api.ready() {
+                if failed.is_some() {
+                    out.note = "中间有一段没识别出来".into();
+                }
+                heard(&out);
                 let t = Instant::now();
                 set_work_stage(2);
                 let (polished, usage) = std::mem::take(&mut self.rolling).finish(&ask);
@@ -776,6 +807,21 @@ mod tests {
         }));
         d.push(&voice(2));
         assert!(d.finish_or_cloud(Arc::default(), with_cloud(bad, 50), || true).unwrap().text.contains("本地"));
+    }
+
+    #[test]
+    fn stuck_polish_gives_the_heard_words_and_keeps_audio_on_the_phone() {
+        let (cloud, seen) = cloud_asr::fake_server(200, r#"{"text":"云端认的"}"#, Duration::ZERO);
+        let (stuck, _) = cloud_asr::fake_server(200, "{}", Duration::from_secs(20));
+        let mut d = Dictation::new(start(|_, _| Ok("本地认的".into())));
+        d.push(&voice(2));
+        let how = Finish { base: stuck, key: "k".into(), model: "m".into(), ..with_cloud(cloud, 400) };
+        let t = Instant::now();
+        let out = d.finish_or_cloud(Arc::default(), how, || true).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(out.text.contains("本地认的") && !out.polished && out.cloud.is_none(), "{out:?}");
+        assert!(out.note == TOO_SLOW && out.polish_chunks[0].used_fallback, "{out:?}");
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[test]

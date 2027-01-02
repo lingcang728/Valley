@@ -723,6 +723,8 @@ struct Finishing<'a> {
     rescue: Option<Rescue>,
     /// 云端先认出来的结果。
     rescued: Option<Rescued>,
+    /// 识别早就好了，整理一直没回来，不等了。
+    gave_up: bool,
 }
 
 /// 等待提前结束的原因。
@@ -751,6 +753,8 @@ struct Rescue {
     take: Arc<Take>,
     released: Instant,
     due: Instant,
+    /// 到时限时已经在整理，再多等这么久；用过就清空。
+    grace: Option<Duration>,
     /// 已经启动：原因、松键后多久启动的、结果从哪收。
     flight: Option<(&'static str, u64, mpsc::Receiver<CloudReply>)>,
 }
@@ -765,8 +769,9 @@ struct Rescued {
 
 impl Rescue {
     fn new(cloud: CloudAsr, take: Arc<Take>, released: Instant, audio_s: f64, notify: Option<(AppHandle, isize)>) -> Self {
-        let due = released + cloud.patience(Duration::from_secs_f64(audio_s.max(0.0)));
-        Self { notify, cloud, take, released, due, flight: None }
+        let audio = Duration::from_secs_f64(audio_s.max(0.0));
+        let (due, grace) = (released + cloud.patience(audio), Some(cloud.grace(audio)));
+        Self { notify, cloud, take, released, due, grace, flight: None }
     }
 
     /// 把整段录音发给云端。已经发过就不再发。
@@ -791,7 +796,7 @@ impl Rescue {
 
 impl Finishing<'_> {
     fn new(events: &mpsc::Receiver<Ev>, esc_raw: bool) -> Finishing<'_> {
-        Finishing { events, esc_raw, raw: false, rescue: None, rescued: None }
+        Finishing { events, esc_raw, raw: false, rescue: None, rescued: None, gave_up: false }
     }
 
     fn handle(&mut self, event: Ev) -> Result<(), Halt> {
@@ -823,7 +828,17 @@ impl Finishing<'_> {
                 recv(self.events) -> event => self.handle(event.map_err(|_| Cancelled)?)?,
                 recv(reply) -> result => return Ok(result.ok()),
                 recv(cloud) -> got => if self.landed(got.ok()) { return Err(Halt::Rescued) },
-                recv(due) -> _ => if let Some(r) = &mut self.rescue { r.launch("slow") },
+                recv(due) -> _ => if let Some(r) = &mut self.rescue {
+                    // 已经认出来了，慢的是整理：重新识别没有用，再等一会儿就交付识别原话。
+                    match r.grace.take() {
+                        _ if !polishing => r.launch("slow"),
+                        Some(more) => r.due += more,
+                        None => {
+                            self.gave_up = true;
+                            return Ok(None);
+                        }
+                    }
+                },
             }
         }
     }
@@ -1683,6 +1698,10 @@ impl Controller {
                     if res.used_fallback && !res.note.is_empty() { out.toast = res.note; }
                 }
                 None if control.raw => out.toast = "已用识别原文".into(),
+                None if control.gave_up => {
+                    out.toast = polish::TOO_SLOW.into();
+                    if st.diag || st.cfg.keep_history { out.chunks.push(polish::ChunkTrace::gave_up(faithful)); }
+                }
                 None => {}
             }
         }
@@ -2392,8 +2411,18 @@ mod pipeline_tests {
         let late = model.clone();
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(400)); let _ = late.send("本地"); });
         assert_eq!(c.wait(&reply, false).unwrap(), Some("本地"));
-        // 本地够快就不联网，取消也不联网。
+        // 已经认出来、只是整理没回来：不发录音，多等一会儿就放弃整理；期间回来了照常用。
         let before = seen.lock().unwrap().len();
+        let mut c = arm(&ok);
+        assert_eq!(c.wait(&reply, true).unwrap(), None);
+        assert!(c.gave_up && !c.raw);
+        let mut c = arm(&ok);
+        c.rescue.as_mut().unwrap().grace = Some(Duration::from_secs(5));
+        let late = model.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); let _ = late.send("整理好"); });
+        assert_eq!(c.wait(&reply, true).unwrap(), Some("整理好"));
+        assert!(!c.gave_up);
+        // 本地够快就不联网，取消也不联网。
         model.send("本地").unwrap();
         assert_eq!(arm(&ok).wait(&reply, false).unwrap(), Some("本地"));
         tx.send(Ev::CapsuleCancel).unwrap();

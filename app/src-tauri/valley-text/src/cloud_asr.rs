@@ -1,5 +1,6 @@
 //! 云端识别（阿里千问 `qwen-audio-4-asr`），桌面和安卓共用。用户自己填 API Key。
-//! 两种用法：`Always` 每段都走云端；`Auto` 平时用本地，松手后超过 `after_ms` 还没出字才把整段录音发出去，谁先好用谁。
+//! 两种用法：`Always` 每段都走云端；`Auto` 平时用本地，松手后超过 `after_ms` 还没认出来才把整段录音发出去，谁先好用谁。
+//! 已经认出来、只是整理慢时不发录音，见 [`CloudAsr::grace`]。
 //! 云端的字不经过 DeepSeek，只做词典替换。
 
 use std::sync::OnceLock;
@@ -77,6 +78,13 @@ impl CloudAsr {
         Duration::from_millis(self.after_ms + extra * 80 / 1_000)
     }
 
+    /// 到了 [`CloudAsr::patience`] 时本地已经认完、只差 DeepSeek 整理：再等这么久，还没好就交付识别原话。
+    /// 取时限的一半（短话 0.9 秒，30 秒以上约 2 秒），总等待落在用户「觉得卡住」之前。
+    /// 2027-01-02 用电脑 1529 条历史回放：约 2% 会改用原话。
+    pub fn grace(&self, audio: Duration) -> Duration {
+        self.patience(audio) / 2
+    }
+
     fn ready(&self) -> bool {
         !self.key.trim().is_empty()
     }
@@ -85,7 +93,8 @@ impl CloudAsr {
     pub fn transcribe(&self, pcm: &[f32]) -> Result<(String, u64), String> {
         let started = Instant::now();
         let seconds = pcm.len() as u64 / RATE as u64;
-        let mut parameters = json!({ "format": "wav", "sample_rate": RATE.to_string() });
+        // 不写 near_field 时服务端按会议室远场处理，近处说的话有时整段没有标点（2027-01-02，30 条真实录音里 7 条）。
+        let mut parameters = json!({ "format": "wav", "sample_rate": RATE.to_string(), "acoustic_scene": "near_field" });
         if !self.vocab.is_empty() {
             parameters["vocabulary"] = self.vocab.iter().map(|w| (w.clone(), json!(3))).collect::<serde_json::Map<_, _>>().into();
         }
@@ -286,6 +295,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&req[req.find('{').unwrap()..]).unwrap();
         assert_eq!(body["model"], MODEL);
         assert_eq!(body["parameters"]["vocabulary"]["VioRelay"], 3);
+        assert_eq!(body["parameters"]["acoustic_scene"], "near_field");
         let data = body["input"]["messages"][0]["content"][0]["input_audio"]["data"].as_str().unwrap();
         let wav = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:audio/wav;base64,").unwrap()).unwrap();
         assert_eq!(wav.len(), 44 + 32_000);
